@@ -336,6 +336,11 @@ export const renderScreen: Record<
       require('./components/DeepTreeDispatchFixture').default,
       props,
     ),
+  'textinput-enter-modifiers': props =>
+    React.createElement(
+      require('./components/TextInputEnterModifiersFixture').default,
+      props,
+    ),
   'scroll-reserve': props =>
     React.createElement(
       require('./components/ScrollReserveFixture').default,

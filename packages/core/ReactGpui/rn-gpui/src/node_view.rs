@@ -3938,7 +3938,7 @@ impl Render for RNNodeView {
                         && crate::builtins::textinput::input::handle_key(
                             this,
                             &event.keystroke.key,
-                            event.keystroke.modifiers.shift,
+                            event.keystroke.modifiers,
                             window,
                             cx,
                         )

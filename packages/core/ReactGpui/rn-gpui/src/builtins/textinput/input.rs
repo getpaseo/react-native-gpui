@@ -9,10 +9,11 @@ use std::ops::Range;
 pub(crate) fn handle_key(
     this: &mut RNNodeView,
     key: &str,
-    extend_selection: bool,
+    modifiers: gpui::Modifiers,
     window: &mut Window,
     cx: &mut Context<RNNodeView>,
 ) -> bool {
+    let extend_selection = modifiers.shift;
     if !this.input().editable && !matches!(key, "left" | "right" | "home" | "end") {
         return false;
     }
@@ -44,12 +45,13 @@ pub(crate) fn handle_key(
             }
             true
         }
-        "enter" => {
-            if this
-                .input()
-                .submit_behavior
-                .inserts_newline(this.input().multiline)
-            {
+        "enter" => match resolve_enter_outcome(
+            this.input().submit_behavior,
+            this.input().multiline,
+            modifiers,
+        ) {
+            EnterOutcome::Ignore => false,
+            EnterOutcome::InsertNewline => {
                 let max_length = this.input().max_length;
                 let input = this.input_mut();
                 replace_plain_text(
@@ -62,20 +64,24 @@ pub(crate) fn handle_key(
                 );
                 this.sync_input_paragraph();
                 emit_change(this, window, cx);
-            } else if let Some(store) = store_from(cx) {
-                store.read(cx).host.dispatch_event(
-                    this.tag,
-                    "topSubmitEditing",
-                    &serde_json::json!({
-                        "text": this.input().text, "eventCount": this.input().event_count,
-                    }),
-                );
-                if this.input().submit_behavior.blurs(this.input().multiline) {
-                    window.blur(cx);
-                }
+                true
             }
-            true
-        }
+            EnterOutcome::Submit { blur } => {
+                if let Some(store) = store_from(cx) {
+                    store.read(cx).host.dispatch_event(
+                        this.tag,
+                        "topSubmitEditing",
+                        &serde_json::json!({
+                            "text": this.input().text, "eventCount": this.input().event_count,
+                        }),
+                    );
+                    if blur {
+                        window.blur(cx);
+                    }
+                }
+                true
+            }
+        },
         "left" | "right" | "home" | "end" => {
             let text = this.input().text.clone();
             let selection = selected_range(this);
@@ -1170,6 +1176,36 @@ impl SubmitBehavior {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnterOutcome {
+    Ignore,
+    InsertNewline,
+    Submit { blur: bool },
+}
+
+/// Resolves how an `enter` keystroke acts on `TextInput`: non-shift modifiers
+/// bypass native text editing so JS shortcut handlers own them, and `Shift+Enter`
+/// on a multiline input inserts a newline regardless of `submitBehavior`.
+pub(crate) fn resolve_enter_outcome(
+    submit_behavior: SubmitBehavior,
+    multiline: bool,
+    modifiers: gpui::Modifiers,
+) -> EnterOutcome {
+    if modifiers.control || modifiers.alt || modifiers.platform {
+        return EnterOutcome::Ignore;
+    }
+    if multiline && modifiers.shift {
+        return EnterOutcome::InsertNewline;
+    }
+    if submit_behavior.inserts_newline(multiline) {
+        EnterOutcome::InsertNewline
+    } else {
+        EnterOutcome::Submit {
+            blur: submit_behavior.blurs(multiline),
+        }
+    }
+}
+
 /// The placeholder's colour: the one the app asked for, or the platform grey.
 pub(crate) fn placeholder_color(requested: u32) -> u32 {
     if requested == 0 {
@@ -1278,7 +1314,8 @@ impl TextInputProps {
 
 #[cfg(test)]
 mod submit_behavior_tests {
-    use super::SubmitBehavior;
+    use super::{resolve_enter_outcome, EnterOutcome, SubmitBehavior};
+    use gpui::Modifiers;
 
     #[test]
     fn enter_follows_the_submit_behavior_and_the_input_kind() {
@@ -1303,5 +1340,56 @@ mod submit_behavior_tests {
         );
         assert_eq!(SubmitBehavior::parse("newline"), SubmitBehavior::Newline);
         assert_eq!(SubmitBehavior::parse("default"), SubmitBehavior::Default);
+    }
+
+    #[test]
+    fn modified_enter_leaves_newline_and_submit_to_js() {
+        for modifiers in [
+            Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                resolve_enter_outcome(SubmitBehavior::Default, true, modifiers),
+                EnterOutcome::Ignore
+            );
+            assert_eq!(
+                resolve_enter_outcome(SubmitBehavior::Submit, true, modifiers),
+                EnterOutcome::Ignore
+            );
+            assert_eq!(
+                resolve_enter_outcome(SubmitBehavior::Default, false, modifiers),
+                EnterOutcome::Ignore
+            );
+        }
+    }
+
+    #[test]
+    fn shift_enter_inserts_newline_on_multiline_submit_inputs() {
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_enter_outcome(SubmitBehavior::Submit, true, shift),
+            EnterOutcome::InsertNewline
+        );
+        assert_eq!(
+            resolve_enter_outcome(SubmitBehavior::BlurAndSubmit, true, shift),
+            EnterOutcome::InsertNewline
+        );
+        assert_eq!(
+            resolve_enter_outcome(SubmitBehavior::Submit, true, Modifiers::default()),
+            EnterOutcome::Submit { blur: false }
+        );
     }
 }

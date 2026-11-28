@@ -264,6 +264,12 @@ export const screens = [
     fixture: 'DeepTreeDispatchFixture',
   },
   {
+    id: 'textinput-enter-modifiers',
+    title: 'TextInput Enter key modifiers',
+    group: 'Input',
+    fixture: 'TextInputEnterModifiersFixture',
+  },
+  {
     id: 'scroll-reserve',
     title: 'Scroller width reserved in the layout',
     group: 'Views',
