@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/streetwriters/react-native-gpui-modules.git",
+  "commit": "7435b7f4dfdaa001f10099214ccbb23fe81f9c51",
+  "packages": [
+    "fs",
+    "gesture-handler",
+    "reanimated",
+    "safe-area-context",
+    "screens",
+    "svg",
+    "worklets"
+  ]
+}
