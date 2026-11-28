@@ -234,6 +234,12 @@ export const screens = [
     fixture: 'XhrHeadersFixture',
   },
   {
+    id: 'pressable-hover',
+    title: 'Pressable hover render props',
+    group: 'Input',
+    fixture: 'PressableHoverFixture',
+  },
+  {
     id: 'scroll-reserve',
     title: 'Scroller width reserved in the layout',
     group: 'Views',

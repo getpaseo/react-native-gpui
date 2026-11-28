@@ -314,6 +314,11 @@ export const renderScreen: Record<
       require('./components/XhrHeadersFixture').default,
       props,
     ),
+  'pressable-hover': props =>
+    React.createElement(
+      require('./components/PressableHoverFixture').default,
+      props,
+    ),
   'scroll-reserve': props =>
     React.createElement(
       require('./components/ScrollReserveFixture').default,
