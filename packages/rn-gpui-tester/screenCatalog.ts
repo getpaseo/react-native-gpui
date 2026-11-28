@@ -258,6 +258,12 @@ export const screens = [
     fixture: 'InteractionManagerFixture',
   },
   {
+    id: 'deep-tree-dispatch',
+    title: 'Deep tree dispatch diffing',
+    group: 'Views',
+    fixture: 'DeepTreeDispatchFixture',
+  },
+  {
     id: 'scroll-reserve',
     title: 'Scroller width reserved in the layout',
     group: 'Views',

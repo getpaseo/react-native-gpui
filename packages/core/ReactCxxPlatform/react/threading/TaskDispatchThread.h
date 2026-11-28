@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -14,6 +15,10 @@
 #include <mutex>
 #include <queue>
 #include <thread>
+
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 
 namespace facebook::react {
 
@@ -61,12 +66,23 @@ class TaskDispatchThread {
 
   void loop() noexcept;
 
+#ifdef __APPLE__
+  static void *threadEntry(void *self) noexcept;
+#endif
+
   std::mutex mutex_;
   std::condition_variable loopCv_;
   std::priority_queue<Task> queue_;
   std::atomic<bool> running_{true};
   std::string threadName_;
+#ifdef __APPLE__
+  // std::thread cannot choose a stack size; see TaskDispatchThread.cpp.
+  pthread_t thread_{};
+  bool joinable_{false};
+  std::atomic<std::thread::id> threadId_{};
+#else
   std::thread thread_;
+#endif
 
   std::promise<void> loopStoppedPromise_;
 };

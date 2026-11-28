@@ -11,6 +11,7 @@
 #include <folly/system/ThreadName.h>
 #include <cassert>
 #include <chrono>
+#include <exception>
 #include <future>
 #include <utility>
 
@@ -21,6 +22,23 @@
 #endif
 
 namespace facebook::react {
+
+#ifdef __APPLE__
+namespace {
+// Fabric's differ (calculateShadowViewMutations) recurses once per tree level
+// on this thread. Darwin gives secondary threads 512 KiB, which a debug build
+// of a deep app tree overflows; Linux gives them RLIMIT_STACK, 8 MiB by
+// default. Use the Linux size so both platforms commit the same trees.
+constexpr size_t kStackSize = 8 * 1024 * 1024;
+} // namespace
+
+void *TaskDispatchThread::threadEntry(void *self) noexcept {
+  auto *dispatcher = static_cast<TaskDispatchThread *>(self);
+  dispatcher->threadId_ = std::this_thread::get_id();
+  dispatcher->loop();
+  return nullptr;
+}
+#endif
 
 TaskDispatchThread::TaskDispatchThread(
     std::string_view threadName,
@@ -44,6 +62,19 @@ TaskDispatchThread::TaskDispatchThread(
     });
   });
 
+#elif defined(__APPLE__)
+  pthread_attr_t attributes;
+  pthread_attr_init(&attributes);
+  pthread_attr_setstacksize(&attributes, kStackSize);
+  int result = pthread_create(
+      &thread_, &attributes, &TaskDispatchThread::threadEntry, this);
+  pthread_attr_destroy(&attributes);
+  if (result != 0) {
+    // std::thread would throw here, which terminates in this noexcept
+    // constructor.
+    std::terminate();
+  }
+  joinable_ = true;
 #else
   thread_ = std::thread(&TaskDispatchThread::loop, this);
 #endif
@@ -52,13 +83,24 @@ TaskDispatchThread::TaskDispatchThread(
 TaskDispatchThread::~TaskDispatchThread() noexcept {
   quit();
 
+#ifdef __APPLE__
+  if (joinable_) {
+    pthread_join(thread_, nullptr);
+    joinable_ = false;
+  }
+#else
   if (thread_.joinable()) {
     thread_.join();
   }
+#endif
 }
 
 bool TaskDispatchThread::isOnThread() noexcept {
+#ifdef __APPLE__
+  return std::this_thread::get_id() == threadId_.load();
+#else
   return std::this_thread::get_id() == thread_.get_id();
+#endif
 }
 
 bool TaskDispatchThread::isRunning() noexcept {

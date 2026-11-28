@@ -331,6 +331,11 @@ export const renderScreen: Record<
       require('./components/InteractionManagerFixture').default,
       props,
     ),
+  'deep-tree-dispatch': props =>
+    React.createElement(
+      require('./components/DeepTreeDispatchFixture').default,
+      props,
+    ),
   'scroll-reserve': props =>
     React.createElement(
       require('./components/ScrollReserveFixture').default,
