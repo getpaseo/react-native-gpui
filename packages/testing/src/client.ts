@@ -565,6 +565,10 @@ export class DesktopApp {
     /** Native components made by `create`, and taken from the pool of removed ones instead. */
     nativeInstancesCreated: number;
     nativeInstancesRecycled: number;
+    /** Animated prop updates applied, the nodes the inherited-state pass visited, and the node snapshots copied for hooks. */
+    animatedPropsApplied: number;
+    inheritedNodesWalked: number;
+    snapshotsCopied: number;
   }> {
     return this.request('hostCounters', { reset: options.reset ?? false });
   }

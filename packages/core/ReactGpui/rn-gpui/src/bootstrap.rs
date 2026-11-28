@@ -2625,14 +2625,13 @@ pub fn run_with(mut config: DesktopAppConfig) {
                             || props.has_text_color
                         {
                             let mut target = None;
-                            store.update(cx, |store, cx| {
-                                target = store
-                                    .nodes
-                                    .get(&props.tag)
-                                    .cloned()
-                                    .map(|node| (node.read(cx).surface_id, node));
+                            store.update(cx, |store, _cx| {
+                                target = store.nodes.get(&props.tag).cloned();
                             });
-                            if let Some((surface_id, node)) = target {
+                            if let Some(node) = target {
+                                crate::counters::bump(
+                                    crate::counters::Counter::AnimatedPropsApplied,
+                                );
                                 node.update(cx, |node, cx| {
                                     if props.has_opacity {
                                         node.set_animated_opacity(props.opacity);
@@ -2652,7 +2651,7 @@ pub fn run_with(mut config: DesktopAppConfig) {
                                 });
                                 if props.has_transform || props.reset_transform {
                                     store.update(cx, |store, cx| {
-                                        store.refresh_inherited(surface_id, cx)
+                                        store.refresh_inherited_subtree(props.tag, cx)
                                     });
                                 }
                             }

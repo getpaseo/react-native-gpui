@@ -240,6 +240,9 @@ async fn serve_commands(
                     "nativeRootHolds": read(Counter::NativeRootHolds),
                     "nativeRootHeldMs": read(Counter::NativeRootHeldMicros) as f64 / 1000.0,
                     "nativeRootHoldsSkipped": read(Counter::NativeRootHoldsSkipped),
+                    "animatedPropsApplied": read(Counter::AnimatedPropsApplied),
+                    "inheritedNodesWalked": read(Counter::InheritedNodesWalked),
+                    "snapshotsCopied": read(Counter::SnapshotsCopied),
                 });
                 if params.get("reset").and_then(Value::as_bool).unwrap_or(false) {
                     reset();

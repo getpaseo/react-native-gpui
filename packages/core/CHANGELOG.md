@@ -2,6 +2,10 @@
 
 All notable changes to `@react-native-gpui/core` are listed here. Each version's section becomes the notes of its GitHub release.
 
+## Unreleased
+
+- An animated transform (a native-driver `Animated` or Reanimated rotation, for one) no longer costs a pass over the whole window on every frame: the runtime refreshes what the animated view and its subtree inherit, instead of copying every node's snapshot and walking every node of the surface. A spinner's tick visited every mounted node, 503 to 2,852 in Paseo's sidebar (1.3 to 11.7 ms a tick there); it now visits the spinner alone. The test driver's `hostCounters` reports `animatedPropsApplied`, `inheritedNodesWalked` and `snapshotsCopied`.
+
 ## 0.87.0-alpha.5 - 2026-11-26
 
 - The prebuilt runtime is published for Fabric only for now. `scripts/prebuilt-renderers.mjs` lists the renderers the workflow builds and the pin check expects; an app that selects Loom builds it from source.

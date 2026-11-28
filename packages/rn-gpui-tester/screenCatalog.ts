@@ -114,6 +114,12 @@ export const screens = [
     fixture: 'RoundedClipFixture',
   },
   {
+    id: 'frame-cost',
+    title: 'What a frame costs in a long list',
+    group: 'Views',
+    fixture: 'FrameCostFixture',
+  },
+  {
     id: 'opacity-group',
     title: 'Translucent views with children',
     group: 'Views',

@@ -220,6 +220,11 @@ export const renderScreen: Record<
       require('./components/RoundedClipFixture').default,
       props,
     ),
+  'frame-cost': props =>
+    React.createElement(
+      require('./components/FrameCostFixture').default,
+      props,
+    ),
   'opacity-group': props =>
     React.createElement(
       require('./components/OpacityGroupFixture').default,

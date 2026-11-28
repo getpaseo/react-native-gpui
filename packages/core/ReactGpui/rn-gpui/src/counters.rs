@@ -33,6 +33,12 @@ pub(crate) enum Counter {
     /// New native roots that did not hold the window: it was scrolling, or had
     /// held for too long lately.
     NativeRootHoldsSkipped,
+    /// Animated prop updates applied to a node.
+    AnimatedPropsApplied,
+    /// Nodes the inherited-state pass visited.
+    InheritedNodesWalked,
+    /// Node snapshots copied for the hooks' view of the tree.
+    SnapshotsCopied,
 }
 
 #[cfg(feature = "test-driver")]

@@ -2735,6 +2735,7 @@ impl Inherited {
     pub(crate) fn same(&self, other: &Inherited) -> bool {
         self.same_render_affecting(other)
             && self.origin_unscrolled == other.origin_unscrolled
+            && self.in_native_slot == other.in_native_slot
             && self.scrollers.len() == other.scrollers.len()
             && self
                 .scrollers

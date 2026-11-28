@@ -1222,6 +1222,7 @@ impl ViewStore {
     fn record_subtree_nodes(&mut self, tags: &[i32], cx: &App) {
         for tag in tags {
             if let Some(entity) = self.nodes.get(tag) {
+                crate::counters::bump(crate::counters::Counter::SnapshotsCopied);
                 let snapshot = entity.read(cx).snapshot();
                 self.snapshots.insert(*tag, snapshot);
             }
@@ -1236,6 +1237,10 @@ impl ViewStore {
     /// Re-reads every node, for the paths that mutate the tree outside a batch.
     fn rebuild_snapshots(&mut self, cx: &App) {
         self.snapshots.clear();
+        crate::counters::add(
+            crate::counters::Counter::SnapshotsCopied,
+            self.nodes.len() as u64,
+        );
         for (tag, entity) in &self.nodes {
             let snapshot = entity.read(cx).snapshot();
             self.snapshots.insert(*tag, snapshot);
@@ -1309,6 +1314,51 @@ impl ViewStore {
     }
 }
 
+impl ViewStore {
+    /// Refreshes the inherited state of `tag` and its subtree alone, after a
+    /// change to that node only: an animated transform, which no ancestor or
+    /// sibling inherits.
+    pub(crate) fn refresh_inherited_subtree(&mut self, tag: i32, cx: &mut Context<Self>) {
+        let Some(node) = self.nodes.get(&tag).cloned() else {
+            return;
+        };
+        self.record_subtree_nodes(&[tag], cx);
+        let top_inset = self.top_inset;
+        let tree = self.tree_view(cx);
+        let parent = node
+            .read(cx)
+            .parent
+            .as_ref()
+            .and_then(|parent| parent.upgrade())
+            .map(|parent| {
+                let view = parent.read(cx);
+                let own = view.inherit_input(&tree);
+                let input = child_input(&own, modal_children(view, cx), &node, cx);
+                (view.inherited.clone(), input)
+            });
+        refresh_inherited_tree(node, top_inset, parent, &tree, cx);
+    }
+}
+
+fn modal_children(view: &RNNodeView, cx: &App) -> usize {
+    view.children
+        .iter()
+        .filter(|(_, child)| child.read(cx).view.accessibility_modal)
+        .count()
+}
+
+/// What `child` inherits from its parent's own input.
+fn child_input(
+    parent: &InheritInput,
+    modal_children: usize,
+    child: &Entity<RNNodeView>,
+    cx: &App,
+) -> InheritInput {
+    let mut input = parent.clone();
+    input.other_modal_child = modal_children > usize::from(child.read(cx).view.accessibility_modal);
+    input
+}
+
 /// One node's refreshed state, computed while the tree is alive and applied
 /// after it is dropped.
 struct InheritedUpdate {
@@ -1333,6 +1383,7 @@ fn refresh_inherited_tree(
         vec![(node, parent)];
 
     while let Some((node, parent)) = pending.pop() {
+        crate::counters::bump(crate::counters::Counter::InheritedNodesWalked);
         let own = node.read(cx).inherit_input(tree);
         let inherited = inherit(parent.as_ref().map(|(p, i)| (p, i)), &own);
         let children: Vec<Entity<RNNodeView>> = node
@@ -1341,10 +1392,7 @@ fn refresh_inherited_tree(
             .iter()
             .map(|(_, child)| child.clone())
             .collect();
-        let modal_children = children
-            .iter()
-            .filter(|child| child.read(cx).view.accessibility_modal)
-            .count();
+        let modal_children = modal_children(node.read(cx), cx);
         let (renderer_frame, renderer_decoration, changed, render_affecting) = {
             let view = node.read(cx);
             let frame = crate::extensions::component_renderer(&view.component)
@@ -1359,9 +1407,7 @@ fn refresh_inherited_tree(
             )
         };
         for child in children {
-            let child_is_modal = child.read(cx).view.accessibility_modal;
-            let mut parent_input = own.clone();
-            parent_input.other_modal_child = modal_children > usize::from(child_is_modal);
+            let parent_input = child_input(&own, modal_children, &child, cx);
             pending.push((child, Some((inherited.clone(), parent_input))));
         }
         updates.push(InheritedUpdate {
