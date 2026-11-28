@@ -326,6 +326,11 @@ export const renderScreen: Record<
     ),
   'on-layout': props =>
     React.createElement(require('./components/OnLayoutFixture').default, props),
+  'interaction-manager': props =>
+    React.createElement(
+      require('./components/InteractionManagerFixture').default,
+      props,
+    ),
   'scroll-reserve': props =>
     React.createElement(
       require('./components/ScrollReserveFixture').default,

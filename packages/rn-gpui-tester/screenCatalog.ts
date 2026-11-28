@@ -252,6 +252,12 @@ export const screens = [
     fixture: 'OnLayoutFixture',
   },
   {
+    id: 'interaction-manager',
+    title: 'InteractionManager compatibility',
+    group: 'APIs',
+    fixture: 'InteractionManagerFixture',
+  },
+  {
     id: 'scroll-reserve',
     title: 'Scroller width reserved in the layout',
     group: 'Views',

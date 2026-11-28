@@ -11,4 +11,18 @@ const {
 
 installDesktopWindowContext();
 
-module.exports = require('react-native');
+const ReactNative = require('react-native');
+
+// React Native 0.87 removed InteractionManager (production exports nothing;
+// development installs a throwing getter). Libraries written for 0.86 still
+// call it, so the desktop entry restores 0.86's stub.
+Object.defineProperty(ReactNative, 'InteractionManager', {
+  configurable: true,
+  enumerable: true,
+  get() {
+    return require('./src-gpui/Libraries/Interaction/InteractionManager')
+      .default;
+  },
+});
+
+module.exports = ReactNative;
