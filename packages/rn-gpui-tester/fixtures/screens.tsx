@@ -319,6 +319,11 @@ export const renderScreen: Record<
       require('./components/PressableHoverFixture').default,
       props,
     ),
+  'websocket-close': props =>
+    React.createElement(
+      require('./components/WebSocketCloseFixture').default,
+      props,
+    ),
   'scroll-reserve': props =>
     React.createElement(
       require('./components/ScrollReserveFixture').default,

@@ -101,6 +101,8 @@ fn main() {
     for changed_platform_source in [
         "react/io/ImageLoaderModule.cpp",
         "react/io/ImageLoaderModule.h",
+        "react/io/WebSocketModule.cpp",
+        "react/io/WebSocketModule.h",
         "react/runtime/ReactCxxTurboModuleProvider.cpp",
         "react/runtime/ReactCxxTurboModuleProvider.h",
         "react/runtime/ReactHost.cpp",

@@ -240,6 +240,12 @@ export const screens = [
     fixture: 'PressableHoverFixture',
   },
   {
+    id: 'websocket-close',
+    title: 'WebSocket close and failure cleanup',
+    group: 'Network',
+    fixture: 'WebSocketCloseFixture',
+  },
+  {
     id: 'scroll-reserve',
     title: 'Scroller width reserved in the layout',
     group: 'Views',
