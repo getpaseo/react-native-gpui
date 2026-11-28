@@ -4733,9 +4733,28 @@ impl Render for RNNodeView {
             && self.view.border_widths.left == self.view.border_widths.top
             && self.view.border_widths.left == self.view.border_widths.right
             && self.view.border_widths.left == self.view.border_widths.bottom;
+        let radius_scale = scale_x.min(scale_y);
+        let side_widths = crate::border_sides::Widths {
+            left: self.view.border_widths.left * scale_x,
+            top: self.view.border_widths.top * scale_y,
+            right: self.view.border_widths.right * scale_x,
+            bottom: self.view.border_widths.bottom * scale_y,
+        };
+        let side_radii = crate::border_sides::Radii {
+            tl: radii.tl * radius_scale,
+            tr: radii.tr * radius_scale,
+            br: radii.br * radius_scale,
+            bl: radii.bl * radius_scale,
+        };
+        let paints_sides = crate::border_sides::paints_sides(
+            border_colors,
+            side_widths,
+            side_radii,
+            self.view.border_styles.iter().all(|s| *s == 0),
+        );
         let mut border_rules = Vec::new();
         for (edge, x, y, length, thickness, horizontal) in edges {
-            if uniform_border {
+            if uniform_border || paints_sides {
                 break;
             }
             let color = border_colors[edge];
@@ -4767,6 +4786,29 @@ impl Render for RNNodeView {
             radii.bottom_right = Some(px(self.view.border_radii.br * scale).into());
             radii.bottom_left = Some(px(self.view.border_radii.bl * scale).into());
             element = element.child(ring);
+        }
+        if paints_sides {
+            // Rule strips are straight, so they cannot follow the ring around a
+            // corner, and they leave the rounded clip once rotated.
+            element = element.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        for (path, color) in crate::border_sides::side_paths(
+                            bounds,
+                            side_widths,
+                            side_radii,
+                            border_colors,
+                        ) {
+                            window.paint_path(path, style::color(color));
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
         }
         if !border_rules.is_empty() {
             let mut border_clip = div()

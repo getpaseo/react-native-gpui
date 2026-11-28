@@ -76,6 +76,45 @@ test('a bottom edge paints under a border radius', async () => {
   expect(at(50, 48)).toBe(RED);
 });
 
+/**
+ * Samples a 100 point round box by angle and distance from its center. A
+ * rotated box's screenshot is its rotated bounding box, so points are taken
+ * from the image's center, at the scale of the unrotated box's screenshot.
+ */
+async function ring(id: string) {
+  const scale = (await shot('border-arc-0')).scale;
+  const image = PNG.sync.read(await app.getByTestId(id).screenshot());
+  return (radius: number, degrees: number) => {
+    const angle = (degrees * Math.PI) / 180;
+    const x = Math.round(image.width / 2 + radius * Math.cos(angle) * scale);
+    const y = Math.round(image.height / 2 - radius * Math.sin(angle) * scale);
+    const o = (y * image.width + x) * 4;
+    return [...image.data.subarray(o, o + 3)].join(',');
+  };
+}
+
+test('a rounded box colors its top side along the arc between the corner diagonals', async () => {
+  const at = await ring('border-arc-0');
+  expect(at(45, 90)).toBe(RED);
+  expect(at(45, 60)).toBe(RED);
+  expect(at(45, 120)).toBe(RED);
+  expect(at(45, 30)).toBe(WHITE);
+  expect(at(45, 150)).toBe(WHITE);
+  expect(at(45, 270)).toBe(WHITE);
+  expect(at(0, 0)).toBe(WHITE);
+});
+
+test('a rotated rounded box turns its colored arc and keeps it inside the circle', async () => {
+  const at = await ring('border-arc-45');
+  expect(at(45, 45)).toBe(RED);
+  expect(at(45, 15)).toBe(RED);
+  expect(at(45, 75)).toBe(RED);
+  expect(at(45, 120)).toBe(WHITE);
+  expect(at(45, 330)).toBe(WHITE);
+  expect(at(54, 10)).not.toBe(RED);
+  expect(at(54, 45)).not.toBe(RED);
+});
+
 test('a dashed bottom edge has gaps', async () => {
   const { at } = await shot('border-bottom-dashed');
   const row = Array.from({ length: 96 }, (_, x) => at(x + 2, 48));

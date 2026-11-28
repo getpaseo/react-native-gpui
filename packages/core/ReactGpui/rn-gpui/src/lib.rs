@@ -1,6 +1,7 @@
 pub(crate) mod accessibility;
 pub(crate) mod animation_policy;
 pub mod app_hooks;
+mod border_sides;
 pub mod builtins;
 pub(crate) mod counters;
 mod cpp_host;

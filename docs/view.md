@@ -263,7 +263,7 @@ A press on a `draggable` view that moves 4 points starts a drag: the press is ca
 
 ## Borders
 
-Borders follow React Native: `borderWidth` and `borderColor` set all four sides, and `borderTopWidth`, `borderRightWidth`, `borderBottomWidth`, `borderLeftWidth` and the matching `...Color` props set one side with its own width and color. A side with a width and a color paints, also when no other side does and under a `borderRadius`. `borderStyle` is `solid`, `dashed` or `dotted`. A width under one device pixel, such as `StyleSheet.hairlineWidth` on a 1x display, may not show.
+Borders follow React Native: `borderWidth` and `borderColor` set all four sides, and `borderTopWidth`, `borderRightWidth`, `borderBottomWidth`, `borderLeftWidth` and the matching `...Color` props set one side with its own width and color. A side with a width and a color paints, also when no other side does and under a `borderRadius`. On a rounded view with solid borders, each side's color covers its part of the ring, split at the corners along the line from the outer to the inner corner, as on iOS and Android: a circle with only `borderTopColor` set shows an arc of the top quarter. Dashed and dotted sides on a rounded view are straight strips that do not follow the corners. `borderStyle` is `solid`, `dashed` or `dotted`. A width under one device pixel, such as `StyleSheet.hairlineWidth` on a 1x display, may not show.
 
 ## Modifier keys on presses
 

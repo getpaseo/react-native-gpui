@@ -1,5 +1,6 @@
 /**
- * Borders set on one side or two, with different widths and colors per side.
+ * Borders set on one side or two, with different widths and colors per side,
+ * square and rounded.
  *
  * @format
  */
@@ -56,6 +57,22 @@ export default function SideBordersFixture() {
           borderBottomColor: '#ff0000',
         }}
       />
+      {[0, 45].map(degrees => (
+        <View
+          key={degrees}
+          testID={`border-arc-${degrees}`}
+          style={{
+            width: 100,
+            height: 100,
+            backgroundColor: '#ffffff',
+            borderRadius: 50,
+            borderWidth: 10,
+            borderColor: 'transparent',
+            borderTopColor: '#ff0000',
+            transform: [{ rotate: `${degrees}deg` }],
+          }}
+        />
+      ))}
       <View
         testID="border-bottom-dashed"
         style={{
