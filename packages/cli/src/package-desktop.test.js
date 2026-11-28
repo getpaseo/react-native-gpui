@@ -304,6 +304,24 @@ describe('toPackagerConfig', () => {
     expect(config.resources).toEqual(['build/index.bundle', 'build/assets']);
   });
 
+  test('macOS packages seal the app with an ad-hoc signature', () => {
+    const config = toPackagerConfig(desktopConfig(), build({ os: 'macos' }));
+    expect(config.macos.signingIdentity).toBe('-');
+  });
+
+  test('ad-hoc macOS apps can load their bundled libraries without a Team ID', () => {
+    const context = build({ os: 'macos' });
+    const config = toPackagerConfig(desktopConfig(), context);
+    expect(config.macos.entitlements).toBeTypeOf('string');
+    const entitlements = fs.readFileSync(
+      path.resolve(context.crateDir, config.macos.entitlements),
+      'utf8',
+    );
+    expect(entitlements).toMatch(
+      /<key>com\.apple\.security\.cs\.disable-library-validation<\/key>\s*<true\s*\/>/u,
+    );
+  });
+
   test('collected Node addons ship as the node-addons resource folder', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rn-gpui-res-'));
     roots.push(root);
