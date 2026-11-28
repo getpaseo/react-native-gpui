@@ -324,6 +324,8 @@ export const renderScreen: Record<
       require('./components/WebSocketCloseFixture').default,
       props,
     ),
+  'on-layout': props =>
+    React.createElement(require('./components/OnLayoutFixture').default, props),
   'scroll-reserve': props =>
     React.createElement(
       require('./components/ScrollReserveFixture').default,

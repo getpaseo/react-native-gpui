@@ -246,6 +246,12 @@ export const screens = [
     fixture: 'WebSocketCloseFixture',
   },
   {
+    id: 'on-layout',
+    title: 'onLayout across components',
+    group: 'Views',
+    fixture: 'OnLayoutFixture',
+  },
+  {
     id: 'scroll-reserve',
     title: 'Scroller width reserved in the layout',
     group: 'Views',
