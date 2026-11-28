@@ -483,6 +483,24 @@ impl ViewStore {
         .detach();
     }
 
+    /// Carries a change in whether `parent` is painted as a group, after a
+    /// child was inserted into it or removed from it, to its ancestors.
+    fn carry_child_effect_group_change(
+        &mut self,
+        surface_id: i32,
+        parent: &Entity<RNNodeView>,
+        effects: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let (counted, grandparent) = {
+            let parent = parent.read(cx);
+            (parent.native_surface_counted, parent.parent_tag_cached())
+        };
+        if counted {
+            self.carry_native_surface_delta(surface_id, grandparent, 0, effects, cx);
+        }
+    }
+
     /// Carries `native` more native surfaces and `effects` more nodes painted
     /// as groups from `parent_tag` up to the surface root.
     fn carry_native_surface_delta(
@@ -766,10 +784,13 @@ impl ViewStore {
                             if let Some(parent) =
                                 parent_tag.and_then(|tag| self.nodes.get(&tag).cloned())
                             {
-                                parent.update(cx, |parent, cx| {
-                                    parent.remove_child(op.tag);
+                                let effects = parent.update(cx, |parent, cx| {
                                     cx.notify();
+                                    parent.remove_child(op.tag)
                                 });
+                                self.carry_child_effect_group_change(
+                                    surface_id, &parent, effects, cx,
+                                );
                             }
                         }
                     }
@@ -822,10 +843,11 @@ impl ViewStore {
                         );
                         let parent_ref = parent.downgrade();
                         let previous_children = parent.read(cx).child_tags();
-                        parent.update(cx, |parent, cx| {
-                            parent.insert_child(index, op.tag, child.clone());
+                        let effects = parent.update(cx, |parent, cx| {
                             cx.notify();
+                            parent.insert_child(index, op.tag, child.clone())
                         });
+                        self.carry_child_effect_group_change(surface_id, &parent, effects, cx);
                         child.update(cx, |child, _cx| {
                             child.set_parent(Some(parent_ref), Some(op.parent_tag))
                         });
@@ -900,10 +922,11 @@ impl ViewStore {
                             Some(op.parent_tag),
                             cx,
                         );
-                        parent.update(cx, |parent, cx| {
-                            parent.remove_child(op.tag);
+                        let effects = parent.update(cx, |parent, cx| {
                             cx.notify();
+                            parent.remove_child(op.tag)
                         });
+                        self.carry_child_effect_group_change(surface_id, &parent, effects, cx);
                         self.record_subtree_nodes(&[op.parent_tag], cx);
                     } else if let Some(root) = self.roots.get(&surface_id).cloned() {
                         self.remove_native_surface_from_ancestors(surface_id, op.tag, None, cx);
@@ -1523,10 +1546,11 @@ fn release_retained_subtree_here(store: &mut ViewStore, tag: i32, cx: &mut Conte
         .and_then(|node| node.read(cx).parent.clone())
         .and_then(|parent| parent.upgrade())
     {
-        parent.update(cx, |parent, cx| {
-            parent.remove_child(tag);
+        let effects = parent.update(cx, |parent, cx| {
             cx.notify();
+            parent.remove_child(tag)
         });
+        store.carry_child_effect_group_change(surface_id, &parent, effects, cx);
     }
     let surface_id = store
         .nodes
@@ -1801,9 +1825,36 @@ mod test_app_context_tests {
                 insert(2, 1),
                 translucent(create(3, "View")),
                 insert(3, 2),
+                create(4, "View"),
+                insert(4, 3),
             ],
         );
         assert_eq!(effect_count_of(cx, &store, 3), Some(1), "its own");
+        assert_eq!(effect_count_of(cx, &store, 2), Some(1));
+        assert_eq!(effect_count_of(cx, &store, 1), Some(1));
+
+        apply(cx, &store, vec![remove(3, 2)]);
+        assert_eq!(effect_count_of(cx, &store, 2), Some(0));
+        assert_eq!(effect_count_of(cx, &store, 1), Some(0));
+    }
+
+    #[gpui::test]
+    fn a_translucent_leaf_counts_only_while_it_has_children(cx: &mut TestAppContext) {
+        let (store, _root) = store_with_root(cx);
+        apply(
+            cx,
+            &store,
+            vec![
+                create(1, "View"),
+                insert(1, -1),
+                translucent(create(2, "View")),
+                insert(2, 1),
+            ],
+        );
+        assert_eq!(effect_count_of(cx, &store, 2), Some(0));
+        assert_eq!(effect_count_of(cx, &store, 1), Some(0));
+
+        apply(cx, &store, vec![create(3, "View"), insert(3, 2)]);
         assert_eq!(effect_count_of(cx, &store, 2), Some(1));
         assert_eq!(effect_count_of(cx, &store, 1), Some(1));
 
@@ -1823,6 +1874,8 @@ mod test_app_context_tests {
                 insert(1, -1),
                 translucent(create(2, "View")),
                 insert(2, 1),
+                create(3, "View"),
+                insert(3, 2),
             ],
         );
         assert_eq!(effect_count_of(cx, &store, 1), Some(1));

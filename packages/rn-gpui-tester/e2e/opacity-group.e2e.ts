@@ -22,7 +22,7 @@ beforeAll(async () => {
     disableAnimations: true,
     offscreen: true,
   });
-  await app.setWindowSize(1024, 768);
+  await app.setWindowSize(1024, 1000);
   await desktopExpect(
     app.getByTestId('tester-screen-opacity-group'),
   ).toBeVisible();
@@ -56,4 +56,32 @@ test.each([
 test('opacity-nested multiplies the two fades: a quarter strength', async () => {
   expect(await faded('opacity-nested', 0.25)).toBeGreaterThan(200);
   expect(await faded('opacity-nested')).toBe(0);
+});
+
+async function scrollStrategy(id: string) {
+  const [node] = await app.query('testID', id, true);
+  const props = (await app.getProps((node as { tag: number }).tag)) as {
+    scrollStrategy: string | null;
+  };
+  return props.scrollStrategy;
+}
+
+test('a scroll view holding only translucent leaves keeps the composited scroll', async () => {
+  expect(await scrollStrategy('opacity-scroll-leaf')).toBe('GpuiLayer');
+  expect(await faded('opacity-scroll-leaf')).toBeGreaterThan(200);
+});
+
+test('a translucent view is a group only while it holds children', async () => {
+  expect(await scrollStrategy('opacity-scroll-group')).toBe('ManualOffset');
+  await app.getByTestId('opacity-scroll-ungroup').click();
+  await desktopExpect(
+    app.getByTestId('opacity-scroll-ungroup-label'),
+  ).toHaveText('Add child');
+  expect(await scrollStrategy('opacity-scroll-group')).toBe('GpuiLayer');
+  await app.getByTestId('opacity-scroll-ungroup').click();
+  await desktopExpect(
+    app.getByTestId('opacity-scroll-ungroup-label'),
+  ).toHaveText('Remove child');
+  expect(await scrollStrategy('opacity-scroll-group')).toBe('ManualOffset');
+  expect(await faded('opacity-scroll-group')).toBeGreaterThan(200);
 });

@@ -17,6 +17,6 @@ JavaScript runs much slower in development mode. Test performance in a release b
 
 ## Expensive styles
 
-Large translucent areas, large blurred shadows, `filter` and `mixBlendMode` cost more to draw than opaque views. A view with `opacity` below 1 that draws more than one shape is drawn into an offscreen texture first. If a view that moves has an expensive style, simplify the style or limit its size, and check the frame rate with the [Perf Monitor](perfmonitor).
+Large translucent areas, large blurred shadows, `filter` and `mixBlendMode` cost more to draw than opaque views. A view with `opacity` below 1 that has children is drawn into an offscreen texture first. A `ScrollView` whose content holds such a view, a `filter`, a `mixBlendMode` or a `MaskedView` moves its content itself instead of scrolling a cached GPU layer, and paints all of its content again on every scroll frame. A translucent view without children (a faded `Text`, a dimmed dot) fades each shape it draws and keeps the cached layer. If a view that moves has an expensive style, simplify the style or limit its size, and check the frame rate with the [Perf Monitor](perfmonitor).
 
 A `ScrollView` whose content contains a native view or one of the effects above scrolls on a slower path, which redraws the content on each frame instead of moving cached tiles.

@@ -1745,13 +1745,17 @@ impl RNNodeView {
         self.parent_tag_cache.set(tag);
     }
 
-    pub fn insert_child(&mut self, index: usize, tag: i32, child: Entity<RNNodeView>) {
+    /// Returns the change in the subtree's count of nodes painted as groups.
+    pub fn insert_child(&mut self, index: usize, tag: i32, child: Entity<RNNodeView>) -> i64 {
         let index = index.min(self.children.len());
         self.children.insert(index, (tag, child));
+        self.sync_effect_group()
     }
 
-    pub fn remove_child(&mut self, tag: i32) {
+    /// Returns the change in the subtree's count of nodes painted as groups.
+    pub fn remove_child(&mut self, tag: i32) -> i64 {
         self.children.retain(|(child_tag, _)| *child_tag != tag);
+        self.sync_effect_group()
     }
 
     /// Whether any node in this subtree, this one included, renders a native
@@ -1838,10 +1842,11 @@ impl RNNodeView {
         self.effect_group_descendants > 0
     }
 
-    /// Whether this node's props make its content a group of its own: a
-    /// translucent view, a blur or drop shadow, a blend mode or isolation.
+    /// Whether this node's content is painted as a group of its own: a
+    /// translucent view with children, a blur or drop shadow, a blend mode or
+    /// isolation. A translucent leaf fades each primitive it paints instead.
     fn props_form_effect_group(&self) -> bool {
-        self.view.opacity < 1.0
+        (self.view.opacity < 1.0 && !self.children.is_empty())
             || self.view.mix_blend_mode != 0
             || self.view.isolate
             || self.mask_children
