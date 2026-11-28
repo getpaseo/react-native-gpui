@@ -954,6 +954,134 @@ pub fn measure_text(text: &str, style: &TextStyle, max_width: Option<f32>) -> Op
     })
 }
 
+/// One styled run inside a [`RichParagraph`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichTextRun {
+    pub text: String,
+    /// Font family; empty uses the system UI font and `"monospace"` uses the monospace stack.
+    pub family: String,
+    pub size: f32,
+    /// 100 to 900.
+    pub weight: u16,
+    pub italic: bool,
+    /// ARGB text color.
+    pub color: u32,
+    /// ARGB background highlight, or `0` for none.
+    pub background_color: u32,
+    /// Zero for the font's own line height.
+    pub line_height: f32,
+    pub letter_spacing: f32,
+    pub underline: bool,
+    pub strikethrough: bool,
+}
+
+impl Default for RichTextRun {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            family: String::new(),
+            size: 14.0,
+            weight: 400,
+            italic: false,
+            color: 0xFF00_0000,
+            background_color: 0,
+            line_height: 0.0,
+            letter_spacing: 0.0,
+            underline: false,
+            strikethrough: false,
+        }
+    }
+}
+
+/// Paragraph alignment for [`RichParagraph`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RichTextAlign {
+    #[default]
+    Natural,
+    Left,
+    Center,
+    Right,
+    Start,
+    End,
+}
+
+/// Multi-run styled text shaped, painted, and hit-tested through `rn-gpui`'s text service.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RichParagraph {
+    pub runs: Vec<RichTextRun>,
+    pub text_align: RichTextAlign,
+    /// Lines to show before truncating, or `0` for unlimited.
+    pub max_lines: u32,
+}
+
+impl RichParagraph {
+    fn to_flat(&self) -> ParagraphFlat {
+        let text_align = match self.text_align {
+            RichTextAlign::Natural => 0,
+            RichTextAlign::Left => 1,
+            RichTextAlign::Center => 2,
+            RichTextAlign::Right => 3,
+            RichTextAlign::Start => 5,
+            RichTextAlign::End => 6,
+        };
+        ParagraphFlat {
+            fragments: self
+                .runs
+                .iter()
+                .map(|run| TextFragmentFlat {
+                    text: run.text.clone(),
+                    font_family: run.family.clone(),
+                    font_size: run.size,
+                    font_weight: run.weight,
+                    italic: run.italic,
+                    color: run.color,
+                    line_height: run.line_height,
+                    letter_spacing: run.letter_spacing,
+                    underline: run.underline,
+                    strikethrough: run.strikethrough,
+                    background_color: run.background_color,
+                    ..Default::default()
+                })
+                .collect(),
+            max_lines: self.max_lines as i32,
+            text_align,
+            ..Default::default()
+        }
+    }
+}
+
+/// Shapes `paragraph` wrapped to `max_width` when given and returns its extent
+/// using Fabric's exact text shaping and device-scale height rounding.
+pub fn measure_rich_text(paragraph: &RichParagraph, max_width: Option<f32>) -> Option<TextExtent> {
+    let service = TEXT_SERVICE.get()?;
+    let flat = paragraph.to_flat();
+    let shaped = service.shape(&flat, max_width.unwrap_or(f32::MAX));
+    let scale = device_scale();
+    Some(TextExtent {
+        width: shaped.width,
+        height: (shaped.height * scale).round() / scale,
+    })
+}
+
+/// Builds a GPUI element that paints `paragraph` at `width` x `height`.
+pub fn rich_text_element(paragraph: &RichParagraph, width: f32, height: f32) -> gpui::Canvas<()> {
+    paragraph_element(&paragraph.to_flat(), width, height, None)
+}
+
+/// Returns the UTF-8 byte offset inside `paragraph` closest to `(x, y)` at `width`.
+pub fn rich_text_index_at(paragraph: &RichParagraph, width: f32, x: f32, y: f32) -> Option<usize> {
+    text_index_at(&paragraph.to_flat(), width, x.max(0.0), y)
+}
+
+/// Returns `(x, y, width, height)` rectangles covering UTF-8 byte `range` inside `paragraph`.
+pub fn rich_text_range_rects(
+    paragraph: &RichParagraph,
+    width: f32,
+    range: std::ops::Range<usize>,
+) -> Vec<(f32, f32, f32, f32)> {
+    text_range_rects(&paragraph.to_flat(), width, range)
+}
+
 /// The height of the paragraph laid out on one line, or 0 when it is empty.
 pub(crate) fn single_line_height(paragraph: &ParagraphFlat) -> f32 {
     TEXT_SERVICE
@@ -1471,5 +1599,110 @@ mod font_name_tests {
     #[test]
     fn a_plain_family_is_unchanged() {
         assert_eq!(normalized_font_name("Material Icons"), "materialicons");
+    }
+}
+
+#[cfg(test)]
+mod rich_text_tests {
+    use super::{
+        install_measure_handler, measure_rich_text, rich_text_element, rich_text_index_at,
+        rich_text_range_rects, RichParagraph, RichTextAlign, RichTextRun,
+    };
+    use gpui::IntoElement;
+
+    fn sample_paragraph() -> RichParagraph {
+        RichParagraph {
+            runs: vec![
+                RichTextRun {
+                    text: "Hello ".to_string(),
+                    size: 15.0,
+                    color: 0xFF11_1111,
+                    ..Default::default()
+                },
+                RichTextRun {
+                    text: "bold italic link".to_string(),
+                    size: 15.0,
+                    weight: 700,
+                    italic: true,
+                    underline: true,
+                    color: 0xFF00_66CC,
+                    ..Default::default()
+                },
+                RichTextRun {
+                    text: " and ".to_string(),
+                    size: 15.0,
+                    color: 0xFF11_1111,
+                    ..Default::default()
+                },
+                RichTextRun {
+                    text: "inline_code".to_string(),
+                    family: "monospace".to_string(),
+                    size: 15.0,
+                    color: 0xFF22_2222,
+                    background_color: 0xFFEF_F0F2,
+                    ..Default::default()
+                },
+            ],
+            text_align: RichTextAlign::Left,
+            max_lines: 0,
+        }
+    }
+
+    #[gpui::test]
+    fn multi_run_measures_and_wraps_within_max_width(cx: &mut gpui::TestAppContext) {
+        cx.update(install_measure_handler);
+        let paragraph = sample_paragraph();
+        let unconstrained = measure_rich_text(&paragraph, None).expect("text service installed");
+        let wrapped = measure_rich_text(&paragraph, Some(90.0)).expect("text service installed");
+        assert!(unconstrained.width > 90.0);
+        assert!(wrapped.width <= 90.0 + 0.5);
+        assert!(wrapped.height > unconstrained.height);
+    }
+
+    #[gpui::test]
+    fn range_rects_and_index_at_locate_middle_run(cx: &mut gpui::TestAppContext) {
+        cx.update(install_measure_handler);
+        let paragraph = RichParagraph {
+            runs: vec![
+                RichTextRun {
+                    text: "Prefix ".to_string(),
+                    size: 15.0,
+                    ..Default::default()
+                },
+                RichTextRun {
+                    text: "target".to_string(),
+                    size: 15.0,
+                    underline: true,
+                    color: 0xFF00_66CC,
+                    ..Default::default()
+                },
+                RichTextRun {
+                    text: " suffix".to_string(),
+                    size: 15.0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let extent = measure_rich_text(&paragraph, Some(300.0)).expect("text service installed");
+        let rects = rich_text_range_rects(&paragraph, extent.width.max(1.0), 7..13);
+        assert_eq!(rects.len(), 1);
+        let (x, y, w, h) = rects[0];
+        assert!(w > 0.0 && h > 0.0);
+        let hit = rich_text_index_at(&paragraph, extent.width.max(1.0), x + w * 0.5, y + h * 0.5)
+            .expect("index hit inside target rect");
+        assert!(
+            (7..=13).contains(&hit),
+            "expected index in 7..=13, got {hit}"
+        );
+    }
+
+    #[gpui::test]
+    fn rich_text_element_builds_canvas(cx: &mut gpui::TestAppContext) {
+        cx.update(install_measure_handler);
+        let paragraph = sample_paragraph();
+        let extent = measure_rich_text(&paragraph, Some(240.0)).expect("text service installed");
+        let _element =
+            rich_text_element(&paragraph, extent.width, extent.height).into_any_element();
     }
 }

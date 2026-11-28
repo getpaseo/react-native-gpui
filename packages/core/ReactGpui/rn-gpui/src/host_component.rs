@@ -782,7 +782,10 @@ impl MeasureConstraint {
     }
 }
 
-pub use crate::text::{measure_text, TextExtent, TextStyle};
+pub use crate::text::{
+    measure_rich_text, measure_text, rich_text_element, rich_text_index_at, rich_text_range_rects,
+    RichParagraph, RichTextAlign, RichTextRun, TextExtent, TextStyle,
+};
 
 /// A size a component measured, in DIPs.
 #[derive(Clone, Copy, Debug, PartialEq)]
