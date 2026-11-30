@@ -1,0 +1,14 @@
+{
+  "name": "@react-native-gpui/v8",
+  "version": "0.0.0-poc.0",
+  "description": "V8 JS engine for react-native-gpui (proof of concept, Linux x64)",
+  "license": "MIT",
+  "private": true,
+  "files": [
+    "desktop",
+    "include",
+    "lib",
+    "scripts",
+    "react-native.config.js"
+  ]
+}

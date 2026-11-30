@@ -1,0 +1,144 @@
+// Smoke test for the V8 JSI runtime: build with scripts/test-runtime.sh.
+#include "V8Runtime.h"
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace jsi = facebook::jsi;
+
+static int failures = 0;
+#define EXPECT(cond)                                              \
+  do {                                                            \
+    if (!(cond)) {                                                \
+      std::fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); \
+      failures++;                                                 \
+    }                                                             \
+  } while (0)
+
+static jsi::Value eval(jsi::Runtime& rt, const char* code) {
+  return rt.evaluateJavaScript(std::make_shared<jsi::StringBuffer>(code), "test.js");
+}
+
+struct Counter : jsi::HostObject {
+  int n = 0;
+  jsi::Value get(jsi::Runtime& rt, const jsi::PropNameID& name) override {
+    if (name.utf8(rt) == "n") return n;
+    if (name.utf8(rt) == "0") return 42;
+    return jsi::Value::undefined();
+  }
+  void set(jsi::Runtime& rt, const jsi::PropNameID& name, const jsi::Value& v) override {
+    if (name.utf8(rt) == "n") n = static_cast<int>(v.getNumber());
+  }
+  std::vector<jsi::PropNameID> getPropertyNames(jsi::Runtime& rt) override {
+    return jsi::PropNameID::names(rt, "n");
+  }
+};
+
+struct State : jsi::NativeState {
+  int value;
+  explicit State(int v) : value(v) {}
+};
+
+// TurboModule's shape: get() caches each value on a plain object whose
+// prototype is this host object.
+struct CachingModule : jsi::HostObject {
+  std::unique_ptr<jsi::Object> representation;
+  int gets = 0;
+  jsi::Value get(jsi::Runtime& rt, const jsi::PropNameID& name) override {
+    gets++;
+    jsi::Value value(rt, jsi::String::createFromUtf8(rt, "v:" + name.utf8(rt)));
+    representation->setProperty(rt, name, value);
+    return value;
+  }
+};
+
+int main() {
+  auto rt = rngpui::v8engine::makeV8Runtime();
+  jsi::Runtime& r = *rt;
+  EXPECT(eval(r, "1 + 2").getNumber() == 3);
+  EXPECT(eval(r, "'héllo'").getString(r).utf8(r) == "héllo");
+  // host function
+  auto add = jsi::Function::createFromHostFunction(
+      r, jsi::PropNameID::forAscii(r, "add"), 2,
+      [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* a, size_t n) -> jsi::Value {
+        if (n < 2) throw jsi::JSError(rt, "need two");
+        return a[0].getNumber() + a[1].getNumber();
+      });
+  r.global().setProperty(r, "add", add);
+  EXPECT(eval(r, "add(2, 5)").getNumber() == 7);
+  EXPECT(eval(r, "try { add(1) } catch (e) { e.message }").getString(r).utf8(r) == "need two");
+  EXPECT(add.isHostFunction(r));
+  EXPECT(!eval(r, "(function(){})").getObject(r).getFunction(r).isHostFunction(r));
+  // JS error into C++
+  bool threw = false;
+  try { eval(r, "throw new TypeError('boom')"); } catch (const jsi::JSError& e) {
+    threw = true;
+    EXPECT(std::string(e.getMessage()).find("boom") != std::string::npos);
+  }
+  EXPECT(threw);
+  // host object
+  auto counter = std::make_shared<Counter>();
+  r.global().setProperty(r, "counter", jsi::Object::createFromHostObject(r, counter));
+  eval(r, "counter.n = 5");
+  EXPECT(counter->n == 5);
+  EXPECT(eval(r, "counter.n + counter[0]").getNumber() == 47);
+  EXPECT(eval(r, "Object.keys(counter).join()").getString(r).utf8(r) == "n");
+  EXPECT(r.global().getPropertyAsObject(r, "counter").getHostObject<Counter>(r) == counter);
+  // native state
+  jsi::Object o(r);
+  o.setNativeState(r, std::make_shared<State>(9));
+  EXPECT(o.hasNativeState<State>(r));
+  EXPECT(o.getNativeState<State>(r)->value == 9);
+  // microtasks
+  eval(r, "globalThis.order = []; Promise.resolve().then(() => order.push('p')); order.push('s');");
+  r.drainMicrotasks();
+  EXPECT(eval(r, "order.join()").getString(r).utf8(r) == "s,p");
+  auto cb = eval(r, "(() => { order.push('q') })").getObject(r).getFunction(r);
+  r.queueMicrotask(cb);
+  r.drainMicrotasks();
+  EXPECT(eval(r, "order.join()").getString(r).utf8(r) == "s,p,q");
+  // arrays, json, bigint, weak, prototype
+  auto arr = eval(r, "[1, 'a', {x: 1}]").getObject(r).getArray(r);
+  EXPECT(arr.size(r) == 3);
+  EXPECT(arr.getValueAtIndex(r, 1).getString(r).utf8(r) == "a");
+  auto json = jsi::Value::createFromJsonUtf8(r, reinterpret_cast<const uint8_t*>("{\"a\":[1,2]}"), 11);
+  EXPECT(json.getObject(r).getProperty(r, "a").getObject(r).getArray(r).size(r) == 2);
+  EXPECT(jsi::BigInt::fromInt64(r, -5).getInt64(r) == -5);
+  EXPECT(jsi::BigInt::fromUint64(r, 255).toString(r, 16).utf8(r) == "ff");
+  jsi::WeakObject weak(r, o);
+  EXPECT(weak.lock(r).isObject());
+  auto names = eval(r, "({a: 1, b: 2})").getObject(r).getPropertyNames(r);
+  EXPECT(names.size(r) == 2);
+  EXPECT(eval(r, "typeof Intl.DateTimeFormat === 'function' && new Intl.NumberFormat('en-US').format(1234.5)").getString(r).utf8(r) == "1,234.5");
+  {
+    auto module = std::make_shared<CachingModule>();
+    module->representation = std::make_unique<jsi::Object>(r);
+    jsi::Object host = jsi::Object::createFromHostObject(r, module);
+    module->representation->setProperty(r, "__proto__", host);
+    r.global().setProperty(r, "cachingModule", *module->representation);
+    EXPECT(eval(r, "cachingModule.foo + ',' + cachingModule.foo").getString(r).utf8(r) == "v:foo,v:foo");
+    EXPECT(module->gets == 1);
+    module->representation.reset();
+  }
+  {
+    // Released on another thread: freed later on this one.
+    std::vector<jsi::Object> objects;
+    for (int i = 0; i < 1000; i++) objects.emplace_back(r);
+    std::thread([moved = std::move(objects)]() mutable { moved.clear(); }).join();
+    EXPECT(eval(r, "({a: 1}).a").getNumber() == 1);
+    r.drainMicrotasks();
+  }
+  // GC with host objects alive and dead
+  for (int i = 0; i < 20000; i++) {
+    jsi::Object::createFromHostObject(r, std::make_shared<Counter>());
+    jsi::Object x(r);
+    x.setNativeState(r, std::make_shared<State>(i));
+  }
+  eval(r, "let a = []; for (let i = 0; i < 200000; i++) a.push({i}); a.length");
+  std::printf("%s: %s\n", r.description().c_str(), failures ? "FAILED" : "ok");
+  return failures ? 1 : 0;
+}
