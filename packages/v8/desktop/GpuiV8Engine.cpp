@@ -4,6 +4,7 @@
 #include <cxxreact/MessageQueueThread.h>
 #include <react/runtime/JSRuntimeFactory.h>
 
+#include <cstdio>
 #include <memory>
 #include <utility>
 
@@ -19,6 +20,7 @@ class V8RuntimeFactory final : public facebook::react::JSRuntimeFactory {
     std::unique_ptr<facebook::jsi::Runtime> runtime;
     msgQueueThread->runOnQueueSync(
         [&runtime] { runtime = rngpui::v8engine::makeV8Runtime(); });
+    std::fprintf(stderr, "[v8] initialized V8 %s\n", rngpui::v8engine::v8Version());
     return std::make_unique<facebook::react::JSIRuntimeHolder>(
         std::move(runtime));
   }
