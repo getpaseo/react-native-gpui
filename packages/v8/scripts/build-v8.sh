@@ -44,7 +44,7 @@ mkdir -p "$package_root/lib/$platform"
 output="$package_root/lib/$platform/$library"
 if [[ $platform = darwin-arm64 ]]; then
   clang++ -dynamiclib -Wl,-install_name,@rpath/libv8.dylib -Wl,-all_load \
-    -o "$output" "${libs[@]}"
+    -o "$output" "${libs[@]}" -framework CoreFoundation
   codesign --force --sign - "$output"
 else
   clang++ -shared -Wl,-z,defs -Wl,-Bsymbolic -Wl,-soname,libv8.so -Wl,--gc-sections -Wl,-O2 \
