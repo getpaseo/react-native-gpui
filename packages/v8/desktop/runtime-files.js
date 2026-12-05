@@ -4,7 +4,12 @@ const path = require('node:path');
 const PACKAGE_ROOT = path.resolve(__dirname, '..');
 
 module.exports = (platform, arch) => {
-  if (platform !== 'linux' || arch !== 'x64') return [];
-  const library = path.join(PACKAGE_ROOT, 'lib', 'linux-x64', 'libv8.so');
+  const libraries = {
+    'darwin-arm64': 'libv8.dylib',
+    'linux-x64': 'libv8.so',
+  };
+  const target = `${platform}-${arch}`;
+  if (!Object.hasOwn(libraries, target)) return [];
+  const library = path.join(PACKAGE_ROOT, 'lib', target, libraries[target]);
   return fs.existsSync(library) ? [library] : [];
 };

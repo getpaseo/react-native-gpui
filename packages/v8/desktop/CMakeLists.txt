@@ -2,7 +2,7 @@
 #
 # The V8 library and headers come from `scripts/build-v8.sh`, which builds V8
 # from a Node.js source tree with the system compiler and stages
-# `lib/<platform>/libv8.so` and `include/` in this package. Linux x64 only.
+# `lib/<platform>/` and `include/` in this package.
 get_filename_component(_v8_package_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
 if(NOT RN_GPUI_V8_ROOT AND DEFINED ENV{RN_GPUI_V8_ROOT})
@@ -12,10 +12,14 @@ if(NOT RN_GPUI_V8_ROOT)
   set(RN_GPUI_V8_ROOT "${_v8_package_root}")
 endif()
 
-if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"))
-  message(FATAL_ERROR "@react-native-gpui/v8 is a Linux x64 proof of concept")
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
+  set(_v8_library "darwin-arm64/libv8.dylib")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  set(_v8_library "linux-x64/libv8.so")
+else()
+  message(FATAL_ERROR "@react-native-gpui/v8 supports macOS arm64 and Linux x64")
 endif()
-set(RN_GPUI_V8_LIBRARY "${RN_GPUI_V8_ROOT}/lib/linux-x64/libv8.so")
+set(RN_GPUI_V8_LIBRARY "${RN_GPUI_V8_ROOT}/lib/${_v8_library}")
 if(NOT EXISTS "${RN_GPUI_V8_LIBRARY}" OR NOT EXISTS "${RN_GPUI_V8_ROOT}/include/v8.h")
   message(FATAL_ERROR
     "V8 not found under ${RN_GPUI_V8_ROOT}. Build it with "
@@ -33,7 +37,8 @@ set_property(GLOBAL APPEND PROPERTY RN_GPUI_JS_ENGINE_SOURCES
 set_property(GLOBAL APPEND PROPERTY RN_GPUI_JS_ENGINE_INCLUDE_DIRS
   "${RN_GPUI_V8_ROOT}/include"
   "${CMAKE_CURRENT_LIST_DIR}")
-# The V8 build's ABI: these must match the flags `build-v8.sh` configures.
+# Node's pointer-compression configure option selects this ABI on both hosts.
+# V8 selects pthread JIT write protection internally on macOS arm64.
 set_property(GLOBAL APPEND PROPERTY RN_GPUI_JS_ENGINE_DEFINITIONS
   V8_COMPRESS_POINTERS
   V8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES

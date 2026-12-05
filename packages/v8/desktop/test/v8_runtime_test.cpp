@@ -60,6 +60,14 @@ int main() {
   auto rt = rngpui::v8engine::makeV8Runtime();
   jsi::Runtime& r = *rt;
   EXPECT(eval(r, "1 + 2").getNumber() == 3);
+  EXPECT(eval(r, R"(
+    function addOne(n) { return n + 1; }
+    %PrepareFunctionForOptimization(addOne);
+    addOne(1);
+    addOne(2);
+    %OptimizeFunctionOnNextCall(addOne);
+    addOne(41) === 42 && %ActiveTierIsTurbofan(addOne);
+  )").getBool());
   EXPECT(eval(r, "'héllo'").getString(r).utf8(r) == "héllo");
   // host function
   auto add = jsi::Function::createFromHostFunction(
@@ -114,6 +122,8 @@ int main() {
   auto names = eval(r, "({a: 1, b: 2})").getObject(r).getPropertyNames(r);
   EXPECT(names.size(r) == 2);
   EXPECT(eval(r, "typeof Intl.DateTimeFormat === 'function' && new Intl.NumberFormat('en-US').format(1234.5)").getString(r).utf8(r) == "1,234.5");
+  EXPECT(eval(r, "new Intl.DateTimeFormat('fr-FR', {month: 'long', timeZone: 'UTC'}).format(0)")
+             .getString(r).utf8(r) == "janvier");
   {
     auto module = std::make_shared<CachingModule>();
     module->representation = std::make_unique<jsi::Object>(r);

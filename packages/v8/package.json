@@ -1,8 +1,13 @@
 {
   "name": "@react-native-gpui/v8",
   "version": "0.0.0-poc.0",
-  "description": "V8 JS engine for react-native-gpui (proof of concept, Linux x64)",
+  "description": "V8 JS engine for react-native-gpui (proof of concept)",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/getpaseo/react-native-gpui.git",
+    "directory": "packages/v8"
+  },
   "private": true,
   "files": [
     "desktop",

@@ -28,6 +28,12 @@ Platform.constants.jsEngine; // {name: 'hermes', version: '…'}
 - [Node-API](native-modules-node-addons), for `.node` addons;
 - the Metro transform profile that Hermes needs.
 
+## V8
+
+The [V8 proof of concept](../packages/v8/README.md) runs Metro JavaScript
+bundles on Linux x64 and macOS arm64. Build it from the Node.js source tree
+before autolinking the package.
+
 ## Writing an engine package
 
 An engine package declares itself in the `platforms.desktop.jsEngine` entry of its `react-native.config.js`. Core has no engine-specific code, so everything an engine provides is a capability it plugs in.
