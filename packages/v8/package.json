@@ -18,10 +18,12 @@
     "engineRelease": "0.1.0",
     "assets": {
       "darwin-arm64": {
-        "file": "v8-darwin-arm64.tar.gz"
+        "file": "v8-darwin-arm64.tar.gz",
+        "sha256": "99b02738c2939e5ca1dafd578780f446f8def23d2fd959fdec9429977fcf1d20"
       },
       "linux-x64": {
-        "file": "v8-linux-x64.tar.gz"
+        "file": "v8-linux-x64.tar.gz",
+        "sha256": "fa8fb6f349c7a2a8d4afd152e5b0c5e4c23b874741576c0ed624ff8e83e6b2ec"
       }
     }
   },
