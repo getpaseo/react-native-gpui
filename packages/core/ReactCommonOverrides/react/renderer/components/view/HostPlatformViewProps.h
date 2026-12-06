@@ -8,6 +8,16 @@
 
 namespace facebook::react {
 class HostPlatformViewProps : public BaseViewProps {
+  /// Whether a prop was given a value, falling back to `source` when this
+  /// update does not mention it.
+  static bool givenValue(
+      const RawProps& rawProps,
+      const char* name,
+      bool source) {
+    const RawValue* value = rawProps.at(name);
+    return value != nullptr ? value->hasValue() : source;
+  }
+
  public:
   HostPlatformViewProps() = default;
   HostPlatformViewProps(
@@ -16,6 +26,14 @@ class HostPlatformViewProps : public BaseViewProps {
       const RawProps& rawProps,
       const std::function<bool(const std::string&)>& filterObjectKeys = nullptr)
       : BaseViewProps(context, sourceProps, rawProps, filterObjectKeys),
+        outlineWidthGiven(givenValue(
+            rawProps,
+            "outlineWidth",
+            sourceProps.outlineWidthGiven)),
+        outlineColorGiven(givenValue(
+            rawProps,
+            "outlineColor",
+            sourceProps.outlineColorGiven)),
         focusable(convertRawProp(
             context,
             rawProps,
@@ -138,6 +156,12 @@ class HostPlatformViewProps : public BaseViewProps {
     BaseViewProps::setProp(context, hash, propName, value);
     static auto defaults = HostPlatformViewProps{};
     switch (hash) {
+      case CONSTEXPR_RAW_PROPS_KEY_HASH("outlineWidth"):
+        outlineWidthGiven = value.hasValue();
+        return;
+      case CONSTEXPR_RAW_PROPS_KEY_HASH("outlineColor"):
+        outlineColorGiven = value.hasValue();
+        return;
       RAW_SET_PROP_SWITCH_CASE_BASIC(focusable);
       RAW_SET_PROP_SWITCH_CASE_BASIC(desktopDragRegion);
       RAW_SET_PROP_SWITCH_CASE_BASIC(group);
@@ -162,6 +186,11 @@ class HostPlatformViewProps : public BaseViewProps {
     }
   }
 
+  /// `outlineWidth` and `outlineColor` were given a value, `0` and
+  /// `transparent` included. `BaseViewProps` cannot say: an unset width is 0,
+  /// and an unset color is the same value as `transparent`.
+  bool outlineWidthGiven{false};
+  bool outlineColorGiven{false};
   bool focusable{false};
   bool desktopDragRegion{false};
   /// The state style props arrive as JSON text produced by the view config in

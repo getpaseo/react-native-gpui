@@ -367,9 +367,13 @@ static ViewPropsFlat flattenView(const ShadowView& shadowView) {
       static_cast<uint8_t>(borderStyles.bottom)};
   out.outline_color = argb(props->outlineColor);
   out.outline_width = props->outlineWidth;
-  // Fabric props keep no record of which keys were given, so a zero width
-  // reads as unset here; Loom's parser knows the key was present.
-  out.outline_set = props->outlineWidth > 0;
+  // `outlineWidth: 0, outlineColor: 'transparent'` states an outline of
+  // nothing, which the width and the color cannot show: both read as unset.
+  if (auto hostProps =
+          std::dynamic_pointer_cast<const ViewProps>(shadowView.props)) {
+    out.outline_set =
+        hostProps->outlineWidthGiven || hostProps->outlineColorGiven;
+  }
   out.outline_offset = props->outlineOffset;
   out.outline_style = static_cast<uint8_t>(props->outlineStyle);
 

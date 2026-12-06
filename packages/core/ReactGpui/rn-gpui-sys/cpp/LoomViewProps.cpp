@@ -157,6 +157,7 @@ void setBackfaceVisibility(ParseState& state, const folly::dynamic& value) {
 void setOutlineColor(ParseState& state, const folly::dynamic& value) {
   state.view.outline_color =
       argb(converted<SharedColor>(state, value, SharedColor{}));
+  state.view.outline_set = true;
 }
 
 void setOutlineWidth(ParseState& state, const folly::dynamic& value) {
