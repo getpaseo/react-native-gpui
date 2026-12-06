@@ -30,9 +30,10 @@ Platform.constants.jsEngine; // {name: 'hermes', version: '…'}
 
 ## V8
 
-The [V8 proof of concept](../packages/v8/README.md) runs Metro JavaScript
-bundles on Linux x64 and macOS arm64. Build it from the Node.js source tree
-before autolinking the package.
+`@react-native-gpui/v8` runs Metro JavaScript bundles on Linux x64 and macOS
+arm64. Prebuilt `libv8` binaries and headers are fetched automatically during
+CMake configure, or you can build locally from the Node.js source tree (see
+[the V8 package README](../packages/v8/README.md)).
 
 ## Writing an engine package
 

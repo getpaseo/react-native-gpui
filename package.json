@@ -8,6 +8,7 @@
     "packages/cli",
     "packages/codegen",
     "packages/hermes",
+    "packages/v8",
     "packages/testing",
     "packages/rn-gpui-tester",
     "packages/rn-gpui-tester/host-components-module",

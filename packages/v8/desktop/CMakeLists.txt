@@ -1,8 +1,8 @@
-# @react-native-gpui/v8: V8 as a react-native-gpui JS engine (proof of concept).
+# @react-native-gpui/v8: V8 as a react-native-gpui JS engine.
 #
-# The V8 library and headers come from `scripts/build-v8.sh`, which builds V8
-# from a Node.js source tree with the system compiler and stages
-# `lib/<platform>/` and `include/` in this package.
+# Prebuilt libv8 binaries and headers are downloaded on demand by
+# `scripts/fetch-binaries.mjs` (or built locally via `scripts/build-v8.sh`
+# from a Node.js source tree) into `lib/<platform>/` and `include/`.
 get_filename_component(_v8_package_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
 if(NOT RN_GPUI_V8_ROOT AND DEFINED ENV{RN_GPUI_V8_ROOT})
@@ -12,18 +12,38 @@ if(NOT RN_GPUI_V8_ROOT)
   set(RN_GPUI_V8_ROOT "${_v8_package_root}")
 endif()
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
+if(APPLE AND (CMAKE_OSX_ARCHITECTURES MATCHES "arm64|aarch64" OR (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")))
+  set(_v8_platform "darwin-arm64")
   set(_v8_library "darwin-arm64/libv8.dylib")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  set(_v8_platform "linux-x64")
   set(_v8_library "linux-x64/libv8.so")
 else()
   message(FATAL_ERROR "@react-native-gpui/v8 supports macOS arm64 and Linux x64")
 endif()
 set(RN_GPUI_V8_LIBRARY "${RN_GPUI_V8_ROOT}/lib/${_v8_library}")
+
+if(NOT EXISTS "${RN_GPUI_V8_LIBRARY}" OR NOT EXISTS "${RN_GPUI_V8_ROOT}/include/v8.h")
+  set(_rn_gpui_v8_fetch_script "${_v8_package_root}/scripts/fetch-binaries.mjs")
+  if(EXISTS "${_rn_gpui_v8_fetch_script}")
+    message(STATUS "V8 binaries missing for ${_v8_platform}; fetching them")
+    execute_process(
+      COMMAND node "${_rn_gpui_v8_fetch_script}" --platform "${_v8_platform}"
+      WORKING_DIRECTORY "${_v8_package_root}"
+      RESULT_VARIABLE _rn_gpui_v8_fetch_result
+      OUTPUT_VARIABLE _rn_gpui_v8_fetch_stdout
+      ERROR_VARIABLE _rn_gpui_v8_fetch_stderr)
+    if(NOT _rn_gpui_v8_fetch_result EQUAL 0)
+      message(STATUS "fetch-binaries.mjs failed (${_rn_gpui_v8_fetch_result}): ${_rn_gpui_v8_fetch_stderr}")
+    endif()
+  endif()
+endif()
+
 if(NOT EXISTS "${RN_GPUI_V8_LIBRARY}" OR NOT EXISTS "${RN_GPUI_V8_ROOT}/include/v8.h")
   message(FATAL_ERROR
-    "V8 not found under ${RN_GPUI_V8_ROOT}. Build it with "
-    "packages/v8/scripts/build-v8.sh <node-source-dir>.")
+    "V8 not found under ${RN_GPUI_V8_ROOT}. Fetch prebuilt binaries with "
+    "`node packages/v8/scripts/fetch-binaries.mjs` or build locally with "
+    "`packages/v8/scripts/build-v8.sh <node-source-dir>`.")
 endif()
 
 add_library(rn-gpui-v8::v8 SHARED IMPORTED GLOBAL)

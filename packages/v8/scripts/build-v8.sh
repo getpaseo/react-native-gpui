@@ -7,22 +7,21 @@ jobs=${2:-6}
 package_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$node_src"
 
+cc_bin=${CC:-clang}
+cxx_bin=${CXX:-clang++}
+
 archives=(abseil highway simdutf v8_base_without_compiler v8_compiler
-  v8_initializers v8_libbase v8_libplatform v8_snapshot v8_zlib)
+  v8_initializers v8_libbase v8_libplatform v8_snapshot v8_zlib
+  icui18n icuucx icudata)
 case "$(uname -sm)" in
   'Darwin arm64')
     export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}
     platform=darwin-arm64
     library=libv8.dylib
-    archive_dir=out/Release
-    icu=full-icu
-    archives+=(icui18n icuucx icudata)
     ;;
   'Linux x86_64')
     platform=linux-x64
     library=libv8.so
-    archive_dir=out/Release/obj/tools/v8_gypfiles
-    icu=system-icu
     ;;
   *)
     echo "V8 supports macOS arm64 and Linux x64" >&2
@@ -32,24 +31,31 @@ esac
 
 # --shared enables V8's shared-library TLS mode. The pointer compression
 # options select the ABI used by desktop/CMakeLists.txt and test-runtime.sh.
-CC=clang CXX=clang++ ./configure --ninja --shared --with-intl="$icu" \
+# full-icu bundles ICU data into libv8 on both platforms so Linux binaries do
+# not depend on a specific host libicu SONAME.
+CC="$cc_bin" CXX="$cxx_bin" ./configure --ninja --shared --with-intl=full-icu \
   --experimental-enable-pointer-compression --v8-disable-temporal-support \
   --without-node-snapshot --without-sqlite
 nice -n 19 ninja -C out/Release -j"$jobs" "${archives[@]}"
 libs=()
 for archive in "${archives[@]}"; do
-  libs+=("$archive_dir/lib$archive.a")
+  found=$(find out/Release -name "lib$archive.a" -type f -print -quit)
+  if [[ -z $found ]]; then
+    echo "Missing built archive lib$archive.a under out/Release" >&2
+    exit 1
+  fi
+  libs+=("$found")
 done
 mkdir -p "$package_root/lib/$platform"
 output="$package_root/lib/$platform/$library"
 if [[ $platform = darwin-arm64 ]]; then
-  clang++ -dynamiclib -Wl,-install_name,@rpath/libv8.dylib -Wl,-all_load \
+  "$cxx_bin" -dynamiclib -Wl,-install_name,@rpath/libv8.dylib -Wl,-all_load \
     -o "$output" "${libs[@]}" -framework CoreFoundation
   codesign --force --sign - "$output"
 else
-  clang++ -shared -Wl,-z,defs -Wl,-Bsymbolic -Wl,-soname,libv8.so -Wl,--gc-sections -Wl,-O2 \
+  "$cxx_bin" -shared -Wl,-z,defs -Wl,-Bsymbolic -Wl,-soname,libv8.so -Wl,--gc-sections -Wl,-O2 \
     -o "$output" -Wl,--whole-archive "${libs[@]}" -Wl,--no-whole-archive \
-    $(pkg-config --libs icu-i18n icu-uc) -latomic -lpthread -ldl -lm
+    -latomic -lpthread -ldl -lm
   strip --strip-unneeded "$output"
 fi
 rm -rf "$package_root/include"

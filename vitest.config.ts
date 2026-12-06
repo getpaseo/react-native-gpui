@@ -13,6 +13,7 @@ export default mergeConfig(
         'packages/codegen/src/**/*.test.js',
         'packages/hermes/gpui/**/*.test.js',
         'packages/hermes/scripts/**/*.test.mjs',
+        'packages/v8/scripts/**/*.test.mjs',
         'packages/core/**/*.test.js',
         'packages/core/**/*.test.mjs',
         'packages/core/**/*.test.ts',

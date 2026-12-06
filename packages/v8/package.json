@@ -1,19 +1,48 @@
 {
   "name": "@react-native-gpui/v8",
-  "version": "0.0.0-poc.0",
-  "description": "V8 JS engine for react-native-gpui (proof of concept)",
+  "version": "0.87.0-alpha.0",
+  "description": "Pinned V8 engine for react-native-gpui: public headers and prebuilt libv8 binaries",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/getpaseo/react-native-gpui.git",
     "directory": "packages/v8"
   },
-  "private": true,
+  "homepage": "https://github.com/getpaseo/react-native-gpui",
+  "bugs": {
+    "url": "https://github.com/getpaseo/react-native-gpui/issues"
+  },
+  "v8": {
+    "nodeVersion": "26.13.1",
+    "workflow": ".github/workflows/v8-engine.yml",
+    "engineRelease": "0.1.0",
+    "assets": {
+      "darwin-arm64": {
+        "file": "v8-darwin-arm64.tar.gz"
+      },
+      "linux-x64": {
+        "file": "v8-linux-x64.tar.gz"
+      }
+    }
+  },
   "files": [
     "desktop",
-    "include",
-    "lib",
     "scripts",
-    "react-native.config.js"
-  ]
+    "react-native.config.js",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "!**/*.test.js",
+    "!**/*.test.mjs",
+    "!**/*.test.ts",
+    "!**/*.test.cjs"
+  ],
+  "scripts": {
+    "fetch-binaries": "node scripts/fetch-binaries.mjs",
+    "verify-binaries": "node scripts/fetch-binaries.mjs --verify"
+  },
+  "publishConfig": {
+    "access": "public",
+    "tag": "latest"
+  }
 }

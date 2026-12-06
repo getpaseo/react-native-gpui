@@ -15,7 +15,8 @@ case "$(uname -sm)" in
 esac
 lib="$pkg/lib/$platform"
 mkdir -p "$out"
-clang++ -std=c++20 -O2 -g -DV8_COMPRESS_POINTERS -DV8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES \
+cxx_bin=${CXX:-clang++}
+"$cxx_bin" -std=c++20 -O2 -g -DV8_COMPRESS_POINTERS -DV8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES \
   -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_EXTERNAL_CODE_SPACE \
   -I"$pkg/include" -I"$pkg/desktop" -I"$rn/ReactCommon/jsi" \
   "$pkg/desktop/test/v8_runtime_test.cpp" "$pkg/desktop/V8Runtime.cpp" "$rn/ReactCommon/jsi/jsi/jsi.cpp" \
