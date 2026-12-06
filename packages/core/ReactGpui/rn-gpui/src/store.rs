@@ -2912,6 +2912,189 @@ mod test_app_context_tests {
             "Fabric builds emit topLayout from ShadowTree and must not dispatch a second time from ViewStore"
         );
     }
+
+    fn focusable(mut node: MountOp) -> MountOp {
+        node.view.focusable = true;
+        node
+    }
+
+    fn draw(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) {
+        cx.update_window(window, |_, window, app| window.draw(app).clear(app))
+            .unwrap();
+    }
+
+    /// The window the user is working in: GPUI reports focus changes only
+    /// from an active window.
+    fn activate(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) {
+        cx.update_window(window, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn focus_node(
+        cx: &mut TestAppContext,
+        store: &gpui::Entity<ViewStore>,
+        window: gpui::AnyWindowHandle,
+        tag: i32,
+    ) {
+        let node = cx.read_entity(store, |store, _| store.nodes[&tag].clone());
+        cx.update_window(window, |_, window, app| {
+            let handle = node
+                .read(app)
+                .focus_handle
+                .clone()
+                .expect("node has a handle");
+            window.focus(&handle, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, store, window), Some(tag));
+    }
+
+    /// Mounts a focusable `outer` (tag 1) holding a focusable `inner` (tag 2),
+    /// focuses `inner`, and returns the store with its window.
+    fn focused_inner(cx: &mut TestAppContext) -> (gpui::Entity<ViewStore>, gpui::AnyWindowHandle) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        apply(
+            cx,
+            &store,
+            vec![
+                focusable(create(1, "View")),
+                insert(1, -1),
+                focusable(create(2, "View")),
+                insert(2, 1),
+            ],
+        );
+        draw(cx, window);
+        focus_node(cx, &store, window, 2);
+        (store, window)
+    }
+
+    /// The tag of the node that has keyboard focus, if any.
+    fn focused_tag(
+        cx: &mut TestAppContext,
+        store: &gpui::Entity<ViewStore>,
+        window: gpui::AnyWindowHandle,
+    ) -> Option<i32> {
+        let store = store.clone();
+        cx.update_window(window, |_, window, app| {
+            let focused = window.focused(app)?;
+            store
+                .read(app)
+                .nodes
+                .iter()
+                .find(|(_, node)| node.read(app).focus_handle.as_ref() == Some(&focused))
+                .map(|(tag, _)| *tag)
+        })
+        .unwrap()
+    }
+
+    fn press_key(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, key: &'static str) {
+        cx.update_window(window, |_, window, app| {
+            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), app);
+        })
+        .unwrap();
+    }
+
+    fn key_down_targets(cx: &mut TestAppContext, store: &gpui::Entity<ViewStore>) -> Vec<i32> {
+        cx.read_entity(store, |store, _| store.host.take_dispatched_events())
+            .into_iter()
+            .filter(|(_, ty, _)| ty == "topKeyDown")
+            .map(|(tag, _, _)| tag)
+            .collect()
+    }
+
+    /// Retry on an error card unmounts the button that was focused. The window
+    /// must not be left with no focus: the surrounding focusable node (the
+    /// keyboard shortcut root) takes it, so keys keep reaching JS.
+    #[gpui::test]
+    fn unmounting_the_focused_node_moves_focus_to_its_focusable_ancestor(cx: &mut TestAppContext) {
+        let (store, window) = focused_inner(cx);
+
+        apply(cx, &store, vec![remove(2, 1), delete(2)]);
+        draw(cx, window);
+        draw(cx, window);
+
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+        let _ = key_down_targets(cx, &store);
+        press_key(cx, window, "a");
+        assert_eq!(key_down_targets(cx, &store), vec![1]);
+    }
+
+    /// `ref.blur()` and a submitted single-line input mean "no element has
+    /// focus"; moving focus to the ancestor would fire its `onFocus`.
+    #[gpui::test]
+    fn a_deliberate_blur_is_not_undone(cx: &mut TestAppContext) {
+        let (store, window) = focused_inner(cx);
+        let inner = cx.read_entity(&store, |store, _| store.nodes[&2].clone());
+
+        cx.update_window(window, |_, window, app| {
+            inner.update(app, |node, cx| {
+                node.apply_text_input_focus_command(false, window, cx)
+            });
+        })
+        .unwrap();
+        draw(cx, window);
+        draw(cx, window);
+
+        assert_eq!(focused_tag(cx, &store, window), None);
+    }
+
+    /// A deliberate blur must not make the next unmount skip its restore.
+    #[gpui::test]
+    fn unmounting_after_a_deliberate_blur_and_refocus_still_restores_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, window) = focused_inner(cx);
+        let inner = cx.read_entity(&store, |store, _| store.nodes[&2].clone());
+        cx.update_window(window, |_, window, app| {
+            inner.update(app, |node, cx| {
+                node.apply_text_input_focus_command(false, window, cx)
+            });
+            inner.update(app, |node, cx| {
+                node.apply_text_input_focus_command(true, window, cx)
+            });
+        })
+        .unwrap();
+        draw(cx, window);
+
+        apply(cx, &store, vec![remove(2, 1), delete(2)]);
+        draw(cx, window);
+        draw(cx, window);
+
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+    }
+
+    /// The whole error card goes, not just the button: focus goes to the
+    /// nearest ancestor that is still mounted.
+    #[gpui::test]
+    fn unmounting_a_focused_subtree_skips_ancestors_that_unmount_with_it(cx: &mut TestAppContext) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        apply(
+            cx,
+            &store,
+            vec![
+                focusable(create(1, "View")),
+                insert(1, -1),
+                focusable(create(3, "View")),
+                insert(3, 1),
+                focusable(create(2, "View")),
+                insert(2, 3),
+            ],
+        );
+        draw(cx, window);
+        focus_node(cx, &store, window, 2);
+
+        apply(cx, &store, vec![remove(3, 1), delete(3), delete(2)]);
+        draw(cx, window);
+        draw(cx, window);
+
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+    }
 }
 
 fn log_mount_op(op: &MountOp) {
@@ -3023,6 +3206,10 @@ pub struct SurfaceRootView {
     /// Kept alive for as long as the surface: dropping it would stop the
     /// window-activation callback that dismisses an open menu on focus loss.
     pub menu_bar_activation_subscription: Option<Subscription>,
+    /// Keeps the window's keyboard focus on a focusable ancestor when the
+    /// focused node unmounts. Installed by the first render, which is the
+    /// first time the root has its window.
+    focus_restore: Option<Subscription>,
     #[cfg(all(target_os = "macos", feature = "visual-capture"))]
     native_view_probe: Option<Entity<crate::native_view_probe::NativeViewCompositionProbeView>>,
 }
@@ -3043,6 +3230,7 @@ impl SurfaceRootView {
             perf_monitor: None,
             menu_bar: None,
             menu_bar_activation_subscription: None,
+            focus_restore: None,
             #[cfg(all(target_os = "macos", feature = "visual-capture"))]
             native_view_probe: None,
         }
@@ -3276,6 +3464,9 @@ impl SurfaceRootView {
 
 impl Render for SurfaceRootView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.kind == SurfaceKind::Window && self.focus_restore.is_none() {
+            self.focus_restore = Some(crate::focus_restore::restore_on_focus_lost(_window, cx));
+        }
         if self.kind == SurfaceKind::Embedded {
             return div()
                 .size_full()

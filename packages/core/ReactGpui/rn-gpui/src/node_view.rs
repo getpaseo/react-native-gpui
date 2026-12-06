@@ -8,7 +8,7 @@ use gpui::{
     div, point, prelude::*, px, size, AnyElement, App, Context, Display, Entity, Fill, FocusHandle,
     IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Position, Refineable, Role, Subscription, Task, WeakEntity,
-    Window,
+    WeakFocusHandle, Window,
 };
 use rn_gpui_sys::ffi::{MountOp, ParagraphFlat, RectF};
 use std::cell::Cell;
@@ -1174,6 +1174,10 @@ impl RNNodeView {
                             });
                         }
                     }
+                    if let Some(handle) = this.focus_handle.clone() {
+                        let around = this.focusable_ancestors(cx);
+                        crate::focus_restore::note_focused(window, &handle, around, cx);
+                    }
                     focused_host.dispatch_event(
                         tag,
                         if is_text_input { "topFocus" } else { "focus" },
@@ -1264,6 +1268,38 @@ impl RNNodeView {
     pub(crate) fn nearest_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
         self.nearest_focus_handle_where(cx, true)
             .or_else(|| self.nearest_focus_handle_where(cx, false))
+    }
+
+    /// The focusable nodes around this one, nearest first.
+    pub(crate) fn focusable_ancestors(&self, cx: &App) -> Vec<WeakEntity<RNNodeView>> {
+        let mut ancestors = Vec::new();
+        let mut parent = self.parent.clone();
+        while let Some(entity) = parent.as_ref().and_then(|parent| parent.upgrade()) {
+            let node = entity.read(cx);
+            if node.takes_focus() {
+                ancestors.push(entity.downgrade());
+            }
+            parent = node.parent.clone();
+        }
+        ancestors
+    }
+
+    /// This node's focus handle, unless the node has left the tree. A node
+    /// stays alive after its parent let go of it, until Fabric deletes it, and
+    /// a node whose ancestor was removed is as gone as one removed itself.
+    pub(crate) fn mounted_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        let mut tag = self.tag;
+        let mut parent = self.parent.clone();
+        while let Some(weak) = parent {
+            let entity = weak.upgrade()?;
+            let node = entity.read(cx);
+            if !node.children.iter().any(|(child, _)| *child == tag) {
+                return None;
+            }
+            tag = node.tag;
+            parent = node.parent.clone();
+        }
+        self.focus_handle.clone()
     }
 
     fn nearest_focus_handle_where(&self, cx: &App, focusable_only: bool) -> Option<FocusHandle> {

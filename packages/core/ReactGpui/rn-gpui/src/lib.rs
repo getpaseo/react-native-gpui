@@ -11,6 +11,7 @@ pub(crate) mod events;
 pub mod extensions;
 pub(crate) mod file_drop;
 mod filter;
+mod focus_restore;
 pub(crate) mod frame;
 pub(crate) mod gradient;
 #[cfg(feature = "test-driver")]
