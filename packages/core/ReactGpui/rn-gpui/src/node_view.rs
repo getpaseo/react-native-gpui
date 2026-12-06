@@ -3282,24 +3282,82 @@ impl RNNodeView {
 /// Nothing in core reads the payload back — the internal handling matches on
 /// `event.keystroke.key` before this runs — so this is purely what JS sees.
 fn dispatch_key(tag: i32, event_type: &str, key: &gpui::Keystroke, repeat: bool, cx: &App) {
+    report_key(
+        tag,
+        event_type,
+        &KeyName {
+            key: crate::desktop::keymap::normalise_web_key(&key.key, key.modifiers.shift),
+            gpui_key: key.key.as_str(),
+            code: crate::desktop::keymap::web_code(&key.key),
+            key_code: crate::desktop::keymap::key_code(&key.key),
+        },
+        repeat,
+        &key.modifiers,
+        cx,
+    );
+}
+
+/// Reports a modifier key going down or up, which GPUI reports as a change to
+/// the set of held modifiers rather than as a key.
+fn dispatch_modifier(
+    tag: i32,
+    change: crate::modifier_keys::Change,
+    modifiers: &gpui::Modifiers,
+    cx: &App,
+) {
+    let key = change.key;
+    report_key(
+        tag,
+        if change.pressed {
+            "topKeyDown"
+        } else {
+            "topKeyUp"
+        },
+        &KeyName {
+            key: key.key().to_owned(),
+            gpui_key: key.gpui_key(),
+            code: key.code().to_owned(),
+            key_code: key.key_code(),
+        },
+        false,
+        modifiers,
+        cx,
+    );
+}
+
+/// The names a key goes by.
+struct KeyName<'a> {
+    key: String,
+    gpui_key: &'a str,
+    code: String,
+    key_code: u32,
+}
+
+fn report_key(
+    tag: i32,
+    event_type: &str,
+    name: &KeyName,
+    repeat: bool,
+    modifiers: &gpui::Modifiers,
+    cx: &App,
+) {
     let Some(store) = cx.try_global::<crate::store::StoreGlobal>() else {
         return;
     };
     let host = store.0.read(cx).host.clone();
-    let key_name = crate::desktop::keymap::normalise_web_key(&key.key, key.modifiers.shift);
     host.dispatch_event(
         tag,
         event_type,
         &serde_json::json!({
-            "key": key_name,
-            "gpuiKey": key.key.as_str(),
-            "code": crate::desktop::keymap::web_code(&key.key),
-            "keyCode": crate::desktop::keymap::key_code(&key.key),
+            "key": name.key,
+            "gpuiKey": name.gpui_key,
+            "code": name.code,
+            "keyCode": name.key_code,
             "repeat": repeat,
-            "shiftKey": key.modifiers.shift,
-            "ctrlKey": key.modifiers.control,
-            "altKey": key.modifiers.alt,
-            "metaKey": key.modifiers.platform,
+            "shiftKey": modifiers.shift,
+            "ctrlKey": modifiers.control,
+            "altKey": modifiers.alt,
+            "metaKey": modifiers.platform,
         }),
     );
 }
@@ -4010,7 +4068,28 @@ impl Render for RNNodeView {
                     if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
                         store.0.read(cx).frame_hook.arm(window);
                     }
-                }));
+                }))
+                // A bare modifier key is never a key press: only the set of
+                // held modifiers is reported, so its key events come from
+                // comparing reports.
+                .on_modifiers_changed(cx.listener(
+                    |this, event: &gpui::ModifiersChangedEvent, window, cx| {
+                        let is_target = this
+                            .focus_handle
+                            .as_ref()
+                            .is_some_and(|handle| handle.is_focused(window));
+                        if !is_target {
+                            return;
+                        }
+                        for change in crate::modifier_keys::changes(window, &event.modifiers, cx) {
+                            dispatch_modifier(this.tag, change, &event.modifiers, cx);
+                        }
+                        crate::modifier_keys::record(window, event.modifiers, cx);
+                        if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
+                            store.0.read(cx).frame_hook.arm(window);
+                        }
+                    },
+                ));
             if let Some(focus) = self.pending_text_input_focus.take() {
                 if let Some(handle) = self.focus_handle.as_ref() {
                     if focus {

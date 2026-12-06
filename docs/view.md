@@ -121,6 +121,8 @@ The view gained or lost keyboard focus. `focusVisible` is `true` when focus arri
 
 A key was pressed or released while the view has focus. The event has `key`, `code`, `keyCode`, `repeat` and the modifier flags. It goes to the focused view once and bubbles to its ancestors, as on other platforms.
 
+Pressing or releasing `Control`, `Alt`, `Shift` or `Meta` on its own also fires them, with `key` set to that name and `code` set to its left variant (`ControlLeft`, `AltLeft`, `ShiftLeft`, `MetaLeft`). The native layer derives these from changes in the held modifiers, so they fire on every platform, and a held modifier does not repeat. A key event from a modifier already held does not fire again.
+
 | Type                        |
 | --------------------------- |
 | `(event: KeyEvent) => void` |

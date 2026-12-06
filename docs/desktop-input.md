@@ -131,6 +131,8 @@ The key event's `nativeEvent` has:
 | `repeat`                                   | `true` while the key is held down.                            |
 | `ctrlKey`, `shiftKey`, `altKey`, `metaKey` | The modifier keys held.                                       |
 
+`onKeyDown` and `onKeyUp` also fire when a modifier key is pressed or released on its own. `key` is `'Control'`, `'Alt'`, `'Shift'` or `'Meta'`, `code` is the left variant (`'ControlLeft'`), and `repeat` is `false`. Use `onKeyUp` for "commit when Control is released" interactions such as an MRU switcher.
+
 `onFocus` events carry `focusVisible`, which is `true` when focus arrived through the keyboard. Use it to draw a focus ring only for keyboard users.
 
 For shortcuts that should work wherever the user is in the app, use [keyboard shortcuts](desktop-keyboard-shortcuts) instead of `onKeyDown`. They are resolved natively, and take precedence over a text input and over menu accelerators.

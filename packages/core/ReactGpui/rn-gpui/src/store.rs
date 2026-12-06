@@ -3095,6 +3095,213 @@ mod test_app_context_tests {
 
         assert_eq!(focused_tag(cx, &store, window), Some(1));
     }
+
+    fn modifiers(control: bool, alt: bool, shift: bool, platform: bool) -> gpui::Modifiers {
+        gpui::Modifiers {
+            control,
+            alt,
+            shift,
+            platform,
+            function: false,
+        }
+    }
+
+    /// The window reports that the modifier keys are now exactly `modifiers`:
+    /// the only thing a platform sends when a bare modifier key goes down or up.
+    fn modifiers_changed(
+        cx: &mut TestAppContext,
+        window: gpui::AnyWindowHandle,
+        modifiers: gpui::Modifiers,
+    ) {
+        cx.update_window(window, |_, window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent {
+                    modifiers,
+                    capslock: Default::default(),
+                }),
+                app,
+            );
+        })
+        .unwrap();
+    }
+
+    /// `(tag, event, key, ctrlKey)` for every key event JS was sent.
+    fn key_events(
+        cx: &mut TestAppContext,
+        store: &gpui::Entity<ViewStore>,
+    ) -> Vec<(i32, String, String, bool)> {
+        cx.read_entity(store, |store, _| store.host.take_dispatched_events())
+            .into_iter()
+            .filter(|(_, ty, _)| ty == "topKeyDown" || ty == "topKeyUp")
+            .map(|(tag, ty, payload)| {
+                (
+                    tag,
+                    ty,
+                    payload["key"].as_str().unwrap_or_default().to_owned(),
+                    payload["ctrlKey"].as_bool().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    fn event(tag: i32, ty: &str, key: &str, ctrl: bool) -> (i32, String, String, bool) {
+        (tag, ty.to_owned(), key.to_owned(), ctrl)
+    }
+
+    /// GPUI never sends a key-up for a bare modifier key, so releasing Control
+    /// (what commits the MRU workspace switcher) reached JS as nothing.
+    #[gpui::test]
+    fn pressing_and_releasing_control_sends_control_key_down_then_up(cx: &mut TestAppContext) {
+        let (store, window) = focused_inner(cx);
+        let _ = key_events(cx, &store);
+
+        modifiers_changed(cx, window, modifiers(true, false, false, false));
+        modifiers_changed(cx, window, modifiers(false, false, false, false));
+
+        assert_eq!(
+            key_events(cx, &store),
+            vec![
+                event(2, "topKeyDown", "Control", true),
+                event(2, "topKeyUp", "Control", false),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_modifier_report_that_changes_nothing_sends_nothing(cx: &mut TestAppContext) {
+        let (store, window) = focused_inner(cx);
+        let _ = key_events(cx, &store);
+
+        modifiers_changed(cx, window, modifiers(true, false, false, false));
+        let _ = key_events(cx, &store);
+        modifiers_changed(cx, window, modifiers(true, false, false, false));
+
+        assert_eq!(key_events(cx, &store), vec![]);
+    }
+
+    #[gpui::test]
+    fn adding_control_to_shift_sends_only_control_key_down(cx: &mut TestAppContext) {
+        let (store, window) = focused_inner(cx);
+        let _ = key_events(cx, &store);
+
+        modifiers_changed(cx, window, modifiers(false, false, true, false));
+        let _ = key_events(cx, &store);
+        modifiers_changed(cx, window, modifiers(true, false, true, false));
+
+        assert_eq!(
+            key_events(cx, &store),
+            vec![event(2, "topKeyDown", "Control", true)]
+        );
+    }
+
+    #[gpui::test]
+    fn each_modifier_is_named_as_the_dom_names_it(cx: &mut TestAppContext) {
+        let (store, window) = focused_inner(cx);
+        let _ = key_events(cx, &store);
+
+        modifiers_changed(cx, window, modifiers(false, true, false, false));
+        modifiers_changed(cx, window, modifiers(false, false, true, false));
+        modifiers_changed(cx, window, modifiers(false, false, false, true));
+
+        let keys: Vec<String> = key_events(cx, &store)
+            .into_iter()
+            .map(|(_, ty, key, _)| format!("{ty} {key}"))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "topKeyDown Alt",
+                "topKeyUp Alt",
+                "topKeyDown Shift",
+                "topKeyUp Shift",
+                "topKeyDown Meta",
+            ]
+        );
+    }
+
+    /// Control held, the app goes to the background, Control is released
+    /// there, and the window reports it on return. JS was never told Control
+    /// came up, so it has to be now: what a report is compared with is what JS
+    /// was last sent, not a reset.
+    #[gpui::test]
+    fn a_modifier_released_in_the_background_is_reported_when_the_window_returns(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, window) = focused_inner(cx);
+        modifiers_changed(cx, window, modifiers(true, false, false, false));
+        let _ = key_events(cx, &store);
+
+        let other = cx.open_window(gpui::size(px(50.0), px(50.0)), |_, _| gpui::EmptyView);
+        activate(cx, other.into());
+        activate(cx, window);
+        modifiers_changed(cx, window, modifiers(false, false, false, false));
+
+        assert_eq!(
+            key_events(cx, &store),
+            vec![event(2, "topKeyUp", "Control", false)]
+        );
+    }
+
+    /// Nothing receives a report while nothing has focus. The node that takes
+    /// focus next is told what is held when the next report arrives.
+    #[gpui::test]
+    fn a_modifier_pressed_with_nothing_focused_is_reported_once_a_node_has_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        apply(
+            cx,
+            &store,
+            vec![focusable(create(1, "View")), insert(1, -1)],
+        );
+        draw(cx, window);
+
+        modifiers_changed(cx, window, modifiers(true, false, false, false));
+        assert_eq!(key_events(cx, &store), vec![]);
+        focus_node(cx, &store, window, 1);
+        modifiers_changed(cx, window, modifiers(true, false, true, false));
+
+        assert_eq!(
+            key_events(cx, &store),
+            vec![
+                event(1, "topKeyDown", "Control", true),
+                event(1, "topKeyDown", "Shift", true),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_focused_text_input_gets_modifier_key_events(cx: &mut TestAppContext) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        apply(
+            cx,
+            &store,
+            vec![
+                focusable(create(1, "View")),
+                insert(1, -1),
+                create(2, "TextInput"),
+                insert(2, 1),
+            ],
+        );
+        draw(cx, window);
+        focus_node(cx, &store, window, 2);
+        let _ = key_events(cx, &store);
+
+        modifiers_changed(cx, window, modifiers(true, false, false, false));
+        modifiers_changed(cx, window, modifiers(false, false, false, false));
+
+        assert_eq!(
+            key_events(cx, &store),
+            vec![
+                event(2, "topKeyDown", "Control", true),
+                event(2, "topKeyUp", "Control", false),
+            ]
+        );
+    }
 }
 
 fn log_mount_op(op: &MountOp) {
