@@ -59,6 +59,9 @@ pub mod ffi {
         pub border_radii: CornersF,
         pub outline_color: u32,
         pub outline_width: f32,
+        /// The view states its own outline, even a zero width: the keyboard
+        /// focus ring is not drawn over it.
+        pub outline_set: bool,
         pub outline_offset: f32,
         pub outline_style: u8,
         pub overflow_hidden: bool,

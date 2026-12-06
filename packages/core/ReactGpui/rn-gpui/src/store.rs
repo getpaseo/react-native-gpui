@@ -2915,6 +2915,9 @@ mod test_app_context_tests {
 
     fn focusable(mut node: MountOp) -> MountOp {
         node.view.focusable = true;
+        // What the renderer starts every view as; without it a view is not a
+        // tab stop.
+        node.view.accessibility_responds_to_interaction = true;
         node
     }
 
@@ -3004,6 +3007,231 @@ mod test_app_context_tests {
             .filter(|(_, ty, _)| ty == "topKeyDown")
             .map(|(tag, _, _)| tag)
             .collect()
+    }
+
+    fn insert_at(tag: i32, parent: i32, index: i32) -> MountOp {
+        let mut insert = insert(tag, parent);
+        insert.index = index;
+        insert
+    }
+
+    /// The pointer moves, as it does before a click: the window's last input
+    /// is then the mouse's.
+    fn move_mouse(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) {
+        cx.update_window(window, |_, window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: gpui::point(px(5.0), px(5.0)),
+                    pressed_button: None,
+                    modifiers: gpui::Modifiers::default(),
+                }),
+                app,
+            );
+        })
+        .unwrap();
+    }
+
+    /// Whether the keyboard focus ring is painted over `tag` right now.
+    fn focus_ring_shown(
+        cx: &mut TestAppContext,
+        store: &gpui::Entity<ViewStore>,
+        window: gpui::AnyWindowHandle,
+        tag: i32,
+    ) -> bool {
+        let node = cx.read_entity(store, |store, _| store.nodes[&tag].clone());
+        cx.update_window(window, |_, window, app| {
+            let node = node.read(app);
+            node.shows_focus_ring(window, node.view.outline_color, node.view.outline_width)
+        })
+        .unwrap()
+    }
+
+    /// The `focusVisible` flag of each focus event JS was sent, by tag.
+    fn focus_events(cx: &mut TestAppContext, store: &gpui::Entity<ViewStore>) -> Vec<(i32, bool)> {
+        cx.read_entity(store, |store, _| store.host.take_dispatched_events())
+            .into_iter()
+            .filter(|(_, ty, _)| ty == "focus")
+            .map(|(tag, _, payload)| (tag, payload["focusVisible"] == true))
+            .collect()
+    }
+
+    /// The tags Tab (or Shift+Tab) visits, starting from the first (or last)
+    /// stop, for `stops` stops.
+    fn tab_order(
+        cx: &mut TestAppContext,
+        store: &gpui::Entity<ViewStore>,
+        window: gpui::AnyWindowHandle,
+        backwards: bool,
+        stops: usize,
+    ) -> Vec<i32> {
+        cx.update_window(window, |_, window, app| window.blur(app))
+            .unwrap();
+        draw(cx, window);
+        let mut visited = Vec::new();
+        for step in 0..stops {
+            if step == 0 {
+                cx.update_window(window, |_, window, app| {
+                    if backwards {
+                        window.focus_prev(app);
+                    } else {
+                        window.focus_next(app);
+                    }
+                })
+                .unwrap();
+            } else {
+                press_key(cx, window, if backwards { "shift-tab" } else { "tab" });
+            }
+            draw(cx, window);
+            visited.extend(focused_tag(cx, store, window));
+        }
+        visited
+    }
+
+    /// A click focuses a control without the keyboard. Pressing a key
+    /// afterwards, a shortcut or Escape, is not keyboard focus: the control
+    /// the pointer chose does not grow a ring.
+    #[gpui::test]
+    fn a_control_focused_by_the_mouse_shows_no_ring_after_a_key_press(cx: &mut TestAppContext) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        apply(
+            cx,
+            &store,
+            vec![focusable(create(1, "View")), insert(1, -1)],
+        );
+        draw(cx, window);
+
+        move_mouse(cx, window);
+        focus_node(cx, &store, window, 1);
+        press_key(cx, window, "escape");
+        draw(cx, window);
+
+        assert!(!focus_ring_shown(cx, &store, window, 1));
+        assert_eq!(focus_events(cx, &store), vec![(1, false)]);
+    }
+
+    /// Tab moves focus with the keyboard: the ring shows, and JS is told the
+    /// focus is visible.
+    #[gpui::test]
+    fn a_control_focused_with_tab_shows_the_ring(cx: &mut TestAppContext) {
+        let (store, window) = focused_inner(cx);
+        let _ = focus_events(cx, &store);
+
+        press_key(cx, window, "shift-tab");
+        draw(cx, window);
+
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+        assert!(focus_ring_shown(cx, &store, window, 1));
+        assert!(!focus_ring_shown(cx, &store, window, 2));
+        assert_eq!(focus_events(cx, &store), vec![(1, true)]);
+    }
+
+    /// The ring follows the focus, not the next input: a mouse move after a
+    /// Tab does not take it away.
+    #[gpui::test]
+    fn moving_the_mouse_does_not_take_the_ring_off_a_tabbed_control(cx: &mut TestAppContext) {
+        let (store, window) = focused_inner(cx);
+
+        press_key(cx, window, "shift-tab");
+        move_mouse(cx, window);
+        draw(cx, window);
+
+        assert!(focus_ring_shown(cx, &store, window, 1));
+    }
+
+    /// A view that states its own outline, a zero width included, owns it: the
+    /// built-in ring does not draw over it. A view that states none gets the
+    /// ring.
+    #[gpui::test]
+    fn a_view_that_states_an_outline_width_of_zero_gets_no_ring(cx: &mut TestAppContext) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        let mut owns_outline = focusable(create(1, "View"));
+        owns_outline.view.outline_set = true;
+        apply(
+            cx,
+            &store,
+            vec![
+                owns_outline,
+                insert(1, -1),
+                focusable(create(2, "View")),
+                insert(2, -1),
+            ],
+        );
+        draw(cx, window);
+
+        focus_node(cx, &store, window, 2);
+        press_key(cx, window, "shift-tab");
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+        assert!(!focus_ring_shown(cx, &store, window, 1));
+
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(2));
+        assert!(focus_ring_shown(cx, &store, window, 2));
+    }
+
+    /// Tags are handed out as React finishes each node, so a child has a lower
+    /// tag than its parent and a late sibling a higher one than everything
+    /// mounted. Tab follows the tree: a parent, then its children in order.
+    #[gpui::test]
+    fn tab_visits_nested_controls_in_tree_order_not_tag_order(cx: &mut TestAppContext) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        apply(
+            cx,
+            &store,
+            vec![
+                focusable(create(5, "View")),
+                focusable(create(4, "View")),
+                focusable(create(6, "View")),
+                focusable(create(7, "View")),
+                insert(6, -1),
+                insert_at(7, -1, 1),
+                insert_at(5, 6, 0),
+                insert_at(4, 6, 1),
+            ],
+        );
+        draw(cx, window);
+
+        assert_eq!(tab_order(cx, &store, window, false, 4), vec![6, 5, 4, 7]);
+        assert_eq!(tab_order(cx, &store, window, true, 4), vec![7, 4, 5, 6]);
+    }
+
+    /// A sibling mounted later, or moved, takes its place in the tree.
+    #[gpui::test]
+    fn tab_follows_a_sibling_inserted_and_moved_after_mount(cx: &mut TestAppContext) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        apply(
+            cx,
+            &store,
+            vec![
+                focusable(create(1, "View")),
+                focusable(create(2, "View")),
+                insert(1, -1),
+                insert_at(2, -1, 1),
+            ],
+        );
+        draw(cx, window);
+        assert_eq!(tab_order(cx, &store, window, false, 2), vec![1, 2]);
+
+        apply(
+            cx,
+            &store,
+            vec![focusable(create(9, "View")), insert_at(9, -1, 1)],
+        );
+        draw(cx, window);
+        assert_eq!(tab_order(cx, &store, window, false, 3), vec![1, 9, 2]);
+
+        apply(cx, &store, vec![remove(1, -1), insert_at(1, -1, 2)]);
+        draw(cx, window);
+        assert_eq!(tab_order(cx, &store, window, false, 3), vec![9, 2, 1]);
     }
 
     /// Retry on an error card unmounts the button that was focused. The window

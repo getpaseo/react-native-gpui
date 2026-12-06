@@ -109,7 +109,7 @@ Lets the view take keyboard focus. Required to receive `onKeyDown`, `onKeyUp`, `
 
 ### `onFocus`, `onBlur`
 
-The view gained or lost keyboard focus. `focusVisible` is `true` when focus arrived through the keyboard. A focused view shows a ring for keyboard users, which follows the view's `borderRadius`, except a `TextInput` and a view that sets its own `outlineColor` and `outlineWidth`.
+The view gained or lost keyboard focus. `focusVisible` is `true` when focus arrived through the keyboard, the Tab key included, and `false` when it arrived through a click or a call to `focus()` after a pointer input. It is decided when focus arrives and does not change until focus moves, so a click followed by a key press shows no ring. A focused view shows a ring while `focusVisible` is `true`. The ring follows the view's `borderRadius`. A `TextInput` shows a caret instead, and a view that sets `outlineWidth`, even to `0`, or a visible `outlineColor` draws its own outline and gets no ring.
 
 | Type              |
 | ----------------- |
@@ -153,7 +153,7 @@ A press captures the pointer. From `onPointerDown` until the button is released,
 
 ### `tabIndex`
 
-Includes the view in, or excludes it from, keyboard tab navigation.
+Not read on desktop. Tab visits the views that take focus in tree order, as on the web, and Shift+Tab visits them in reverse. A view that is `display: 'none'`, disabled, hidden from accessibility, or has `accessibilityRespondsToUserInteraction={false}` is skipped by Tab and can still take focus from `ref.focus()`. `opacity: 0` and `pointerEvents: 'none'` do not skip a view.
 
 | Type     |
 | -------- |
@@ -194,7 +194,7 @@ A state style can change `backgroundColor`, `opacity`, `boxShadow`, `borderColor
 | `hoverStyle`        | the pointer is over the view, or over one of its descendants                          |
 | `activeStyle`       | the primary button pressed on the view or a descendant is held, even if it moves away |
 | `focusStyle`        | the view has keyboard focus                                                           |
-| `focusVisibleStyle` | the view has keyboard focus and the last input was the keyboard                       |
+| `focusVisibleStyle` | the view has keyboard focus and focus arrived through the keyboard                    |
 | `groupHoverStyle`   | the pointer is over the group's view, or over one of its descendants                  |
 | `groupActiveStyle`  | the primary button pressed on the group's view or a descendant is held                |
 

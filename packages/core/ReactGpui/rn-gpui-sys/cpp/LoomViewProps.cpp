@@ -161,6 +161,7 @@ void setOutlineColor(ParseState& state, const folly::dynamic& value) {
 
 void setOutlineWidth(ParseState& state, const folly::dynamic& value) {
   state.view.outline_width = converted<Float>(state, value, 0.f);
+  state.view.outline_set = true;
 }
 
 void setOutlineOffset(ParseState& state, const folly::dynamic& value) {

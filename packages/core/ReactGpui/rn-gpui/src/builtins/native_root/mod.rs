@@ -609,7 +609,7 @@ impl ComponentRenderer for NativeRootRenderer {
                     .when(single.is_some(), |this| this.flex_row())
                     .when(single.is_none(), |this| this.flex_col())
                     .tab_group()
-                    .tab_index(node.tag as isize)
+                    .tab_index(0)
                     .on_key_down(|event, window, cx| {
                         if event.keystroke.key == "tab" {
                             if event.keystroke.modifiers.shift {

@@ -782,11 +782,28 @@ impl RNNodeView {
         if self.focused.replace(focused) == focused {
             return;
         }
-        self.focus_visible
-            .set(focused && window.last_input_was_keyboard());
         if self.has_text_color_style() {
             cx.defer(crate::interaction::refresh_text_colors);
         }
+    }
+
+    /// Whether the keyboard focus ring is painted over this node, given the
+    /// outline it resolves to. A text input shows its caret, and a view that
+    /// states an outline, or has one drawn by a state style, draws its own ring.
+    pub(crate) fn shows_focus_ring(
+        &self,
+        window: &Window,
+        outline_color: u32,
+        outline_width: f32,
+    ) -> bool {
+        let own_outline = self.view.outline_set || (outline_color != 0 && outline_width > 0.0);
+        self.component != "TextInput"
+            && !own_outline
+            && self.focus_visible.get()
+            && self
+                .focus_handle
+                .as_ref()
+                .is_some_and(|focus| focus.is_focused(window))
     }
 
     pub(crate) fn group_name(&self) -> Option<gpui::SharedString> {
@@ -1150,12 +1167,7 @@ impl RNNodeView {
         }
         let handle = cx
             .focus_handle()
-            .tab_stop(self.focusable || self.view.accessibility_has_escape_listener)
-            .tab_index(if self.inherited.in_native_slot {
-                0
-            } else {
-                self.tag as isize
-            });
+            .tab_stop(self.focusable || self.view.accessibility_has_escape_listener);
         if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
             let host = store.0.read(cx).host.clone();
             let tag = self.tag;
@@ -1174,6 +1186,11 @@ impl RNNodeView {
                             });
                         }
                     }
+                    // Whether focus arrived through the keyboard is fixed here, once:
+                    // the ring, `focusVisibleStyle` and the event all say the same
+                    // until focus moves, whatever the next input is.
+                    this.focus_visible.set(window.last_input_was_keyboard());
+                    cx.notify();
                     if let Some(handle) = this.focus_handle.clone() {
                         let around = this.focusable_ancestors(cx);
                         crate::focus_restore::note_focused(window, &handle, around, cx);
@@ -1182,7 +1199,7 @@ impl RNNodeView {
                         tag,
                         if is_text_input { "topFocus" } else { "focus" },
                         &serde_json::json!({
-                            "focusVisible": window.last_input_was_keyboard(),
+                            "focusVisible": this.focus_visible.get(),
                         }),
                     );
                     if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
@@ -1191,6 +1208,7 @@ impl RNNodeView {
                 }));
             self.focus_subscriptions
                 .push(cx.on_blur(&handle, window, move |this, window, cx| {
+                    this.focus_visible.set(false);
                     if is_text_input {
                         this.stop_caret_blink();
                         cx.notify();
@@ -2748,8 +2766,6 @@ pub(crate) struct Inherited {
     pub(crate) hidden_by_hidden_ancestor: bool,
     pub(crate) hidden_by_modal_sibling: bool,
     pub(crate) hidden_by_hiding_ancestor: bool,
-    /// Whether the node is inside the content of a native slot.
-    pub(crate) in_native_slot: bool,
 }
 
 impl Default for Inherited {
@@ -2766,7 +2782,6 @@ impl Default for Inherited {
             hidden_by_hidden_ancestor: false,
             hidden_by_modal_sibling: false,
             hidden_by_hiding_ancestor: false,
-            in_native_slot: false,
             hides_subtree_self: false,
         }
     }
@@ -2776,7 +2791,6 @@ impl Inherited {
     pub(crate) fn same(&self, other: &Inherited) -> bool {
         self.same_render_affecting(other)
             && self.origin_unscrolled == other.origin_unscrolled
-            && self.in_native_slot == other.in_native_slot
             && self.scrollers.len() == other.scrollers.len()
             && self
                 .scrollers
@@ -2843,7 +2857,6 @@ pub(crate) fn inherit(
                 }
                 None => parent.scrollers.clone(),
             };
-            inherited.in_native_slot = parent.in_native_slot || own.slot_shift.is_some();
             if let Some(shift) = &own.slot_shift {
                 let mut links = inherited.scrollers.to_vec();
                 links.push(ScrollLink {
@@ -5027,17 +5040,7 @@ impl Render for RNNodeView {
                 self.view.outline_style,
             ));
         }
-        // A text input shows its caret, and an app that sets an outline draws its
-        // own ring; the keyboard focus ring is for everything else.
-        let app_outline = outline_color != 0 && outline_width > 0.0;
-        if self.component != "TextInput"
-            && !app_outline
-            && self
-                .focus_handle
-                .as_ref()
-                .is_some_and(|focus| focus.is_focused(window))
-            && window.last_input_was_keyboard()
-        {
+        if self.shows_focus_ring(window, outline_color, outline_width) {
             let focus_color = 0xff60a5fa;
             let ring = 2.0;
             let radii = [

@@ -367,6 +367,9 @@ static ViewPropsFlat flattenView(const ShadowView& shadowView) {
       static_cast<uint8_t>(borderStyles.bottom)};
   out.outline_color = argb(props->outlineColor);
   out.outline_width = props->outlineWidth;
+  // Fabric props keep no record of which keys were given, so a zero width
+  // reads as unset here; Loom's parser knows the key was present.
+  out.outline_set = props->outlineWidth > 0;
   out.outline_offset = props->outlineOffset;
   out.outline_style = static_cast<uint8_t>(props->outlineStyle);
 
