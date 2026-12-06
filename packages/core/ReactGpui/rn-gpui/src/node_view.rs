@@ -5939,11 +5939,7 @@ impl RNNodeView {
         if control_area == Some(gpui::WindowControlArea::Drag) && !os_owns_press {
             handlers.left_down.push(Rc::new(
                 move |_: &Node, event: &MouseDownEvent, window, cx| {
-                    if event.click_count >= 2 {
-                        window.titlebar_double_click();
-                    } else {
-                        window.start_window_move();
-                    }
+                    handle_drag_region_press(window, event.click_count, cfg!(target_os = "linux"));
                     cx.stop_propagation();
                 },
             ));
@@ -6387,7 +6383,7 @@ impl RNNodeView {
     ///
     /// `box-none` never takes a press for itself. Otherwise a node owns it when
     /// it can act on it: focusable (what `Pressable` sets), a tap or context-menu
-    /// listener, a scroll view, or a component that asked for mouse input.
+    /// listener, an enabled scroll view, or a component that asked for mouse input.
     /// `accessibilityRespondsToUserInteraction` is not a signal: Fabric defaults
     /// it to true on every view, so it would make all of them take the press.
     fn takes_own_press(&self) -> bool {
@@ -6400,7 +6396,7 @@ impl RNNodeView {
         if self.focusable
             || self.view.accessibility_has_tap_listener
             || self.view.on_context_menu
-            || self.scroll.is_some()
+            || self.scroll.as_ref().is_some_and(|s| s.enabled)
         {
             return true;
         }
@@ -7061,5 +7057,334 @@ mod scaled_font_size_tests {
             .map(|scale| (scaled_font_size(14.0, scale) * 4.0) as u32)
             .collect();
         assert!(sizes.len() <= 40, "{} sizes", sizes.len());
+    }
+}
+
+trait DragRegionWindow {
+    fn is_resizable(&self) -> bool;
+    fn start_window_move(&self);
+    fn titlebar_double_click(&self);
+    fn zoom_window(&self);
+}
+
+impl DragRegionWindow for Window {
+    fn is_resizable(&self) -> bool {
+        Window::is_resizable(self)
+    }
+
+    fn start_window_move(&self) {
+        Window::start_window_move(self);
+    }
+
+    fn titlebar_double_click(&self) {
+        Window::titlebar_double_click(self);
+    }
+
+    fn zoom_window(&self) {
+        Window::zoom_window(self);
+    }
+}
+
+/// Handles a primary press inside a `desktopDragRegion`.
+///
+/// On Linux, GPUI's `titlebar_double_click()` is a no-op, so double-clicking
+/// toggles maximize via `zoom_window()` when the window is resizable.
+fn handle_drag_region_press(window: &impl DragRegionWindow, click_count: usize, is_linux: bool) {
+    if click_count >= 2 {
+        if is_linux {
+            if window.is_resizable() {
+                window.zoom_window();
+            }
+        } else {
+            window.titlebar_double_click();
+        }
+    } else {
+        window.start_window_move();
+    }
+}
+
+#[cfg(test)]
+mod drag_region_tests {
+    use super::{handle_drag_region_press, DragRegionWindow, WindowControlRole};
+    use crate::frame::FrameHook;
+    use crate::host::Host;
+    use crate::store::{
+        LayoutEventOwner, OverlayHost, StoreGlobal, SurfaceRootView, ViewStore, APP_SURFACE_ID,
+    };
+    use gpui::{px, AppContext, TestAppContext};
+    use rn_gpui_sys::ffi::{MountBatch, MountKind, MountOp, ParagraphFlat, RectF, ViewPropsFlat};
+    use std::cell::RefCell;
+
+    struct FakeDragWindow {
+        resizable: bool,
+        calls: RefCell<Vec<&'static str>>,
+    }
+
+    impl FakeDragWindow {
+        fn new(resizable: bool) -> Self {
+            Self {
+                resizable,
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl DragRegionWindow for FakeDragWindow {
+        fn is_resizable(&self) -> bool {
+            self.resizable
+        }
+
+        fn start_window_move(&self) {
+            self.calls.borrow_mut().push("move");
+        }
+
+        fn titlebar_double_click(&self) {
+            self.calls.borrow_mut().push("titlebar_double_click");
+        }
+
+        fn zoom_window(&self) {
+            self.calls.borrow_mut().push("zoom");
+        }
+    }
+
+    #[test]
+    fn drag_region_press_dispatches_per_platform_and_resizability() {
+        let single_linux = FakeDragWindow::new(true);
+        handle_drag_region_press(&single_linux, 1, true);
+        assert_eq!(single_linux.calls(), vec!["move"]);
+
+        let single_other = FakeDragWindow::new(true);
+        handle_drag_region_press(&single_other, 1, false);
+        assert_eq!(single_other.calls(), vec!["move"]);
+
+        let double_macos = FakeDragWindow::new(true);
+        handle_drag_region_press(&double_macos, 2, false);
+        assert_eq!(double_macos.calls(), vec!["titlebar_double_click"]);
+
+        let double_linux_resizable = FakeDragWindow::new(true);
+        handle_drag_region_press(&double_linux_resizable, 2, true);
+        assert_eq!(double_linux_resizable.calls(), vec!["zoom"]);
+
+        let triple_linux_resizable = FakeDragWindow::new(true);
+        handle_drag_region_press(&triple_linux_resizable, 3, true);
+        assert_eq!(triple_linux_resizable.calls(), vec!["zoom"]);
+
+        let double_linux_fixed = FakeDragWindow::new(false);
+        handle_drag_region_press(&double_linux_fixed, 2, true);
+        assert!(double_linux_fixed.calls().is_empty());
+    }
+
+    fn op(kind: MountKind, tag: i32, parent_tag: i32, component: &'static str) -> MountOp {
+        MountOp {
+            kind,
+            tag,
+            parent_tag,
+            index: 0,
+            component: component.into(),
+            frame: RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 36.0,
+            },
+            props_changed: true,
+            view: ViewPropsFlat {
+                opacity: 1.0,
+                ..Default::default()
+            },
+            extension_props_json: String::new(),
+            host_index: -1,
+            host_props_handle: 0,
+            host_emitter_handle: 0,
+            host_changed: 0,
+            host_changed_more: Vec::new(),
+            has_paragraph: false,
+            paragraph: ParagraphFlat::default(),
+            layout_changed: false,
+            layout_patch: 0,
+        }
+    }
+
+    fn apply_ops(cx: &mut TestAppContext, store: &gpui::Entity<ViewStore>, ops: Vec<MountOp>) {
+        store.update(cx, |store, cx| {
+            store.apply_batch(
+                MountBatch {
+                    surface_id: APP_SURFACE_ID,
+                    ops,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+    }
+
+    fn store_with_root(cx: &mut TestAppContext) -> gpui::Entity<ViewStore> {
+        crate::builtins::scrollview::register();
+        let overlay_host = cx.new(|_| OverlayHost::new());
+        let window = cx.open_window(gpui::size(px(200.0), px(100.0)), {
+            let overlay_host = overlay_host.clone();
+            move |_, _| SurfaceRootView::new(APP_SURFACE_ID).with_overlay_host(overlay_host)
+        });
+        let root = window.root(cx).expect("surface root exists");
+        let host = Host::test_stub();
+        let frame_hook = FrameHook::new(host.clone());
+        let store = cx.new(|_| {
+            ViewStore::new(
+                host,
+                window,
+                frame_hook,
+                overlay_host,
+                LayoutEventOwner::ShadowTree,
+            )
+        });
+        cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
+        store.update(cx, |store, _| store.register_root(APP_SURFACE_ID, root));
+        store
+    }
+
+    fn area_of(
+        cx: &mut TestAppContext,
+        store: &gpui::Entity<ViewStore>,
+        tag: i32,
+    ) -> (WindowControlRole, Option<gpui::WindowControlArea>) {
+        cx.update(|app| {
+            let node = store
+                .read(app)
+                .nodes
+                .get(&tag)
+                .expect("node exists")
+                .clone();
+            let view = node.read(app);
+            (view.window_control_role(), view.window_control_area(app))
+        })
+    }
+
+    #[gpui::test]
+    fn non_scrolling_scroll_view_inside_drag_region_inherits_drag_and_toggles(
+        cx: &mut TestAppContext,
+    ) {
+        let store = store_with_root(cx);
+
+        let mut drag_root = op(MountKind::Create, 1, -1, "View");
+        drag_root.view.desktop_drag_region = true;
+
+        let mut disabled_scroll = op(MountKind::Create, 2, -1, "ScrollView");
+        disabled_scroll.extension_props_json = r#"{"enabled":false}"#.into();
+
+        let passive_in_disabled = op(MountKind::Create, 3, -1, "View");
+
+        let mut enabled_scroll = op(MountKind::Create, 4, -1, "ScrollView");
+        enabled_scroll.extension_props_json = r#"{"enabled":true}"#.into();
+
+        let passive_in_enabled = op(MountKind::Create, 5, -1, "View");
+
+        let mut focusable_disabled_scroll = op(MountKind::Create, 6, -1, "ScrollView");
+        focusable_disabled_scroll.view.focusable = true;
+        focusable_disabled_scroll.extension_props_json = r#"{"enabled":false}"#.into();
+
+        apply_ops(
+            cx,
+            &store,
+            vec![
+                drag_root,
+                op(MountKind::Insert, 1, -1, "View"),
+                disabled_scroll,
+                op(MountKind::Insert, 2, 1, "ScrollView"),
+                passive_in_disabled,
+                op(MountKind::Insert, 3, 2, "View"),
+                enabled_scroll,
+                op(MountKind::Insert, 4, 1, "ScrollView"),
+                passive_in_enabled,
+                op(MountKind::Insert, 5, 4, "View"),
+                focusable_disabled_scroll,
+                op(MountKind::Insert, 6, 1, "ScrollView"),
+            ],
+        );
+
+        assert_eq!(
+            area_of(cx, &store, 2),
+            (
+                WindowControlRole::Passive,
+                Some(gpui::WindowControlArea::Drag)
+            ),
+            "scrollEnabled={{false}} ScrollView must not steal drag presses"
+        );
+        assert_eq!(
+            area_of(cx, &store, 3),
+            (
+                WindowControlRole::Passive,
+                Some(gpui::WindowControlArea::Drag)
+            ),
+            "passive child inside disabled ScrollView inherits drag"
+        );
+        assert_eq!(
+            area_of(cx, &store, 4),
+            (WindowControlRole::TakesPress, None),
+            "scrollEnabled={{true}} ScrollView keeps taking its own press"
+        );
+        assert_eq!(
+            area_of(cx, &store, 5),
+            (WindowControlRole::Passive, None),
+            "passive child inside enabled ScrollView does not drag"
+        );
+        assert_eq!(
+            area_of(cx, &store, 6),
+            (WindowControlRole::TakesPress, None),
+            "focusable disabled ScrollView still takes its own press"
+        );
+
+        let disabled_handler_count = cx.update(|app| {
+            let node = store.read(app).nodes.get(&2).unwrap().clone();
+            node.update(app, |view, cx| {
+                let area = view.window_control_area(cx);
+                view.pointer_handlers(area, false, cx).left_down.len()
+            })
+        });
+
+        let mut enable_scroll = op(MountKind::Update, 2, -1, "ScrollView");
+        enable_scroll.extension_props_json = r#"{"enabled":true}"#.into();
+        apply_ops(cx, &store, vec![enable_scroll]);
+
+        assert_eq!(
+            area_of(cx, &store, 2),
+            (WindowControlRole::TakesPress, None)
+        );
+        assert_eq!(area_of(cx, &store, 3), (WindowControlRole::Passive, None));
+
+        let enabled_handler_count = cx.update(|app| {
+            let node = store.read(app).nodes.get(&2).unwrap().clone();
+            node.update(app, |view, cx| {
+                let area = view.window_control_area(cx);
+                view.pointer_handlers(area, false, cx).left_down.len()
+            })
+        });
+        assert_eq!(
+            disabled_handler_count,
+            enabled_handler_count + 1,
+            "drag left_down handler is registered only while disabled ScrollView inherits Drag"
+        );
+
+        let mut disable_scroll = op(MountKind::Update, 2, -1, "ScrollView");
+        disable_scroll.extension_props_json = r#"{"enabled":false}"#.into();
+        apply_ops(cx, &store, vec![disable_scroll]);
+
+        assert_eq!(
+            area_of(cx, &store, 2),
+            (
+                WindowControlRole::Passive,
+                Some(gpui::WindowControlArea::Drag)
+            )
+        );
+        assert_eq!(
+            area_of(cx, &store, 3),
+            (
+                WindowControlRole::Passive,
+                Some(gpui::WindowControlArea::Drag)
+            )
+        );
     }
 }
