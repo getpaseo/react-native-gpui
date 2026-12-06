@@ -1,0 +1,173 @@
+name: v8-engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      node_version:
+        description: Node.js version to build V8 from (defaults to packages/v8/package.json)
+        type: string
+        required: false
+      release_tag:
+        description: Optional release tag to attach the built archives to
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            os: macos-15
+          - platform: linux-x64
+            os: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install workspace dependencies for JSI smoke test
+        run: npm ci --ignore-scripts
+
+      - name: Resolve Node.js source version
+        id: version
+        run: |
+          set -euo pipefail
+          pinned="$(node -p "require('./packages/v8/package.json').v8.nodeVersion")"
+          version="${{ inputs.node_version }}"
+          version="${version:-$pinned}"
+          echo "node_version=$version" >> "$GITHUB_OUTPUT"
+          echo "Using Node.js v$version"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          clang_pkg=""
+          for candidate in clang-20 clang-19; do
+            if apt-cache show "$candidate" >/dev/null 2>&1; then
+              clang_pkg="$candidate"
+              break
+            fi
+          done
+          if [ -z "$clang_pkg" ]; then
+            echo "Neither clang-20 nor clang-19 is available in apt" >&2
+            exit 1
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config python3 libatomic1 "$clang_pkg"
+          cxx_pkg="${clang_pkg/clang/clang++}"
+          echo "CC=$clang_pkg" >> "$GITHUB_ENV"
+          echo "CXX=$cxx_pkg" >> "$GITHUB_ENV"
+          "$clang_pkg" --version
+          "$cxx_pkg" --version
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja
+          clang --version
+
+      - name: Fetch Node.js source tarball
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.node_version }}"
+          src="$RUNNER_TEMP/node-src"
+          mkdir -p "$src"
+          curl -fsSL "https://nodejs.org/dist/v${version}/node-v${version}.tar.xz" \
+            -o "$RUNNER_TEMP/node.tar.xz"
+          tar -xJf "$RUNNER_TEMP/node.tar.xz" -C "$src"
+          rm -f "$RUNNER_TEMP/node.tar.xz"
+
+      - name: Build V8
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.node_version }}"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            jobs="$(sysctl -n hw.ncpu)"
+          else
+            jobs="$(nproc)"
+          fi
+          packages/v8/scripts/build-v8.sh "$RUNNER_TEMP/node-src/node-v${version}" "$jobs"
+
+      - name: Run V8 JSI smoke test
+        run: |
+          set -euo pipefail
+          packages/v8/scripts/test-runtime.sh node_modules/react-native .artifacts/v8-runtime
+
+      - name: Verify Linux shared library dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          lib="packages/v8/lib/${{ matrix.platform }}/libv8.so"
+          readelf -d "$lib"
+          if readelf -d "$lib" | grep -q 'NEEDED.*libicu'; then
+            echo "$lib unexpectedly links system ICU:" >&2
+            readelf -d "$lib" | grep libicu >&2
+            exit 1
+          fi
+          echo "Highest GLIBC: $(objdump -T "$lib" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -1)"
+          echo "Highest GLIBCXX: $(objdump -T "$lib" | grep -oE 'GLIBCXX_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -uV | tail -1)"
+
+      - name: Verify macOS dylib dependencies
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          lib="packages/v8/lib/${{ matrix.platform }}/libv8.dylib"
+          otool -L "$lib"
+          if otool -L "$lib" | grep -E '(/opt/homebrew|/usr/local|libicu)'; then
+            echo "$lib has unexpected non-system dependencies" >&2
+            exit 1
+          fi
+
+      - name: Stage archive
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/stage"
+          tar -czf "$RUNNER_TEMP/stage/v8-${{ matrix.platform }}.tar.gz" \
+            -C packages/v8 "lib/${{ matrix.platform }}" include
+          ls -lh "$RUNNER_TEMP/stage/v8-${{ matrix.platform }}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v8-${{ matrix.platform }}
+          path: ${{ runner.temp }}/stage/
+          if-no-files-found: error
+
+  release:
+    name: attach binaries to release
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: v8-*
+          merge-multiple: true
+      - name: Package checksums and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: artifacts
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.release_tag }}"
+          sha256sum v8-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1 ||
+            gh release create "$tag" --repo "${{ github.repository }}" \
+              --title "$tag" \
+              --notes "Prebuilt V8 14.6 binaries and headers (built from Node.js v${{ inputs.node_version || '26.13.1' }}) for react-native-gpui (macOS arm64 and Linux x64, bundled full ICU)."
+          gh release upload "$tag" v8-*.tar.gz SHA256SUMS.txt --repo "${{ github.repository }}" --clobber

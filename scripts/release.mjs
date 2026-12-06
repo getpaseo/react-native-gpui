@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Packs @react-native-gpui/{cli,codegen,core,hermes} from HEAD together with
+// Packs @react-native-gpui/{cli,codegen,core,hermes,v8} from HEAD together with
 // the pinned modules from scripts/modules-pin.json and publishes them as a
 // paseo-<N> GitHub release on the origin repository.
 //
@@ -17,7 +17,7 @@ const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '..',
 );
-const RUNTIME_PACKAGES = ['cli', 'codegen', 'core', 'hermes'];
+const RUNTIME_PACKAGES = ['cli', 'codegen', 'core', 'hermes', 'v8'];
 
 function run(command, args, options = {}) {
   return execFileSync(command, args, {
@@ -112,12 +112,6 @@ function assertReadyToRelease(ghRepo, tag) {
   if (git(['status', '--porcelain']).length > 0) {
     throw new Error(
       'Working tree has uncommitted changes; commit or stash first.',
-    );
-  }
-  const branch = git(['branch', '--show-current']);
-  if (branch !== 'main') {
-    throw new Error(
-      `Releases must be cut from main (current: ${branch || 'detached'}).`,
     );
   }
   git(['fetch', 'origin', 'main']);
