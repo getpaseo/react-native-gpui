@@ -4,7 +4,7 @@ All notable changes to `@react-native-gpui/core` are listed here. Each version's
 
 ## Unreleased
 
-- `gpui-fast` is pinned to `getpaseo/gpui-fast` `85410d3886d53335bc44fc20e98f4a9695b6ed25`, and `DesktopAppConfig::font_smoothing(bool)` exposes the canvas-only macOS font smoothing override before windows open (`None` by default to follow `AppleFontSmoothing`).
+- `gpui-fast` is pinned to `getpaseo/gpui-fast` `a6a037feeb46f8d7d7fd8f608699b6f3ae585f85` (disabling CoreGraphics font smoothing inside `begin_unsmoothed`), and `DesktopAppConfig::font_smoothing(bool)` exposes the canvas-only macOS font smoothing override before windows open (`None` by default to follow `AppleFontSmoothing`).
 - The test driver adds `modifiers`, `keyDown`, `keyUp`, and `logs` (capturing JS console/error and runtime log records in a bounded ring buffer), supports `tag` targeting on `mouseDown`/`mouseUp`/`mouseMove`, merges held modifier state across key and pointer commands, reports `focusedTag`/`focusedNode` in `focusReadout`, and includes `interactive` and `state` on `tree` nodes.
 - Double-clicking a `desktopDragRegion` on Linux now maximizes or restores the window via `zoom_window()` when resizable instead of hitting GPUI's no-op `titlebar_double_click()`.
 - A `ScrollView` with `scrollEnabled={false}` inside a `desktopDragRegion` no longer blocks window dragging or double-click maximize in empty space.
