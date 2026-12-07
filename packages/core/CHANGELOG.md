@@ -4,6 +4,7 @@ All notable changes to `@react-native-gpui/core` are listed here. Each version's
 
 ## Unreleased
 
+- The test driver adds `modifiers`, `keyDown`, `keyUp`, and `logs` (capturing JS console/error and runtime log records in a bounded ring buffer), supports `tag` targeting on `mouseDown`/`mouseUp`/`mouseMove`, merges held modifier state across key and pointer commands, reports `focusedTag`/`focusedNode` in `focusReadout`, and includes `interactive` and `state` on `tree` nodes.
 - Double-clicking a `desktopDragRegion` on Linux now maximizes or restores the window via `zoom_window()` when resizable instead of hitting GPUI's no-op `titlebar_double_click()`.
 - A `ScrollView` with `scrollEnabled={false}` inside a `desktopDragRegion` no longer blocks window dragging or double-click maximize in empty space.
 - An animated transform (a native-driver `Animated` or Reanimated rotation, for one) no longer costs a pass over the whole window on every frame: the runtime refreshes what the animated view and its subtree inherit, instead of copying every node's snapshot and walking every node of the surface. A spinner's tick visited every mounted node, 503 to 2,852 in Paseo's sidebar (1.3 to 11.7 ms a tick there); it now visits the spinner alone. The test driver's `hostCounters` reports `animatedPropsApplied`, `inheritedNodesWalked` and `snapshotsCopied`.

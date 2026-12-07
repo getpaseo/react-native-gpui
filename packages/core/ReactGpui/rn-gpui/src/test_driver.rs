@@ -5,11 +5,15 @@ use gpui::{point, px, AnyWindowHandle, App, AppContext, Entity};
 use rn_gpui_sys::ffi::RectF;
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     io::Write,
     net::TcpListener,
-    sync::mpsc::{self, SyncSender},
+    sync::{
+        mpsc::{self, SyncSender},
+        Mutex, OnceLock,
+    },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tungstenite::{accept, Message};
 
@@ -109,12 +113,383 @@ pub(crate) fn start(app: &mut App, store: Entity<ViewStore>, window: AnyWindowHa
     let _ = std::io::stdout().flush();
 }
 
+const LOG_BUFFER_CAPACITY: usize = 1000;
+
+#[derive(Clone)]
+struct LogEntry {
+    seq: u64,
+    timestamp_ms: u64,
+    level: &'static str,
+    target: String,
+    message: String,
+}
+
+struct LogRing {
+    capacity: usize,
+    next_seq: u64,
+    dropped: u64,
+    entries: VecDeque<LogEntry>,
+}
+
+impl Default for LogRing {
+    fn default() -> Self {
+        Self::with_capacity(LOG_BUFFER_CAPACITY)
+    }
+}
+
+impl LogRing {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            next_seq: 1,
+            dropped: 0,
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, timestamp_ms: u64, level: &'static str, target: &str, message: &str) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+            self.dropped += 1;
+        }
+        self.entries.push_back(LogEntry {
+            seq,
+            timestamp_ms,
+            level,
+            target: target.to_owned(),
+            message: message.to_owned(),
+        });
+    }
+
+    fn query(
+        &mut self,
+        limit: Option<usize>,
+        level: Option<&str>,
+        after_seq: Option<u64>,
+        clear: bool,
+    ) -> Value {
+        let max_rank = level.and_then(log_level_rank);
+        let mut filtered: Vec<Value> = self
+            .entries
+            .iter()
+            .filter(|entry| after_seq.is_none_or(|seq| entry.seq > seq))
+            .filter(|entry| {
+                max_rank.is_none_or(|limit_rank| {
+                    log_level_rank(entry.level).is_some_and(|rank| rank <= limit_rank)
+                })
+            })
+            .map(|entry| {
+                json!({
+                    "seq": entry.seq,
+                    "timestampMs": entry.timestamp_ms,
+                    "level": entry.level,
+                    "target": entry.target,
+                    "message": entry.message,
+                })
+            })
+            .collect();
+        let limit = limit.unwrap_or(200).min(LOG_BUFFER_CAPACITY);
+        if filtered.len() > limit {
+            let start = filtered.len() - limit;
+            filtered.drain(0..start);
+        }
+        let dropped = self.dropped;
+        let next_seq = self.next_seq;
+        if clear {
+            self.entries.clear();
+        }
+        json!({
+            "entries": filtered,
+            "nextSeq": next_seq,
+            "dropped": dropped,
+        })
+    }
+}
+
+fn log_level_rank(level: &str) -> Option<u8> {
+    match level.to_ascii_lowercase().as_str() {
+        "error" => Some(1),
+        "warn" => Some(2),
+        "info" => Some(3),
+        "debug" => Some(4),
+        "trace" => Some(5),
+        _ => None,
+    }
+}
+
+fn log_ring() -> &'static Mutex<LogRing> {
+    static RING: OnceLock<Mutex<LogRing>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(LogRing::default()))
+}
+
+pub(crate) fn record_log(record: &log::Record<'_>) {
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64);
+    let level = match record.level() {
+        log::Level::Error => "error",
+        log::Level::Warn => "warn",
+        log::Level::Info => "info",
+        log::Level::Debug => "debug",
+        log::Level::Trace => "trace",
+    };
+    let message = format!("{}", record.args());
+    let mut ring = log_ring().lock().unwrap_or_else(|e| e.into_inner());
+    ring.push(timestamp_ms, level, record.target(), &message);
+}
+
+#[derive(Default)]
+struct DriverInputState {
+    held_button: Option<gpui::MouseButton>,
+    held_modifiers: gpui::Modifiers,
+}
+
+fn modifiers_from_value(value: &Value) -> gpui::Modifiers {
+    gpui::Modifiers {
+        control: value
+            .get("control")
+            .or_else(|| value.get("ctrl"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        alt: value
+            .get("alt")
+            .or_else(|| value.get("option"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        shift: value.get("shift").and_then(Value::as_bool).unwrap_or(false),
+        platform: value
+            .get("platform")
+            .or_else(|| value.get("meta"))
+            .or_else(|| value.get("cmd"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        function: value
+            .get("function")
+            .or_else(|| value.get("fn"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+fn merge_modifiers(base: gpui::Modifiers, held: gpui::Modifiers) -> gpui::Modifiers {
+    gpui::Modifiers {
+        control: base.control || held.control,
+        alt: base.alt || held.alt,
+        shift: base.shift || held.shift,
+        platform: base.platform || held.platform,
+        function: base.function || held.function,
+    }
+}
+
+fn modifiers_json(modifiers: gpui::Modifiers) -> Value {
+    json!({
+        "control": modifiers.control,
+        "alt": modifiers.alt,
+        "shift": modifiers.shift,
+        "platform": modifiers.platform,
+        "function": modifiers.function,
+    })
+}
+
+fn set_modifier_token(token: &str, held: &mut gpui::Modifiers, pressed: bool) -> bool {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "control" | "ctrl" => {
+            held.control = pressed;
+            true
+        }
+        "alt" | "option" | "opt" => {
+            held.alt = pressed;
+            true
+        }
+        "shift" => {
+            held.shift = pressed;
+            true
+        }
+        "meta" | "cmd" | "command" | "super" | "win" | "platform" => {
+            held.platform = pressed;
+            true
+        }
+        "mod" | "cmdorctrl" | "commandorcontrol" | "cmdorcontrol" | "secondary" => {
+            if cfg!(target_os = "macos") {
+                held.platform = pressed;
+            } else {
+                held.control = pressed;
+            }
+            true
+        }
+        "fn" | "function" => {
+            held.function = pressed;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn parse_driver_keystroke(raw: &str) -> Result<gpui::Keystroke, String> {
+    let key = if raw.contains('+') && raw.trim() != "+" {
+        crate::desktop::keymap::parse_shortcut(raw)?
+    } else {
+        let key = raw.replace(
+            "mod-",
+            if cfg!(target_os = "macos") {
+                "cmd-"
+            } else {
+                "ctrl-"
+            },
+        );
+        match key.rsplit_once('-') {
+            Some((modifiers, name)) if !name.is_empty() => {
+                format!(
+                    "{modifiers}-{}",
+                    crate::desktop::keymap::gpui_key_name(name)
+                )
+            }
+            _ => crate::desktop::keymap::gpui_key_name(&key),
+        }
+    };
+    gpui::Keystroke::parse_with_os(&key, crate::desktop::keymap::host_os())
+        .map_err(|error| format!("invalid keystroke {key:?}: {error}"))
+}
+
+fn apply_modifiers(
+    window: &mut gpui::Window,
+    app: &mut App,
+    held: &mut gpui::Modifiers,
+    next: gpui::Modifiers,
+    capslock: bool,
+) -> Value {
+    *held = next;
+    draw_frame(window, app);
+    window.dispatch_event(
+        gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent {
+            modifiers: *held,
+            capslock: gpui::Capslock { on: capslock },
+        }),
+        app,
+    );
+    json!({"dispatched": true, "modifiers": modifiers_json(*held)})
+}
+
+fn apply_key_down(
+    window: &mut gpui::Window,
+    app: &mut App,
+    held: &mut gpui::Modifiers,
+    key: &str,
+    is_held: bool,
+    prefer_character_input: bool,
+) -> Result<Value, String> {
+    if set_modifier_token(key, held, true) {
+        draw_frame(window, app);
+        window.dispatch_event(
+            gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent {
+                modifiers: *held,
+                capslock: Default::default(),
+            }),
+            app,
+        );
+        return Ok(json!({
+            "dispatched": true,
+            "modifier": true,
+            "modifiers": modifiers_json(*held),
+        }));
+    }
+    let mut keystroke = parse_driver_keystroke(key)?;
+    keystroke.modifiers = merge_modifiers(keystroke.modifiers, *held);
+    draw_frame(window, app);
+    if is_held || prefer_character_input {
+        window.dispatch_event(
+            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke,
+                is_held,
+                prefer_character_input,
+            }),
+            app,
+        );
+    } else {
+        window.dispatch_keystroke(keystroke, app);
+    }
+    Ok(json!({"dispatched": true, "modifier": false}))
+}
+
+fn apply_key_up(
+    window: &mut gpui::Window,
+    app: &mut App,
+    held: &mut gpui::Modifiers,
+    key: &str,
+) -> Result<Value, String> {
+    if set_modifier_token(key, held, false) {
+        draw_frame(window, app);
+        window.dispatch_event(
+            gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent {
+                modifiers: *held,
+                capslock: Default::default(),
+            }),
+            app,
+        );
+        return Ok(json!({
+            "dispatched": true,
+            "modifier": true,
+            "modifiers": modifiers_json(*held),
+        }));
+    }
+    let mut keystroke = parse_driver_keystroke(key)?;
+    keystroke.modifiers = merge_modifiers(keystroke.modifiers, *held);
+    draw_frame(window, app);
+    window.dispatch_event(
+        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+        app,
+    );
+    Ok(json!({"dispatched": true, "modifier": false}))
+}
+
+fn apply_press(
+    window: &mut gpui::Window,
+    app: &mut App,
+    held: &gpui::Modifiers,
+    key: &str,
+) -> Result<(), String> {
+    let mut keystroke = parse_driver_keystroke(key)?;
+    keystroke.modifiers = merge_modifiers(keystroke.modifiers, *held);
+    draw_frame(window, app);
+    window.dispatch_keystroke(keystroke.clone(), app);
+    window.dispatch_event(
+        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+        app,
+    );
+    Ok(())
+}
+
+fn focus_readout_for_store(store: &Entity<ViewStore>, window: &gpui::Window, cx: &App) -> Value {
+    let focused = store.read(cx).nodes.iter().find_map(|(tag, entity)| {
+        let node = entity.read(cx);
+        node.focus_handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_focused(window))
+            .then(|| {
+                json!({
+                    "tag": *tag,
+                    "testID": node.view.test_id,
+                    "component": node.component,
+                    "role": node.view.accessibility_role,
+                    "label": node.view.accessibility_label,
+                })
+            })
+    });
+    json!({
+        "focusedTag": focused.as_ref().and_then(|node| node.get("tag")).cloned().unwrap_or(Value::Null),
+        "focusedNode": focused.unwrap_or(Value::Null),
+    })
+}
+
 async fn serve_commands(
     rx: Receiver<Request>,
     store: Entity<ViewStore>,
     window: AnyWindowHandle,
     cx: &mut gpui::AsyncApp,
 ) {
+    let mut input_state = DriverInputState::default();
     while let Ok(request) = rx.recv().await {
         let id = request.value.get("id").cloned().unwrap_or(Value::Null);
         let method = request
@@ -418,8 +793,30 @@ async fn serve_commands(
                     .unwrap_or_else(|| json!({}));
                 #[cfg(not(target_os = "windows"))]
                 let mut readout = json!({});
+                if let Ok(focus) =
+                    cx.update_window(window, |_, window, cx| focus_readout_for_store(&store, window, cx))
+                {
+                    if let Some(object) = readout.as_object_mut() {
+                        object.insert("focusedTag".to_owned(), focus["focusedTag"].clone());
+                        object.insert("focusedNode".to_owned(), focus["focusedNode"].clone());
+                    }
+                }
                 readout["mirrorIsFocused"] = mirror;
                 readout
+            }
+            "logs" => {
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as usize);
+                let level = params.get("level").and_then(Value::as_str);
+                let after_seq = params.get("afterSeq").and_then(Value::as_u64);
+                let clear = params
+                    .get("clear")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut ring = log_ring().lock().unwrap_or_else(|e| e.into_inner());
+                ring.query(limit, level, after_seq, clear)
             }
             "a11yTree" => {
                 let activated = cx
@@ -705,29 +1102,10 @@ async fn serve_commands(
                             .and_then(Value::as_u64)
                             .unwrap_or(1)
                             .clamp(1, 3) as usize;
-                        let modifiers = params.get("modifiers").cloned().unwrap_or(Value::Null);
-                        let modifiers = gpui::Modifiers {
-                            control: modifiers
-                                .get("control")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            alt: modifiers
-                                .get("alt")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            shift: modifiers
-                                .get("shift")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            platform: modifiers
-                                .get("platform")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            function: modifiers
-                                .get("function")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                        };
+                        let modifiers = merge_modifiers(
+                            modifiers_from_value(&params.get("modifiers").cloned().unwrap_or(Value::Null)),
+                            input_state.held_modifiers,
+                        );
                         let moved = cx.update_window(window, move |_root, window, app| {
                             draw_frame(window, app);
                             window.dispatch_event(
@@ -843,20 +1221,10 @@ async fn serve_commands(
                             _ => gpui::TouchPhase::Moved,
                         };
                         let lines = params.get("lines").and_then(Value::as_bool).unwrap_or(false);
-                        let held = |name: &str| {
-                            params
-                                .get("modifiers")
-                                .and_then(|modifiers| modifiers.get(name))
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                        };
-                        let modifiers = gpui::Modifiers {
-                            shift: held("shift"),
-                            control: held("control"),
-                            alt: held("alt"),
-                            platform: held("platform"),
-                            ..Default::default()
-                        };
+                        let modifiers = merge_modifiers(
+                            modifiers_from_value(&params.get("modifiers").cloned().unwrap_or(Value::Null)),
+                            input_state.held_modifiers,
+                        );
                         let pinch_delta = params.get("delta").and_then(Value::as_f64).unwrap_or(0.0) as f32;
                         let scroll_delta = if lines {
                             gpui::ScrollDelta::Lines(point(dx, dy))
@@ -1020,11 +1388,29 @@ async fn serve_commands(
             "mouseDown" | "mouseUp" | "mouseMove" => {
                 let x = params.get("x").and_then(Value::as_f64);
                 let y = params.get("y").and_then(Value::as_f64);
-                if let (Some(x), Some(y)) = (x, y) {
+                let resolved_position = if let (Some(x), Some(y)) = (x, y) {
                     if !x.is_finite() || !y.is_finite() {
-                        json!({"error":"Pointer coordinates must be finite"})
+                        Err("Pointer coordinates must be finite".to_owned())
                     } else {
-                        let position = point(px(x as f32), px(y as f32));
+                        Ok(point(px(x as f32), px(y as f32)))
+                    }
+                } else if let Some(tag) = params.get("tag").and_then(Value::as_i64).map(|t| t as i32)
+                {
+                    cx.read_entity(&store, |store, cx| {
+                        if let Some((position, _)) = crate::builtins::native_root::pointer_target(tag)
+                        {
+                            Ok(position)
+                        } else {
+                            node_frame(store, tag, cx)
+                                .map(|frame| frame_center(frame, window_offset(store, tag, cx)))
+                                .ok_or_else(|| format!("Pointer target tag {tag} is not mounted"))
+                        }
+                    })
+                } else {
+                    Err("Pointer command requires x and y or a mounted tag".to_owned())
+                };
+                match resolved_position {
+                    Ok(position) => {
                         let button = match params.get("button").and_then(Value::as_str) {
                             Some("right") => gpui::MouseButton::Right,
                             Some("middle") => gpui::MouseButton::Middle,
@@ -1032,27 +1418,18 @@ async fn serve_commands(
                             Some("forward") => gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
                             _ => gpui::MouseButton::Left,
                         };
-                        let modifiers = params.get("modifiers").cloned().unwrap_or(Value::Null);
-                        let modifiers = gpui::Modifiers {
-                            control: modifiers["control"].as_bool().unwrap_or(false),
-                            alt: modifiers["alt"].as_bool().unwrap_or(false),
-                            shift: modifiers["shift"].as_bool().unwrap_or(false),
-                            platform: modifiers["platform"].as_bool().unwrap_or(false),
-                            function: modifiers["function"].as_bool().unwrap_or(false),
-                        };
+                        let modifiers = merge_modifiers(
+                            modifiers_from_value(&params.get("modifiers").cloned().unwrap_or(Value::Null)),
+                            input_state.held_modifiers,
+                        );
                         // A button pressed by this driver stays held until it is
                         // released, so a move in between is a drag, as with a mouse.
-                        static HELD: std::sync::Mutex<Option<gpui::MouseButton>> =
-                            std::sync::Mutex::new(None);
-                        let held = {
-                            let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-                            match method {
-                                "mouseDown" => *held = Some(button),
-                                "mouseUp" => *held = None,
-                                _ => {}
-                            }
-                            *held
-                        };
+                        match method {
+                            "mouseDown" => input_state.held_button = Some(button),
+                            "mouseUp" => input_state.held_button = None,
+                            _ => {}
+                        }
+                        let held = input_state.held_button;
                         let event = match method {
                             "mouseDown" => gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
                                 position,
@@ -1090,8 +1467,7 @@ async fn serve_commands(
                         })
                         .unwrap_or_else(|error| json!({"error":error.to_string()}))
                     }
-                } else {
-                    json!({"error":"Pointer command requires x and y"})
+                    Err(error) => json!({"error": error}),
                 }
             }
             "dragFiles" | "dropFiles" | "dragFilesExit" => {
@@ -1156,39 +1532,66 @@ async fn serve_commands(
                 })
                 .unwrap_or_else(|error| json!({"error": error.to_string()}))
             },
+            "modifiers" => {
+                let next = modifiers_from_value(&params);
+                let capslock = params
+                    .get("capslock")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut held = input_state.held_modifiers;
+                let dispatched = cx.update_window(window, move |_root, window, app| {
+                    apply_modifiers(window, app, &mut held, next, capslock)
+                });
+                input_state.held_modifiers = next;
+                dispatched.unwrap_or_else(|error| json!({"error": error.to_string()}))
+            }
+            "keyDown" => {
+                let key = params.get("key").and_then(Value::as_str).unwrap_or("");
+                let is_held = params
+                    .get("isHeld")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let prefer_char = params
+                    .get("preferCharacterInput")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut held = input_state.held_modifiers;
+                match cx.update_window(window, move |_root, window, app| {
+                    let result = apply_key_down(window, app, &mut held, key, is_held, prefer_char);
+                    (result, held)
+                }) {
+                    Ok((Ok(reply), next_held)) => {
+                        input_state.held_modifiers = next_held;
+                        reply
+                    }
+                    Ok((Err(error), _)) => json!({"error": error}),
+                    Err(error) => json!({"error": error.to_string()}),
+                }
+            }
+            "keyUp" => {
+                let key = params.get("key").and_then(Value::as_str).unwrap_or("");
+                let mut held = input_state.held_modifiers;
+                match cx.update_window(window, move |_root, window, app| {
+                    let result = apply_key_up(window, app, &mut held, key);
+                    (result, held)
+                }) {
+                    Ok((Ok(reply), next_held)) => {
+                        input_state.held_modifiers = next_held;
+                        reply
+                    }
+                    Ok((Err(error), _)) => json!({"error": error}),
+                    Err(error) => json!({"error": error.to_string()}),
+                }
+            }
             "press" => {
                 let key = params.get("key").and_then(Value::as_str).unwrap_or("");
-                let key = key.replace(
-                    "mod-",
-                    if cfg!(target_os = "macos") {
-                        "cmd-"
-                    } else {
-                        "ctrl-"
-                    },
-                );
-                // Modifiers first, the key last: `mod-ArrowDown`, `shift-PageUp`.
-                let key = match key.rsplit_once('-') {
-                    Some((modifiers, name)) if !name.is_empty() => {
-                        format!("{modifiers}-{}", crate::desktop::keymap::gpui_key_name(name))
-                    }
-                    _ => crate::desktop::keymap::gpui_key_name(&key),
-                };
-                match gpui::Keystroke::parse_with_os(&key, crate::desktop::keymap::host_os()) {
-                    Ok(keystroke) => {
-                        let dispatched = cx.update_window(window, move |_root, window, app| {
-                            draw_frame(window, app);
-                            window.dispatch_keystroke(keystroke.clone(), app);
-                            window.dispatch_event(
-                                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
-                                app,
-                            );
-                        });
-                        match dispatched {
-                            Ok(()) => json!({"dispatched": true}),
-                            Err(error) => json!({"error": error.to_string()}),
-                        }
-                    }
-                    Err(error) => json!({"error": format!("invalid keystroke {key:?}: {error}")}),
+                let held = input_state.held_modifiers;
+                match cx.update_window(window, move |_root, window, app| {
+                    apply_press(window, app, &held, key)
+                }) {
+                    Ok(Ok(())) => json!({"dispatched": true}),
+                    Ok(Err(error)) => json!({"error": error}),
+                    Err(error) => json!({"error": error.to_string()}),
                 }
             }
             "ime" => {
@@ -1936,6 +2339,9 @@ async fn serve_commands(
                 | "hover"
                 | "scroll"
                 | "press"
+                | "keyDown"
+                | "keyUp"
+                | "modifiers"
                 | "type"
                 | "mouseDown"
                 | "mouseUp"
@@ -2570,9 +2976,22 @@ fn tree_node(
             .unwrap_or(0) as u32;
         children.extend(native_tree_json(root));
     }
+    let interactive = node.component == "TextInput"
+        || node.view.accessible
+        || node.view.accessibility_responds_to_interaction
+        || node.view.accessibility_has_tap_listener
+        || node.focus_handle.is_some()
+        || node.scroll.is_some();
     json!({"tag": node.tag, "component": node.component, "testID": node.view.test_id,
         "text": paragraph_text(node), "role": node.view.accessibility_role,
         "label": node.view.accessibility_label,
+        "interactive": interactive,
+        "state": {
+            "disabled": node.view.accessibility_disabled,
+            "selected": node.view.accessibility_selected,
+            "checked": match node.view.accessibility_checked { 1 => json!(false), 2 => json!(true), 3 => json!("mixed"), _ => Value::Null },
+            "expanded": if node.view.accessibility_expanded < 0 { Value::Null } else { json!(node.view.accessibility_expanded != 0) }
+        },
         "backgroundColor": effective_background(node), "opacity": effective_opacity(node),
         "borderColors": border_colors_json(node), "textColor": text_color(node),
         "frame": [node.frame.x, node.frame.y, node.frame.w, node.frame.h],
@@ -2789,7 +3208,255 @@ fn device_region(
 
 #[cfg(test)]
 mod tests {
-    use super::{device_region, intersect, matches_query, RectF};
+    use super::{
+        apply_key_down, apply_key_up, apply_modifiers, apply_press, device_region,
+        focus_readout_for_store, intersect, matches_query, tree, LogRing, RectF,
+    };
+    use crate::{
+        frame::FrameHook,
+        host::Host,
+        store::{OverlayHost, StoreGlobal, SurfaceRootView, ViewStore},
+    };
+    use gpui::{px, AppContext as _, Entity, TestAppContext};
+    use rn_gpui_sys::ffi::{MountBatch, MountKind, MountOp, ParagraphFlat, ViewPropsFlat};
+
+    fn test_mount_op(tag: i32, parent_tag: i32, component: &'static str) -> MountOp {
+        MountOp {
+            kind: MountKind::Create,
+            tag,
+            parent_tag,
+            index: 0,
+            component: component.into(),
+            frame: RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 40.0,
+            },
+            props_changed: true,
+            view: ViewPropsFlat {
+                opacity: 1.0,
+                ..Default::default()
+            },
+            extension_props_json: String::new(),
+            host_index: -1,
+            host_props_handle: 0,
+            host_emitter_handle: 0,
+            host_changed: 0,
+            host_changed_more: Vec::new(),
+            has_paragraph: false,
+            paragraph: ParagraphFlat::default(),
+            layout_changed: false,
+            layout_patch: 0,
+        }
+    }
+
+    fn insert_op(tag: i32, parent_tag: i32, index: i32) -> MountOp {
+        MountOp {
+            kind: MountKind::Insert,
+            tag,
+            parent_tag,
+            index,
+            ..test_mount_op(tag, parent_tag, "View")
+        }
+    }
+
+    fn setup_focused_view(cx: &mut TestAppContext) -> (Entity<ViewStore>, gpui::AnyWindowHandle) {
+        let overlay_host = cx.new(|_| OverlayHost::new());
+        let window = cx.open_window(gpui::size(px(300.0), px(200.0)), {
+            let overlay_host = overlay_host.clone();
+            move |_, _| SurfaceRootView::new(1).with_overlay_host(overlay_host)
+        });
+        let root = window.root(cx).expect("surface root exists");
+        let any_window: gpui::AnyWindowHandle = window.into();
+        let host = Host::test_stub();
+        let frame_hook = FrameHook::new(host.clone());
+        let store = cx.new(|_| {
+            ViewStore::new(
+                host,
+                any_window,
+                frame_hook,
+                overlay_host,
+                crate::store::LayoutEventOwner::ShadowTree,
+            )
+        });
+        cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
+        store.update(cx, |store, _| store.register_root(1, root));
+        cx.update_window(any_window, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        let mut btn = test_mount_op(1, -1, "View");
+        btn.view.focusable = true;
+        btn.view.accessibility_responds_to_interaction = true;
+        btn.view.test_id = "focus-target".to_string();
+        btn.view.accessibility_role = "button".to_string();
+        btn.view.accessibility_disabled = false;
+        btn.view.accessibility_selected = true;
+        btn.view.accessibility_checked = 2;
+
+        store.update(cx, |store, cx| {
+            store.apply_batch(
+                MountBatch {
+                    surface_id: 1,
+                    ops: vec![btn, insert_op(1, -1, 0)],
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        cx.update_window(any_window, |_, window, app| window.draw(app).clear(app))
+            .unwrap();
+
+        let node = cx.read_entity(&store, |store, _| store.nodes[&1].clone());
+        cx.update_window(any_window, |_, window, app| {
+            let handle = node.read(app).focus_handle.clone().expect("focus handle");
+            window.focus(&handle, app);
+            window.draw(app).clear(app);
+        })
+        .unwrap();
+        let _ = cx.read_entity(&store, |store, _| store.host.take_dispatched_events());
+        (store, any_window)
+    }
+
+    #[gpui::test]
+    fn keydown_press_and_keyup_hold_modifiers_across_events(cx: &mut TestAppContext) {
+        let (store, window) = setup_focused_view(cx);
+        let mut held = gpui::Modifiers::default();
+
+        cx.update_window(window, |_, window, app| {
+            apply_key_down(window, app, &mut held, "Control", false, false).unwrap();
+            apply_press(window, app, &held, "Tab").unwrap();
+            apply_key_up(window, app, &mut held, "Control").unwrap();
+        })
+        .unwrap();
+
+        let events: Vec<(String, String, bool)> = cx
+            .read_entity(&store, |store, _| store.host.take_dispatched_events())
+            .into_iter()
+            .filter(|(_, ty, _)| ty == "topKeyDown" || ty == "topKeyUp")
+            .map(|(_, ty, payload)| {
+                (
+                    ty,
+                    payload["key"].as_str().unwrap_or_default().to_owned(),
+                    payload["ctrlKey"].as_bool().unwrap_or_default(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            events,
+            vec![
+                ("topKeyDown".to_owned(), "Control".to_owned(), true),
+                ("topKeyDown".to_owned(), "Tab".to_owned(), true),
+                ("topKeyUp".to_owned(), "Tab".to_owned(), true),
+                ("topKeyUp".to_owned(), "Control".to_owned(), false),
+            ]
+        );
+        assert_eq!(held, gpui::Modifiers::default());
+    }
+
+    #[gpui::test]
+    fn modifiers_and_non_modifier_keydown_keyup_dispatch_cleanly(cx: &mut TestAppContext) {
+        let (store, window) = setup_focused_view(cx);
+        let mut held = gpui::Modifiers::default();
+
+        cx.update_window(window, |_, window, app| {
+            apply_modifiers(
+                window,
+                app,
+                &mut held,
+                gpui::Modifiers {
+                    shift: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                false,
+            );
+            apply_key_down(window, app, &mut held, "a", false, false).unwrap();
+            apply_key_up(window, app, &mut held, "a").unwrap();
+            apply_modifiers(window, app, &mut held, gpui::Modifiers::default(), false);
+        })
+        .unwrap();
+
+        let events: Vec<(String, String, bool, bool)> = cx
+            .read_entity(&store, |store, _| store.host.take_dispatched_events())
+            .into_iter()
+            .filter(|(_, ty, _)| ty == "topKeyDown" || ty == "topKeyUp")
+            .map(|(_, ty, payload)| {
+                (
+                    ty,
+                    payload["key"].as_str().unwrap_or_default().to_owned(),
+                    payload["shiftKey"].as_bool().unwrap_or_default(),
+                    payload["altKey"].as_bool().unwrap_or_default(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            events,
+            vec![
+                ("topKeyDown".to_owned(), "Alt".to_owned(), true, true),
+                ("topKeyDown".to_owned(), "Shift".to_owned(), true, true),
+                ("topKeyDown".to_owned(), "A".to_owned(), true, true),
+                ("topKeyUp".to_owned(), "A".to_owned(), true, true),
+                ("topKeyUp".to_owned(), "Alt".to_owned(), false, false),
+                ("topKeyUp".to_owned(), "Shift".to_owned(), false, false),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn tree_reports_state_and_focus_readout_reports_focused_tag(cx: &mut TestAppContext) {
+        let (store, window) = setup_focused_view(cx);
+
+        let tree_json = cx.update_entity(&store, |store, cx| tree(store, cx));
+        let node = &tree_json["children"][0];
+        assert_eq!(node["state"]["selected"], serde_json::json!(true));
+        assert_eq!(node["state"]["checked"], serde_json::json!(true));
+        assert_eq!(node["state"]["disabled"], serde_json::json!(false));
+        assert_eq!(node["interactive"], serde_json::json!(true));
+
+        let readout = cx
+            .update_window(window, |_, window, cx| {
+                focus_readout_for_store(&store, window, cx)
+            })
+            .unwrap();
+        assert_eq!(readout["focusedTag"], serde_json::json!(1));
+        assert_eq!(
+            readout["focusedNode"]["testID"],
+            serde_json::json!("focus-target")
+        );
+    }
+
+    #[test]
+    fn log_ring_captures_filters_bounds_and_clears() {
+        let mut ring = LogRing::with_capacity(3);
+        ring.push(100, "info", "rn_gpui", "boot");
+        ring.push(101, "warn", "rn_gpui_sys", "slow frame");
+        ring.push(102, "error", "rn_gpui_sys", "boom");
+        ring.push(103, "info", "rn_gpui", "recovered");
+
+        let all = ring.query(None, None, None, false);
+        assert_eq!(all["dropped"], serde_json::json!(1));
+        assert_eq!(all["nextSeq"], serde_json::json!(5));
+        let entries = all["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["message"], serde_json::json!("slow frame"));
+
+        let warn_plus = ring.query(Some(10), Some("warn"), None, false);
+        assert_eq!(warn_plus["entries"].as_array().unwrap().len(), 2);
+
+        let after = ring.query(None, None, Some(2), true);
+        assert_eq!(after["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            ring.query(None, None, None, false)["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
 
     #[test]
     fn device_region_scales_to_whole_device_pixels_and_clamps() {

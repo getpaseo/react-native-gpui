@@ -66,19 +66,26 @@ fn smoke_js_error(message: &str) -> ! {
 /// The C++ `onJsError` handler reports a JS error by logging it at error level
 /// from `rn-gpui-sys`; that crate logs nothing else at error level except the
 /// failure of a `void` TurboModule method. Smoke mode therefore watches for
-/// that record and reports the first one before the first frame.
-struct SmokeLogger {
+/// that record and reports the first one before the first frame. When
+/// `test-driver` is enabled, enabled records are also captured in its ring
+/// buffer for the `logs` command.
+struct AppLogger {
     inner: env_logger::Logger,
+    smoke: bool,
 }
 
-impl log::Log for SmokeLogger {
+impl log::Log for AppLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
         self.inner.enabled(metadata)
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        if record.level() == log::Level::Error && record.target() == "rn_gpui_sys" {
+        if self.smoke && record.level() == log::Level::Error && record.target() == "rn_gpui_sys" {
             smoke_js_error(&record.args().to_string());
+        }
+        #[cfg(feature = "test-driver")]
+        if self.inner.enabled(record.metadata()) {
+            crate::test_driver::record_log(record);
         }
         self.inner.log(record);
     }
@@ -88,15 +95,16 @@ impl log::Log for SmokeLogger {
     }
 }
 
-/// Installs the process logger. Smoke mode wraps `env_logger` so a JS error can
-/// fail the run; otherwise this is the usual one-line init.
+/// Installs the process logger. Smoke mode and test-driver builds wrap
+/// `env_logger` to observe JS errors and runtime logs; otherwise this is the
+/// usual one-line init.
 fn install_logger(smoke: bool) {
     let inner = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format_timestamp_millis()
         .build();
     let max_level = inner.filter();
-    if smoke {
-        log::set_boxed_logger(Box::new(SmokeLogger { inner })).expect("install the smoke logger");
+    if smoke || cfg!(feature = "test-driver") {
+        log::set_boxed_logger(Box::new(AppLogger { inner, smoke })).expect("install the logger");
     } else {
         log::set_boxed_logger(Box::new(inner)).expect("install the logger");
     }
