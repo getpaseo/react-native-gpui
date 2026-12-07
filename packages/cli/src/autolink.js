@@ -150,6 +150,10 @@ function escapeToml(value) {
   return JSON.stringify(value);
 }
 
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
 /**
  * The `[patch.crates-io]` entries that point every managed crate at core.
  *
@@ -333,7 +337,7 @@ function ensurePathDependency(manifest, section, name, tomlPath) {
 export function applyPatchBlock(manifest, manifestPath, entries) {
   const block = patchBlock(entries);
   const managed = new RegExp(
-    `${PATCH_BEGIN.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}[\\s\\S]*?${PATCH_END.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}`,
+    `${escapeRegExp(PATCH_BEGIN)}[\\s\\S]*?${escapeRegExp(PATCH_END)}`,
     'u',
   );
   if (managed.test(manifest)) {
@@ -534,14 +538,18 @@ function patchedCrateVersions(platformRoot) {
   } catch (error) {
     throw new Error(`could not read ${lockPath}: ${error.message}`);
   }
-  for (const crate of ['gpui', 'gpui_platform']) {
+  const pin = gpuiPin(platformRoot);
+  for (const [crate, sourceGit] of [
+    ['gpui', pin.gpui.git],
+    ['gpui_platform', pin.gpuiPlatform.git],
+  ]) {
     const block = new RegExp(
-      `\\[\\[package\\]\\]\\nname = "${crate}"\\nversion = "([^"]+)"\\nsource = "git\\+https://github\\.com/streetwriters/gpui-fast[^"]*"`,
+      `\\[\\[package\\]\\]\\nname = "${crate}"\\nversion = "([^"]+)"\\nsource = "git\\+${escapeRegExp(sourceGit)}(?:[?#][^"]*)?"`,
       'u',
     ).exec(lock);
     if (block === null) {
       throw new Error(
-        `${lockPath} has no ${crate} from the gpui-fast git source`,
+        `${lockPath} has no ${crate} from git source ${sourceGit}`,
       );
     }
     versions[crate] = block[1];

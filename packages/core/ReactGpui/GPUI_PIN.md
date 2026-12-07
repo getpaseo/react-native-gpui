@@ -1,6 +1,6 @@
 # GPUI pin
 
-We build on the `streetwriters/gpui-fast` fork: GPUI extracted from the Zed
+We build on the `getpaseo/gpui-fast` fork (forked from `streetwriters/gpui-fast`): GPUI extracted from the Zed
 monorepo, with a retained-mode layout engine (unchanged views are replayed,
 layout nodes reused). It keeps upstream GPUI's API; fork code lives in `fast/`
 dirs with small hooks. Experimental, git-only (no crates.io releases or tags),
@@ -8,10 +8,9 @@ so we pin by commit SHA and bump on purpose.
 
 ## Pinned
 
-- Repository: https://github.com/streetwriters/gpui-fast
-- Branch: `rn-gpui-linux` (tracks upstream `main` with Linux fixes on top so each one can become an
-  upstream pull request, plus fixes for content drawn under a transform and allocation cuts)
-- Commit: `1ad3cc3` (2026-11-21: `de5ebfa` plus browser-like nested and axis scrolling and faster CPU screenshots, with `Window::render_region_to_image` (test-support) drawing one device-pixel region of a frame, which the test driver's element screenshots use. `de5ebfa` (2026-11-19: `8ddec44` plus a CPU renderer (tiny-skia) for headless tests, which `gpui_platform::test_rendering` falls back to where no GPU renderer can be made; the test driver's headless runs draw with it. `8ddec44` (2026-11-19) is `57efe10` plus a held window that can draw outside the frame request without presenting, which native roots use to settle a new page's size within the tick. `57efe10` is `9125f46` plus headless test screenshots. `9125f46` is `70f968b` with the commit after it reverted, so the same tree. `70f968b` (2026-11-18): `bdecaba` plus testing windows by role and visible text over the accessibility tree. `bdecaba` is `bcfa3e3` plus a window that can hold back presenting while its content settles, which native roots use so a new page is shown at its final layout. `bcfa3e3` is `3f7a51a` plus a button drawn again from the last frame keeping its
+- Repository: https://github.com/getpaseo/gpui-fast
+- Branch: `paseo/canvas-font-smoothing` (forked from `streetwriters/gpui-fast` `rn-gpui-linux`, adding canvas-only macOS font smoothing override on top of `1ad3cc3`)
+- Commit: `85410d3886d53335bc44fc20e98f4a9695b6ed25` (2026-12-07: `1ad3cc3` plus `App::set_font_smoothing(&mut self, enabled: Option<bool>)` and `TextSystem::set_font_smoothing(&self, enabled: Option<bool>)`, allowing per-app canvas-only glyph dilation override on macOS without modifying `AppleFontSmoothing` or native AppKit menus). `1ad3cc3` (2026-11-21: `de5ebfa` plus browser-like nested and axis scrolling and faster CPU screenshots, with `Window::render_region_to_image` (test-support) drawing one device-pixel region of a frame, which the test driver's element screenshots use. `de5ebfa` (2026-11-19: `8ddec44` plus a CPU renderer (tiny-skia) for headless tests, which `gpui_platform::test_rendering` falls back to where no GPU renderer can be made; the test driver's headless runs draw with it. `8ddec44` (2026-11-19) is `57efe10` plus a held window that can draw outside the frame request without presenting, which native roots use to settle a new page's size within the tick. `57efe10` is `9125f46` plus headless test screenshots. `9125f46` is `70f968b` with the commit after it reverted, so the same tree. `70f968b` (2026-11-18): `bdecaba` plus testing windows by role and visible text over the accessibility tree. `bdecaba` is `bcfa3e3` plus a window that can hold back presenting while its content settles, which native roots use so a new page is shown at its final layout. `bcfa3e3` is `3f7a51a` plus a button drawn again from the last frame keeping its
   own accessibility label instead of the text inside it. `3f7a51a` is `3efc3d0` plus a change of input modality (mouse, keyboard or
   touch) building only the views that read it, and accessibility nodes replayed for a retained
   stretch pushed with the role they had, so a view built again inside a scroll view drawn from
@@ -192,10 +191,9 @@ or the old rlib is reused silently.
 ## Upstream (from the repo's `UPSTREAM` file at that commit)
 
 - Zed repository: https://github.com/zed-industries/zed
-- Zed commit: `a1b71072e5b43faef437b471e988fbb5f972c99c`
+- Zed commit: `d2a4fb6ded7c470be25d1541281da3882495b65b`
 - gpui-fast import commit holding that import unchanged:
-  `8848cdcf22eb7479a07a17d8ca627dc8144e4f38` (branch `sync/zed-a1b7107`,
-  merged as gpui-fast#38)
+  `bdae789de2ab285c7ae020506a6b62b0d0022367`
 
 `git show <import_commit>:<path>` in gpui-fast gives upstream's version of a
 tracked path without a Zed checkout.

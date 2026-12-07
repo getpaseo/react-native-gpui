@@ -46,23 +46,24 @@ fn main() {
 
 `DesktopAppConfig` configures the app before it starts:
 
-| Method                             | Description                                                                    |
-| ---------------------------------- | ------------------------------------------------------------------------------ |
-| `window_title(title)`              | The main window's title.                                                       |
-| `window_size(width, height)`       | The initial size, in points.                                                   |
-| `window_position(x, y)`            | A fixed initial position.                                                      |
-| `restore_window_state(bool)`       | Whether size and position are restored from the previous run. On by default.   |
-| `title_bar(WindowTitleBar)`        | The [title bar](desktop-title-bar) style.                                      |
-| `traffic_light_position(x, y)`     | Where the macOS traffic lights sit.                                            |
-| `menu_bar(bool)`                   | Whether the in-window menu bar is shown.                                       |
-| `quit_on_last_window_closed(bool)` | Whether the app quits when its last window closes.                             |
-| `tray(TrayConfig)`                 | A [tray](desktop-tray) icon.                                                   |
-| `dev_menu(bool)`                   | Whether the [dev menu](debugging) is available. On in debug builds by default. |
-| `js_engine(name)`                  | The [JavaScript engine](js-engines) to use when several are installed.         |
-| `configure_window(callback)`       | Changes GPUI's public `WindowOptions` before the window opens.                 |
-| `on_app_ready(callback)`           | Runs with the GPUI `App` once it is ready, to install your own services.       |
-| `on_window_opened(callback)`       | Runs with the live window after it opens.                                      |
-| `gpui_first(callback)`             | Builds the window from your own GPUI view. See [Embedding](embedding).         |
+| Method                             | Description                                                                                                                       |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `window_title(title)`              | The main window's title.                                                                                                          |
+| `window_size(width, height)`       | The initial size, in points.                                                                                                      |
+| `window_position(x, y)`            | A fixed initial position.                                                                                                         |
+| `restore_window_state(bool)`       | Whether size and position are restored from the previous run. On by default.                                                      |
+| `title_bar(WindowTitleBar)`        | The [title bar](desktop-title-bar) style.                                                                                         |
+| `traffic_light_position(x, y)`     | Where the macOS traffic lights sit.                                                                                               |
+| `menu_bar(bool)`                   | Whether the in-window menu bar is shown.                                                                                          |
+| `quit_on_last_window_closed(bool)` | Whether the app quits when its last window closes.                                                                                |
+| `tray(TrayConfig)`                 | A [tray](desktop-tray) icon.                                                                                                      |
+| `dev_menu(bool)`                   | Whether the [dev menu](debugging) is available. On in debug builds by default.                                                    |
+| `font_smoothing(bool)`             | Overrides canvas font smoothing (`None` by default; `false` disables macOS glyph dilation without changing `AppleFontSmoothing`). |
+| `js_engine(name)`                  | The [JavaScript engine](js-engines) to use when several are installed.                                                            |
+| `configure_window(callback)`       | Changes GPUI's public `WindowOptions` before the window opens.                                                                    |
+| `on_app_ready(callback)`           | Runs with the GPUI `App` once it is ready, to install your own services.                                                          |
+| `on_window_opened(callback)`       | Runs with the live window after it opens.                                                                                         |
+| `gpui_first(callback)`             | Builds the window from your own GPUI view. See [Embedding](embedding).                                                            |
 
 Most of these are also available without code through [`desktop.json`](desktop-json). Use `main.rs` for what the file cannot express.
 

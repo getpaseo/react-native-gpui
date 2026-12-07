@@ -6,8 +6,10 @@ import {
   applyPatchBlock,
   autolink,
   gpuiKitPatchNames,
+  managedPatchEntries,
   manifestDependencyNames,
   specFilesFor,
+  validateModuleManifest,
 } from './autolink.js';
 
 // The repository root by lookup, not by counting parents: this file sits at a
@@ -382,15 +384,15 @@ test('the app manifest gets a managed patch block pointing at core', () => {
   expect(appCargo).toMatch(
     /^react-native-gpui = \{ path = "[^"]+rn-gpui" \}$/mu,
   );
-  // The rev must be core's, read from core's own manifest, not a copy.
-  const coreManifest = fs.readFileSync(
-    path.join(repoRoot, 'packages/core/ReactGpui/Cargo.toml'),
-    'utf8',
-  );
-  const rev = /^gpui = \{[^}]*rev = "([^"]+)"/mu.exec(coreManifest)?.[1];
-  expect(rev).toBeDefined();
+  // The git URL and rev must be core's, read from core's own manifest, not a copy.
+  const pin = corePin();
+  expect(pin.git).toBe('https://github.com/getpaseo/gpui-fast');
+  expect(pin.rev).toBeDefined();
   expect(appCargo).toContain(
-    `gpui = { git = "https://github.com/streetwriters/gpui-fast", rev = "${rev}" }`,
+    `gpui = { git = "${pin.git}", rev = "${pin.rev}" }`,
+  );
+  expect(appCargo).toContain(
+    `gpui_platform = { git = "${pin.platformGit}", rev = "${pin.platformRev}" }`,
   );
 });
 
@@ -492,7 +494,7 @@ test('a module crate may not name core by path', () => {
 
 test('a module crate may not pin gpui by git', () => {
   const { projectRoot, configPath } = projectWithRustCrate(
-    `${CARGO_HEADER}rn-gpui-module = "0.1"\ngpui = { git = "https://github.com/streetwriters/gpui-fast", rev = "c380367" }\n`,
+    `${CARGO_HEADER}rn-gpui-module = "0.1"\ngpui = { git = "https://github.com/getpaseo/gpui-fast", rev = "c380367" }\n`,
   );
   expect(() => autolink({ projectRoot, configFile: configPath })).toThrow(
     /must be a version requirement/u,
@@ -514,7 +516,7 @@ test('a managed crate in table form is checked too', () => {
   // `[dependencies.gpui]` with its keys on the following lines is legal TOML, so
   // it must not be a way past the path check.
   const { projectRoot, configPath } = projectWithRustCrate(
-    `${CARGO_HEADER}rn-gpui-module = "0.1"\n\n[dependencies.gpui]\ngit = "https://github.com/streetwriters/gpui-fast"\nrev = "c380367"\n`,
+    `${CARGO_HEADER}rn-gpui-module = "0.1"\n\n[dependencies.gpui]\ngit = "https://github.com/getpaseo/gpui-fast"\nrev = "c380367"\n`,
   );
   expect(() => autolink({ projectRoot, configFile: configPath })).toThrow(
     /must be a version requirement/u,
@@ -782,12 +784,28 @@ test('splits the specifications of a package between its C++ provider and its cr
   expect(() => specFilesFor(files, 'NativeCrypto.ts', 'cpp')).toThrow(/array/u);
 });
 
-const coreRev = () => {
+const corePin = () => {
   const coreManifest = fs.readFileSync(
     path.join(repoRoot, 'packages/core/ReactGpui/Cargo.toml'),
     'utf8',
   );
-  return /^gpui = \{[^}]*rev = "([^"]+)"/mu.exec(coreManifest)?.[1];
+  const read = name => {
+    const line = new RegExp(`^${name} = \\{([^}]+)\\}`, 'mu').exec(
+      coreManifest,
+    )?.[1];
+    return {
+      git: /git = "([^"]+)"/u.exec(line ?? '')?.[1],
+      rev: /rev = "([^"]+)"/u.exec(line ?? '')?.[1],
+    };
+  };
+  const gpui = read('gpui');
+  const gpuiPlatform = read('gpui_platform');
+  return {
+    git: gpui.git,
+    rev: gpui.rev,
+    platformGit: gpuiPlatform.git,
+    platformRev: gpuiPlatform.rev,
+  };
 };
 
 const KIT_NAMES = ['gpui-pre', 'gpui-pre-macros', 'gpui-pre-sum-tree'];
@@ -805,10 +823,9 @@ test('a module crate that depends on GPUI Kit gets the gpui-pre crates patched t
     appCargo.indexOf('# Managed by'),
     appCargo.indexOf('# End managed'),
   );
+  const { git, rev } = corePin();
   for (const name of KIT_NAMES) {
-    expect(block).toContain(
-      `${name} = { git = "https://github.com/streetwriters/gpui-fast", rev = "${coreRev()}" }`,
-    );
+    expect(block).toContain(`${name} = { git = "${git}", rev = "${rev}" }`);
   }
   expect(block).not.toContain('gpui-pre-platform');
   expect(block).not.toContain('gpui-pre-web');
@@ -850,11 +867,45 @@ test('a hand-written gpui-pre line beside the managed block is refused with the 
   const manifest = path.join(projectRoot, 'desktop/Cargo.toml');
   fs.writeFileSync(
     manifest,
-    `${fs.readFileSync(manifest, 'utf8')}gpui-pre = { git = "https://github.com/streetwriters/gpui-fast", rev = "abc" }\n`,
+    `${fs.readFileSync(manifest, 'utf8')}gpui-pre = { git = "https://github.com/getpaseo/gpui-fast", rev = "abc" }\n`,
   );
   expect(() => autolink({ projectRoot, configFile: configPath })).toThrow(
     /already sets gpui-pre, which autolink owns; remove that line/u,
   );
+});
+
+test('reads an arbitrary gpui git fork from core manifest and lockfile', () => {
+  const root = fs.mkdtempSync(path.join(repoRoot, '.local/autolink-pin-'));
+  temporaryRoots.push(root);
+  const platformRoot = path.join(root, 'core');
+  const crateDir = path.join(root, 'mod/desktop');
+  fs.mkdirSync(path.join(platformRoot, 'ReactGpui'), { recursive: true });
+  fs.mkdirSync(crateDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(platformRoot, 'ReactGpui/Cargo.toml'),
+    '[workspace.dependencies]\ngpui = { git = "https://example.com/custom/gpui-fast", rev = "deadbeef" }\ngpui_platform = { git = "https://example.com/custom/gpui-fast", rev = "deadbeef" }\n',
+  );
+  fs.writeFileSync(
+    path.join(platformRoot, 'ReactGpui/Cargo.lock'),
+    '[[package]]\nname = "gpui"\nversion = "0.2.2"\nsource = "git+https://example.com/custom/gpui-fast?rev=deadbeef#deadbeef"\n\n[[package]]\nname = "gpui_platform"\nversion = "0.1.0"\nsource = "git+https://example.com/custom/gpui-fast?rev=deadbeef#deadbeef"\n',
+  );
+  fs.writeFileSync(
+    path.join(crateDir, 'Cargo.toml'),
+    `${CARGO_HEADER}gpui = "0.2"\ngpui_platform = "0.1"\n`,
+  );
+
+  expect(() =>
+    validateModuleManifest('custom-mod', crateDir, platformRoot),
+  ).not.toThrow();
+  const entries = managedPatchEntries(platformRoot, root);
+  expect(entries).toContainEqual([
+    'gpui',
+    '{ git = "https://example.com/custom/gpui-fast", rev = "deadbeef" }',
+  ]);
+  expect(entries).toContainEqual([
+    'gpui_platform',
+    '{ git = "https://example.com/custom/gpui-fast", rev = "deadbeef" }',
+  ]);
 });
 
 test('the optional gpui-pre crates are patched when a module names them or the lockfile has them', () => {

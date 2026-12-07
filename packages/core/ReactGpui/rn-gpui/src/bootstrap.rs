@@ -744,6 +744,10 @@ pub struct DesktopAppConfig {
     /// Whether the Dev Menu is available. `None` follows the build: on in a
     /// debug build, off in a release build.
     pub dev_menu: Option<bool>,
+    /// Overrides canvas font smoothing for the application (`None` follows the
+    /// platform default; `Some(false)` disables macOS canvas glyph dilation
+    /// without changing `AppleFontSmoothing` or native menus).
+    pub font_smoothing: Option<bool>,
     /// Whether the app runs with no Dock icon (macOS), which is also what lets a
     /// window show over another app's full-screen Space.
     pub accessory: bool,
@@ -792,6 +796,7 @@ impl DesktopAppConfig {
             window_buttons: true,
             shadow: true,
             dev_menu: None,
+            font_smoothing: None,
             accessory: false,
             tray: None,
             traffic_light_position: None,
@@ -913,6 +918,16 @@ impl DesktopAppConfig {
     #[must_use]
     pub fn dev_menu(mut self, enabled: bool) -> Self {
         self.dev_menu = Some(enabled);
+        self
+    }
+
+    /// Overrides canvas font smoothing for the application (`None` by default,
+    /// following the platform setting). On macOS, passing `false` disables
+    /// canvas glyph dilation without modifying `AppleFontSmoothing` or native
+    /// AppKit menus; no-op on other platforms.
+    #[must_use]
+    pub fn font_smoothing(mut self, enabled: bool) -> Self {
+        self.font_smoothing = Some(enabled);
         self
     }
 
@@ -1398,6 +1413,7 @@ pub fn run_with(mut config: DesktopAppConfig) {
         // Installed before the host starts a surface: Fabric measures paragraphs
         // from the JS thread and would otherwise fall back to a zero-size stub.
         crate::text::install_measure_handler(cx);
+        cx.set_font_smoothing(config.font_smoothing);
         if let Some(icon) = std::env::var_os("RN_GPUI_APP_ICON") {
             crate::desktop::platform_window::set_dock_icon(std::path::Path::new(&icon));
         }
@@ -2941,6 +2957,18 @@ mod tests {
         assert!(!config.resizable && config.accessory && !config.visible);
         let config = config.title_bar(WindowTitleBar::Transparent);
         assert_eq!(config.title_bar, WindowTitleBar::Transparent);
+    }
+
+    #[test]
+    fn font_smoothing_defaults_to_none_and_updates_via_builder() {
+        let config = DesktopAppConfig::from_env_with_defaults("App", "com.example.app");
+        assert_eq!(config.font_smoothing, None);
+
+        let disabled = config.font_smoothing(false);
+        assert_eq!(disabled.font_smoothing, Some(false));
+
+        let enabled = disabled.font_smoothing(true);
+        assert_eq!(enabled.font_smoothing, Some(true));
     }
 
     use super::*;
