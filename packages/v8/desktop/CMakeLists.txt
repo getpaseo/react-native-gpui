@@ -51,9 +51,12 @@ set_target_properties(rn-gpui-v8::v8 PROPERTIES
   IMPORTED_LOCATION "${RN_GPUI_V8_LIBRARY}"
   INTERFACE_INCLUDE_DIRECTORIES "${RN_GPUI_V8_ROOT}/include")
 
+get_filename_component(_v8_lib_dir "${RN_GPUI_V8_LIBRARY}" DIRECTORY)
+
 set_property(GLOBAL APPEND PROPERTY RN_GPUI_JS_ENGINE_SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/GpuiV8Engine.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/V8Runtime.cpp")
+  "${CMAKE_CURRENT_LIST_DIR}/V8Runtime.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/V8RuntimeTargetDelegate.cpp")
 set_property(GLOBAL APPEND PROPERTY RN_GPUI_JS_ENGINE_INCLUDE_DIRS
   "${RN_GPUI_V8_ROOT}/include"
   "${CMAKE_CURRENT_LIST_DIR}")
@@ -64,4 +67,68 @@ set_property(GLOBAL APPEND PROPERTY RN_GPUI_JS_ENGINE_DEFINITIONS
   V8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES
   V8_31BIT_SMIS_ON_64BIT_ARCH
   V8_EXTERNAL_CODE_SPACE)
+if(CMAKE_BUILD_TYPE MATCHES Debug OR REACT_NATIVE_DEBUG_OPTIMIZED)
+  set_property(GLOBAL APPEND PROPERTY RN_GPUI_JS_ENGINE_DEFINITIONS
+    RN_GPUI_V8_ENABLE_INSPECTOR=1)
+endif()
 set_property(GLOBAL APPEND PROPERTY RN_GPUI_JS_ENGINE_DEPS rn-gpui-v8::v8)
+
+if(TARGET jsi)
+  add_executable(v8_runtime_test
+    "${CMAKE_CURRENT_LIST_DIR}/test/v8_runtime_test.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/V8Runtime.cpp")
+  target_include_directories(v8_runtime_test PRIVATE
+    "${RN_GPUI_V8_ROOT}/include"
+    "${CMAKE_CURRENT_LIST_DIR}")
+  target_compile_definitions(v8_runtime_test PRIVATE
+    V8_COMPRESS_POINTERS
+    V8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES
+    V8_31BIT_SMIS_ON_64BIT_ARCH
+    V8_EXTERNAL_CODE_SPACE)
+  target_link_libraries(v8_runtime_test PRIVATE rn-gpui-v8::v8 jsi)
+  set_target_properties(v8_runtime_test PROPERTIES
+    BUILD_RPATH "${_v8_lib_dir}"
+    INSTALL_RPATH "${_v8_lib_dir}")
+  add_test(NAME v8_runtime_smoke COMMAND v8_runtime_test)
+  set_tests_properties(v8_runtime_smoke PROPERTIES
+    ENVIRONMENT "RN_GPUI_V8_FLAGS=--allow-natives-syntax --no-concurrent-recompilation")
+endif()
+
+if(NOT RN_GPUI_PREBUILT_DIR AND TARGET jsinspector AND TARGET jsinspector_cdp AND TARGET folly_runtime AND TARGET jsi AND (CMAKE_BUILD_TYPE MATCHES Debug OR REACT_NATIVE_DEBUG_OPTIMIZED))
+  add_executable(v8_inspector_test
+    "${CMAKE_CURRENT_LIST_DIR}/test/v8_inspector_test.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/V8Runtime.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/V8RuntimeTargetDelegate.cpp")
+  target_include_directories(v8_inspector_test PRIVATE
+    "${RN_GPUI_V8_ROOT}/include"
+    "${CMAKE_CURRENT_LIST_DIR}"
+    "${REACT_COMMON_DIR}"
+    "${REACT_COMMON_DIR}/callinvoker")
+  target_compile_definitions(v8_inspector_test PRIVATE
+    V8_COMPRESS_POINTERS
+    V8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES
+    V8_31BIT_SMIS_ON_64BIT_ARCH
+    V8_EXTERNAL_CODE_SPACE
+    RN_GPUI_V8_ENABLE_INSPECTOR=1)
+  target_link_libraries(v8_inspector_test PRIVATE
+    rn-gpui-v8::v8
+    jsi
+    jsinspector
+    jsinspector_cdp
+    jsinspector_network
+    jsinspector_tracing
+    react_featureflags
+    reactperflogger
+    react_utils
+    runtimeexecutor
+    oscompat
+    folly_runtime
+    glog)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(v8_inspector_test PRIVATE atomic)
+  endif()
+  set_target_properties(v8_inspector_test PROPERTIES
+    BUILD_RPATH "${_v8_lib_dir}"
+    INSTALL_RPATH "${_v8_lib_dir}")
+  add_test(NAME v8_inspector_cdp COMMAND v8_inspector_test)
+endif()

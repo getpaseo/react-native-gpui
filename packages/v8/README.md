@@ -23,3 +23,7 @@ packages/v8/scripts/test-runtime.sh /path/to/node_modules/react-native .artifact
 On macOS, `libv8.dylib` uses the install name `@rpath/libv8.dylib` and ad-hoc signing. On Linux, `libv8.so` uses `-Wl,-soname,libv8.so` with bundled ICU data and no external ICU shared-library dependencies.
 
 Select the engine with `RN_GPUI_JS_ENGINE=v8` and pass a Metro JavaScript bundle. The engine executes source directly.
+
+## Debugging and profiling
+
+Debug builds (`CMAKE_BUILD_TYPE=Debug`) and profiling builds (`REACT_NATIVE_DEBUG_OPTIMIZED`) wire `v8_inspector::V8Inspector` into React Native's `jsinspector_modern`, enabling Chrome DevTools / React Native DevTools `Runtime`, `Debugger`, `Profiler` (CPU flamegraphs), and `HeapProfiler` (heap snapshots and allocation profiling) plus `v8::CpuProfiler` tracing. Release builds use `FallbackRuntimeTargetDelegate` without inspector state.

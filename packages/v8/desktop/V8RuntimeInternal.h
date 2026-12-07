@@ -1,0 +1,37 @@
+#pragma once
+
+#include <jsi/jsi.h>
+#include <v8.h>
+
+#include <functional>
+
+namespace rngpui::v8engine {
+
+// Runs `fn` inside `v8::Locker`, `v8::Isolate::Scope`, `v8::HandleScope`, and
+// `v8::Context::Scope` for the given V8 JSI runtime.
+void withV8Scope(
+    facebook::jsi::Runtime& runtime,
+    const std::function<void(v8::Isolate*, v8::Local<v8::Context>)>& fn);
+
+// Converts a `jsi::Value` owned by `runtime` into a `v8::Local<v8::Value>`.
+// Must be called from inside `withV8Scope`.
+v8::Local<v8::Value> toV8Local(
+    facebook::jsi::Runtime& runtime,
+    const facebook::jsi::Value& value);
+
+// Registers a teardown hook invoked on `~V8Runtime()` inside `withV8Scope`
+// before persistent handles and the isolate are disposed.
+void setBeforeDisposeHook(
+    facebook::jsi::Runtime& runtime,
+    std::function<void(v8::Isolate*, v8::Local<v8::Context>)> hook);
+
+// Registers a callback invoked (from arbitrary threads) whenever V8 posts a
+// foreground task for this runtime's isolate.
+void setForegroundTaskHook(
+    facebook::jsi::Runtime& runtime,
+    std::function<void()> hook);
+
+// Returns true when the calling thread currently holds the V8 isolate lock.
+bool isV8LockedByCurrentThread(facebook::jsi::Runtime& runtime);
+
+} // namespace rngpui::v8engine

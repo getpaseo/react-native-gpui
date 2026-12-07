@@ -33,7 +33,10 @@ Platform.constants.jsEngine; // {name: 'hermes', version: '…'}
 `@react-native-gpui/v8` runs Metro JavaScript bundles on Linux x64 and macOS
 arm64. Prebuilt `libv8` binaries and headers are fetched automatically during
 CMake configure, or you can build locally from the Node.js source tree (see
-[the V8 package README](../packages/v8/README.md)).
+[the V8 package README](../packages/v8/README.md)). Debug builds (and builds
+with `REACT_NATIVE_DEBUG_OPTIMIZED`) include V8 Inspector (CDP) support for
+`Runtime`, `Debugger`, `Profiler`, and `HeapProfiler`, as well as CPU sampling
+profiles; release builds omit inspector state.
 
 ## Writing an engine package
 
