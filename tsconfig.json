@@ -17,6 +17,7 @@
     "**/node_modules",
     "target",
     "packages/core",
+    "packages/driver",
     "packages/testing",
     "packages/rn-gpui-tester"
   ]

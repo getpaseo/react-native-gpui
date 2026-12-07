@@ -14,6 +14,8 @@ const tsc = path.join(
 // reads its types from `dist`, which is gitignored, so a fresh checkout has none
 // and a local one can be stale.
 const projects = [
+  ['packages/driver'],
+  ['packages/driver/tsconfig.test.json', '--noEmit'],
   ['packages/testing'],
   ['tsconfig.json', '--noEmit'],
   ['tsconfig.node.json', '--noEmit'],

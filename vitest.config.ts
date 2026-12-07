@@ -11,6 +11,7 @@ export default mergeConfig(
         'packages/rn-gpui-tester/vitest/**/*.test.{js,ts,tsx}',
         'packages/cli/src/**/*.test.js',
         'packages/codegen/src/**/*.test.js',
+        'packages/driver/src/**/*.test.ts',
         'packages/hermes/gpui/**/*.test.js',
         'packages/hermes/scripts/**/*.test.mjs',
         'packages/v8/scripts/**/*.test.mjs',

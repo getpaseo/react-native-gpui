@@ -10,6 +10,7 @@ module.exports = [
       '**/build/',
       'website/.docusaurus/',
       'packages/testing/dist/',
+      'packages/driver/dist/',
       '.local/',
       'desktop/',
       'packages/core/bin/',

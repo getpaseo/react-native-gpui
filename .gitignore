@@ -28,8 +28,9 @@ desktop/.cache/
 # Root-level autolink output from local package tests
 /desktop/
 
-# Compiled testing client (included in npm packs)
+# Compiled testing client & driver SDK (included in npm packs)
 /packages/testing/dist/
+/packages/driver/dist/
 
 # CI step logs, reports and packed tarballs
 /ci-out/
