@@ -3,6 +3,7 @@ pub(crate) mod animation_policy;
 pub mod app_hooks;
 mod border_sides;
 pub mod builtins;
+pub(crate) mod component_drag;
 pub(crate) mod counters;
 mod cpp_host;
 pub(crate) mod desktop;

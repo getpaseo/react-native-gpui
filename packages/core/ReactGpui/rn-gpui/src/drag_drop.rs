@@ -20,7 +20,7 @@ use gpui::{App, Pixels, Point, Window};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 
-const THRESHOLD: f32 = 4.0;
+pub(crate) const THRESHOLD: f32 = 4.0;
 
 struct Pending {
     source: i32,

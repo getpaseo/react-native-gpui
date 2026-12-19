@@ -381,9 +381,9 @@ mod tests {
 
 #[cfg(test)]
 mod mounted_tests {
-    use crate::mount_harness::{apply_ops, op, store_with_root};
+    use crate::mount_harness::{apply_ops, op, store_with_root, Mouse};
     use crate::store::ViewStore;
-    use gpui::{point, px, MouseButton, PlatformInput, TestAppContext};
+    use gpui::TestAppContext;
     use rn_gpui_sys::ffi::{MountKind, MountOp, RectF, TextFragmentFlat};
 
     const TEXT: &str = "hello big world of selectable text";
@@ -436,86 +436,6 @@ mod mounted_tests {
         ops.extend(paragraph(TEXT_TAG, 2));
         apply_ops(cx, &store, ops);
         store
-    }
-
-    struct Mouse {
-        window: gpui::AnyWindowHandle,
-    }
-
-    impl Mouse {
-        fn new(cx: &mut TestAppContext, store: &gpui::Entity<ViewStore>) -> Self {
-            cx.update(|app| crate::text::install_measure_handler(app));
-            Self {
-                window: store.read_with(cx, |store, _| store.window),
-            }
-        }
-
-        fn send(&self, cx: &mut TestAppContext, event: PlatformInput) {
-            self.window
-                .update(cx, |_, window, app| {
-                    window.draw(app).clear(app);
-                    window.dispatch_event(event, app);
-                })
-                .unwrap();
-        }
-
-        fn press(&self, cx: &mut TestAppContext, x: f32, y: f32) {
-            self.send(
-                cx,
-                PlatformInput::MouseDown(gpui::MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: point(px(x), px(y)),
-                    click_count: 1,
-                    ..Default::default()
-                }),
-            );
-        }
-
-        fn right_press(&self, cx: &mut TestAppContext, x: f32, y: f32) {
-            self.send(
-                cx,
-                PlatformInput::MouseDown(gpui::MouseDownEvent {
-                    button: MouseButton::Right,
-                    position: point(px(x), px(y)),
-                    click_count: 1,
-                    ..Default::default()
-                }),
-            );
-        }
-
-        fn drag_to(&self, cx: &mut TestAppContext, x: f32, y: f32) {
-            self.send(
-                cx,
-                PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                    position: point(px(x), px(y)),
-                    pressed_button: Some(MouseButton::Left),
-                    ..Default::default()
-                }),
-            );
-        }
-
-        fn release(&self, cx: &mut TestAppContext, x: f32, y: f32) {
-            self.send(
-                cx,
-                PlatformInput::MouseUp(gpui::MouseUpEvent {
-                    button: MouseButton::Left,
-                    position: point(px(x), px(y)),
-                    click_count: 1,
-                    ..Default::default()
-                }),
-            );
-        }
-
-        fn hover_to(&self, cx: &mut TestAppContext, x: f32, y: f32) {
-            self.send(
-                cx,
-                PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                    position: point(px(x), px(y)),
-                    pressed_button: None,
-                    ..Default::default()
-                }),
-            );
-        }
     }
 
     fn selection(

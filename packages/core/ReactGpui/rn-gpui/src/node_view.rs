@@ -159,20 +159,27 @@ pub(crate) fn modifier_state(modifiers: gpui::Modifiers) -> crate::events::Modif
     crate::events::ModifierState::from_gpui(&modifiers)
 }
 
-/// Which `ComponentRenderer` hook to run for a button press or release.
+/// Which `ComponentRenderer` hook to run for a pointer event.
 #[derive(Clone, Copy)]
-enum ComponentHook {
+pub(crate) enum ComponentHook {
     Down,
     Up,
+    /// A drag the component accepted. `captured` is whether it holds the
+    /// pointer already, so `release_pointer` has something to release.
+    Drag {
+        phase: crate::extensions::input::DragPhase,
+        captured: bool,
+    },
 }
 
-/// Runs a component renderer's mouse hook for one event.
+/// Runs a component renderer's mouse hook for one event and returns whether the
+/// component holds the pointer afterwards (`capture_pointer`).
 ///
 /// The node and the renderer are resolved here rather than captured, because a
 /// component can be re-rendered between the event and the hook: a captured
 /// `ComponentNode` would describe the tree as it was when the listener was built.
 #[allow(clippy::too_many_arguments)]
-fn run_component_hook(
+pub(crate) fn run_component_hook(
     node: &gpui::WeakEntity<RNNodeView>,
     captured: &crate::extensions::ComponentNode,
     window: &mut gpui::Window,
@@ -182,33 +189,16 @@ fn run_component_hook(
     click_count: usize,
     modifiers: gpui::Modifiers,
     hook: ComponentHook,
-) {
+) -> bool {
+    let holds_pointer = matches!(hook, ComponentHook::Drag { captured: true, .. });
     let Some(node) = node.upgrade() else {
-        return;
+        return holds_pointer;
     };
     let component = node.read(cx).component.clone();
     let Some(renderer) = crate::extensions::component_renderer(&component) else {
-        return;
+        return holds_pointer;
     };
-    let (origin, window_offset) = {
-        let node = node.read(cx);
-        let offset = if node.surface_is_placed() {
-            0.0
-        } else {
-            crate::desktop::gpui_menu::menu_bar_inset_for_window_id(node.surface_id as u32)
-                + crate::desktop::window_frame::insets_of(node.surface_id).top
-        };
-        (node.absolute_origin(cx), offset)
-    };
-    let offset_x = if node.read(cx).surface_is_placed() {
-        0.0
-    } else {
-        crate::desktop::window_frame::insets_of(node.read(cx).surface_id).left
-    };
-    let local = gpui::point(
-        position.x - origin.x - gpui::px(offset_x),
-        position.y - origin.y - gpui::px(window_offset),
-    );
+    let local = node.read(cx).window_to_local(position, cx);
     let event = crate::extensions::input::MouseEvent {
         position,
         local,
@@ -221,15 +211,20 @@ fn run_component_hook(
         node: captured,
         window,
         cx,
-        captured: false,
+        captured: holds_pointer,
     };
     let propagation = match hook {
         ComponentHook::Down => renderer.on_mouse_down(captured, &event, &mut context),
         ComponentHook::Up => renderer.on_mouse_up(captured, &event, &mut context),
+        ComponentHook::Drag { phase, .. } => {
+            renderer.on_drag(captured, phase, &event, &mut context)
+        }
     };
+    let captured = context.captured;
     if propagation == crate::extensions::input::Propagation::Stop {
         context.cx.stop_propagation();
     }
+    captured
 }
 
 /// Handles a right press: reports the pointer event, then opens the nearest
@@ -2271,6 +2266,24 @@ impl RNNodeView {
         }
         let (surface_x, surface_y) = self.surface_origin.get();
         point(px(x + surface_x), px(y + surface_y))
+    }
+
+    /// A window position in this node's own box.
+    pub(crate) fn window_to_local(&self, position: Point<Pixels>, cx: &App) -> Point<Pixels> {
+        let origin = self.absolute_origin(cx);
+        let (offset_x, offset_y) = self.window_offset();
+        point(
+            position.x - origin.x - px(offset_x),
+            position.y - origin.y - px(offset_y),
+        )
+    }
+
+    /// Whether a window position is inside this node's box.
+    pub(crate) fn contains_window_point(&self, position: Point<Pixels>, cx: &App) -> bool {
+        let local = self.window_to_local(position, cx);
+        let width = px(self.frame.w * self.inherited.scale.0.abs());
+        let height = px(self.frame.h * self.inherited.scale.1.abs());
+        local.x >= px(0.0) && local.y >= px(0.0) && local.x < width && local.y < height
     }
 
     /// Whether GPUI placed this node's surface, so its frames are window
@@ -5686,24 +5699,38 @@ impl RNNodeView {
                 crate::events::Button::Back,
                 crate::events::Button::Forward,
             ] {
-                if !spec.mouse_buttons.contains(button) {
+                let wants_hook = spec.mouse_buttons.contains(button);
+                // A drag starts from the left press, whether or not the
+                // component also wants to hear about the press itself.
+                let begins_drag = spec.drag && button == crate::events::Button::Left;
+                if !wants_hook && !begins_drag {
                     continue;
                 }
                 let down_node = cx.entity().downgrade();
                 let down_component = node.clone();
                 let handler: crate::pointer_area::PointerHandler<MouseDownEvent> =
                     Rc::new(move |_: &Node, event: &MouseDownEvent, window, cx| {
-                        run_component_hook(
-                            &down_node,
-                            &down_component,
-                            window,
-                            cx,
-                            event.position,
-                            button,
-                            event.click_count,
-                            event.modifiers,
-                            ComponentHook::Down,
-                        );
+                        let captured = wants_hook
+                            && run_component_hook(
+                                &down_node,
+                                &down_component,
+                                window,
+                                cx,
+                                event.position,
+                                button,
+                                event.click_count,
+                                event.modifiers,
+                                ComponentHook::Down,
+                            );
+                        if begins_drag {
+                            crate::component_drag::press(
+                                window,
+                                cx,
+                                down_component.tag,
+                                event.position,
+                                captured,
+                            );
+                        }
                     });
                 match button {
                     crate::events::Button::Left if claims_press => late_left_down.push(handler),
@@ -5712,6 +5739,9 @@ impl RNNodeView {
                     crate::events::Button::Right => handlers.right_down.push(handler),
                     crate::events::Button::Back => handlers.back_down.push(handler),
                     crate::events::Button::Forward => handlers.forward_down.push(handler),
+                }
+                if !wants_hook {
+                    continue;
                 }
                 let up_node = cx.entity().downgrade();
                 let up_component = node.clone();
@@ -6507,7 +6537,9 @@ impl RNNodeView {
         }
         crate::extensions::component_renderer(&self.component).is_some_and(|renderer| {
             let spec = renderer.input(&self.component_node_shallow());
-            spec.hover || spec.mouse_buttons != crate::extensions::input::ButtonSet::NONE
+            spec.hover
+                || spec.drag
+                || spec.mouse_buttons != crate::extensions::input::ButtonSet::NONE
         })
     }
 
