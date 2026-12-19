@@ -619,6 +619,38 @@ pub(crate) enum MainEvent {
     RustJob(rn_gpui_module::Job),
 }
 
+/// The next event to handle: the one `take_queued_mounts` stopped at, or else
+/// the next to arrive.
+async fn next_event(
+    rx: &async_channel::Receiver<MainEvent>,
+    held_back: &mut Option<MainEvent>,
+) -> Option<MainEvent> {
+    match held_back.take() {
+        Some(event) => Some(event),
+        None => rx.recv().await.ok(),
+    }
+}
+
+/// `first` and the mount batches queued right behind it. The event that ends
+/// the run waits in `held_back`, so no event is handled out of order.
+fn take_queued_mounts(
+    rx: &async_channel::Receiver<MainEvent>,
+    first: MountBatch,
+    held_back: &mut Option<MainEvent>,
+) -> Vec<MountBatch> {
+    let mut batches = vec![first];
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            MainEvent::Mount(batch) => batches.push(batch),
+            other => {
+                *held_back = Some(other);
+                break;
+            }
+        }
+    }
+    batches
+}
+
 pub type WindowOptionsHook = Box<dyn FnOnce(&mut WindowOptions) + 'static>;
 pub type AppReadyHook = Box<dyn FnOnce(&mut App) + 'static>;
 
@@ -2537,38 +2569,45 @@ pub fn run_with(mut config: DesktopAppConfig) {
                 })
                 .detach();
             }
-            while let Ok(event) = rx.recv().await {
+            let mut held_back = None;
+            while let Some(event) = next_event(&rx, &mut held_back).await {
                 match event {
                     MainEvent::Mount(batch) => {
-                        let surface_id = batch.surface_id;
-                        let ops = batch.ops.len();
-                        let started = std::time::Instant::now();
-                        store.update(cx, |store, cx| store.apply_batch(batch, cx));
-                        let elapsed = started.elapsed().as_secs_f32() * 1000.0;
-                        cx.update(|cx| crate::desktop::perf_monitor::record_mount(cx, elapsed));
-                        // SAFETY: the C++ function decrements an atomic counter and takes no arguments.
-                        unsafe { rn_gpui_mount_batch_applied() };
-                        if surface_id == APP_SURFACE_ID && mount_trace_enabled() {
-                            mount_batches_traced += 1;
-                            eprintln!(
-                                "[mount-trace] applied batch={mount_batches_traced} ops={ops} store_apply_ms={elapsed:.2} epoch_ms={:.3}",
-                                epoch_ms()
-                            );
-                            let window = store.read_with(cx, |store, _| store.window);
-                            trace_mount_presented(cx, window, mount_batches_traced);
+                        let queued = take_queued_mounts(&rx, batch, &mut held_back);
+                        let received = queued.len();
+                        for batch in crate::mount_coalesce::coalesce(queued) {
+                            let surface_id = batch.surface_id;
+                            let ops = batch.ops.len();
+                            let started = std::time::Instant::now();
+                            store.update(cx, |store, cx| store.apply_batch(batch, cx));
+                            let elapsed = started.elapsed().as_secs_f32() * 1000.0;
+                            cx.update(|cx| crate::desktop::perf_monitor::record_mount(cx, elapsed));
+                            if surface_id == APP_SURFACE_ID && mount_trace_enabled() {
+                                mount_batches_traced += 1;
+                                eprintln!(
+                                    "[mount-trace] applied batch={mount_batches_traced} ops={ops} store_apply_ms={elapsed:.2} epoch_ms={:.3}",
+                                    epoch_ms()
+                                );
+                                let window = store.read_with(cx, |store, _| store.window);
+                                trace_mount_presented(cx, window, mount_batches_traced);
+                            }
+                            if surface_id == APP_SURFACE_ID && startup_mounts_traced < 16 {
+                                startup_mounts_traced += 1;
+                                startup_trace(&format!("mount applied ops={ops} store_apply_ms={elapsed:.1}"));
+                                let window = store.read_with(cx, |store, _| store.window);
+                                trace_next_content_frame(cx, window);
+                            }
+                            // Smoke mode: an app-surface batch is React content, so
+                            // the frame GPUI draws after it is the one a human sees.
+                            if smoke && !smoke_frame_armed && surface_id == APP_SURFACE_ID {
+                                smoke_frame_armed = true;
+                                let window = store.read_with(cx, |store, _| store.window);
+                                smoke_arm_first_frame(cx, window);
+                            }
                         }
-                        if surface_id == APP_SURFACE_ID && startup_mounts_traced < 16 {
-                            startup_mounts_traced += 1;
-                            startup_trace(&format!("mount applied ops={ops} store_apply_ms={elapsed:.1}"));
-                            let window = store.read_with(cx, |store, _| store.window);
-                            trace_next_content_frame(cx, window);
-                        }
-                        // Smoke mode: an app-surface batch is React content, so
-                        // the frame GPUI draws after it is the one a human sees.
-                        if smoke && !smoke_frame_armed && surface_id == APP_SURFACE_ID {
-                            smoke_frame_armed = true;
-                            let window = store.read_with(cx, |store, _| store.window);
-                            smoke_arm_first_frame(cx, window);
+                        for _ in 0..received {
+                            // SAFETY: the C++ function decrements an atomic counter and takes no arguments.
+                            unsafe { rn_gpui_mount_batch_applied() };
                         }
                     }
                     MainEvent::SurfaceStopped(surface_id) => {
@@ -3050,5 +3089,39 @@ mod tests {
             clamp_traffic_light_position(10.0, 10.0, 0.0, 0.0),
             (0.0, 0.0)
         );
+    }
+
+    #[test]
+    fn queued_mounts_are_taken_up_to_the_first_other_event_and_that_event_is_kept() {
+        let (tx, rx) = async_channel::unbounded();
+        let mount = |surface_id| {
+            MainEvent::Mount(MountBatch {
+                surface_id,
+                ..Default::default()
+            })
+        };
+        for event in [mount(2), mount(3), MainEvent::MainTask(7), mount(4)] {
+            tx.send_blocking(event).unwrap();
+        }
+        let mut held_back = None;
+
+        let taken = take_queued_mounts(
+            &rx,
+            MountBatch {
+                surface_id: 1,
+                ..Default::default()
+            },
+            &mut held_back,
+        );
+
+        assert_eq!(
+            taken
+                .iter()
+                .map(|batch| batch.surface_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(matches!(held_back, Some(MainEvent::MainTask(7))));
+        assert!(matches!(rx.try_recv(), Ok(MainEvent::Mount(batch)) if batch.surface_id == 4));
     }
 }
