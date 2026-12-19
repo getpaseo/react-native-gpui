@@ -6,6 +6,7 @@
 
 use super::{device_scale, flow::FlowLine};
 use gpui::{point, px, App, Bounds, Pixels, ShapedRun, TextAlign, WrappedLine};
+use std::ops::Range;
 
 /// A visual row of a hard line, as `onTextLayout` reports it.
 pub(super) struct Row {
@@ -17,6 +18,14 @@ pub(super) struct Row {
     pub height: f32,
     pub ascent: f32,
     pub descent: f32,
+}
+
+/// A visual row of a hard line as a text input reads it: its bytes, and where
+/// it sits from the top of the line.
+pub(super) struct RowSpan {
+    pub range: Range<usize>,
+    pub top: f32,
+    pub height: f32,
 }
 
 /// The ascent and descent of the tallest font a shaped line uses, fallback
@@ -103,6 +112,31 @@ impl ParagraphLine {
         match self {
             Self::Wrapped(line) => line.rows(),
             Self::Flow(line) => line.rows(),
+        }
+    }
+
+    /// The visual rows, as byte ranges of the line.
+    pub(super) fn row_spans(&self) -> Vec<RowSpan> {
+        match self {
+            Self::Wrapped(line) => line.row_spans(),
+            Self::Flow(line) => line.row_spans(),
+        }
+    }
+
+    /// How far right of the left edge of `row` byte `offset` of the line sits;
+    /// an offset outside the row is held to its ends.
+    pub(super) fn x_in_row(&self, row: usize, offset: usize) -> f32 {
+        match self {
+            Self::Wrapped(line) => line.x_in_row(row, offset),
+            Self::Flow(line) => line.x_in_row(row, offset),
+        }
+    }
+
+    /// The byte offset of the line closest to `x`, measured from the left edge of `row`.
+    pub(super) fn closest_in_row(&self, row: usize, x: f32) -> usize {
+        match self {
+            Self::Wrapped(line) => line.closest_in_row(row, x),
+            Self::Flow(line) => line.closest_in_row(row, x),
         }
     }
 
@@ -193,6 +227,50 @@ impl WrappedRows {
                 }
             })
             .collect()
+    }
+
+    /// Where each visual row starts, as a byte offset of the line.
+    fn row_starts(&self) -> Vec<usize> {
+        let layout = &self.line.unwrapped_layout;
+        std::iter::once(0)
+            .chain(
+                self.line
+                    .wrap_boundaries
+                    .iter()
+                    .map(|boundary| layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index),
+            )
+            .collect()
+    }
+
+    fn row_range(&self, row: usize) -> Range<usize> {
+        let starts = self.row_starts();
+        let start = starts[row];
+        start..starts.get(row + 1).copied().unwrap_or(self.line.len())
+    }
+
+    fn row_spans(&self) -> Vec<RowSpan> {
+        (0..self.line.wrap_boundaries.len() + 1)
+            .map(|row| RowSpan {
+                range: self.row_range(row),
+                top: row as f32 * self.line_height,
+                height: self.line_height,
+            })
+            .collect()
+    }
+
+    fn x_in_row(&self, row: usize, offset: usize) -> f32 {
+        let range = self.row_range(row);
+        let layout = &self.line.unwrapped_layout;
+        f32::from(
+            layout.x_for_index(offset.clamp(range.start, range.end))
+                - layout.x_for_index(range.start),
+        )
+    }
+
+    fn closest_in_row(&self, row: usize, x: f32) -> usize {
+        let layout = &self.line.unwrapped_layout;
+        let origin = layout.x_for_index(self.row_range(row).start);
+        layout.closest_index_for_x(origin + px(x.max(0.0)))
     }
 
     fn closest_index(&self, x: f32, y: f32) -> usize {

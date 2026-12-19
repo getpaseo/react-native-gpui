@@ -561,6 +561,7 @@ pub(crate) struct TextRow {
     pub(crate) height: f32,
     pub(crate) ends_line: bool,
     line: usize,
+    row_in_line: usize,
     /// The byte offset in the whole text where this row's hard line starts.
     line_start: usize,
 }
@@ -595,29 +596,22 @@ impl TextGeometry {
         let mut rows = Vec::with_capacity(shaped.visual_lines.max(1));
         let mut line_start = 0usize;
         let mut top = 0.0f32;
-        for (line_index, (line, height)) in
-            shaped.lines.iter().zip(&shaped.line_heights).enumerate()
-        {
-            let layout = &line.unwrapped_layout;
-            let wraps = line
-                .wrap_boundaries
-                .iter()
-                .map(|boundary| layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index);
-            let ends = wraps.chain([line.len()]).collect::<Vec<_>>();
-            let mut start = 0usize;
-            for (position, end) in ends.iter().copied().enumerate() {
+        for (line_index, line) in shaped.lines.iter().enumerate() {
+            let spans = line.row_spans();
+            let last = spans.len().saturating_sub(1);
+            for (row_in_line, span) in spans.into_iter().enumerate() {
                 rows.push(TextRow {
-                    start: line_start + start,
-                    end: line_start + end,
-                    top,
-                    height: *height,
-                    ends_line: position + 1 == ends.len(),
+                    start: line_start + span.range.start,
+                    end: line_start + span.range.end,
+                    top: top + span.top,
+                    height: span.height,
+                    ends_line: row_in_line == last,
                     line: line_index,
+                    row_in_line,
                     line_start,
                 });
-                top += height;
-                start = end;
             }
+            top += line.height();
             line_start += line.len() + 1;
         }
         if rows.is_empty() {
@@ -628,6 +622,7 @@ impl TextGeometry {
                 height: empty_row_height,
                 ends_line: true,
                 line: 0,
+                row_in_line: 0,
                 line_start: 0,
             });
         }
@@ -672,9 +667,10 @@ impl TextGeometry {
         let Some(line) = self.shaped.lines.get(row.line) else {
             return 0.0;
         };
-        let layout = &line.unwrapped_layout;
-        let local = offset.clamp(row.start, row.end) - row.line_start;
-        f32::from(layout.x_for_index(local) - layout.x_for_index(row.start - row.line_start))
+        line.x_in_row(
+            row.row_in_line,
+            offset.clamp(row.start, row.end) - row.line_start,
+        )
     }
 
     /// The place in `row` closest to `x`, measured from the row's left edge.
@@ -683,9 +679,7 @@ impl TextGeometry {
         let Some(line) = self.shaped.lines.get(row.line) else {
             return CaretPlace::default();
         };
-        let layout = &line.unwrapped_layout;
-        let origin = layout.x_for_index(row.start - row.line_start);
-        let local = layout.closest_index_for_x(origin + px(x.max(0.0)));
+        let local = line.closest_in_row(row.row_in_line, x);
         let offset = (row.line_start + local).clamp(row.start, row.end);
         CaretPlace {
             offset,
@@ -1868,6 +1862,50 @@ mod rich_text_tests {
         assert!(rows.iter().all(|row| row.width <= 100.5));
         let extent = measure_rich_text(&clamped, Some(100.0)).expect("text service installed");
         assert!(close(extent.width, 100.0));
+    }
+
+    #[gpui::test]
+    fn text_geometry_reads_the_rows_of_a_mixed_size_paragraph(cx: &mut gpui::TestAppContext) {
+        use super::{CaretPlace, TextGeometry};
+        cx.update(install_measure_handler);
+        let mixed = paragraph(vec![
+            run("Use ", 15.0),
+            code_run("abcdefghijklmnop", 12.0),
+            run(" and then some prose", 15.0),
+        ]);
+        let width = 110.0;
+        let geometry =
+            TextGeometry::shape(&mixed.to_flat(), width, 18.0).expect("text service installed");
+        let rows = geometry.rows();
+        assert!(rows.len() > 1, "the paragraph wraps at {width}");
+        assert_eq!(rows[0].start, 0);
+        assert_eq!(rows.last().map(|row| row.end), Some(mixed_len(&mixed)));
+        for pair in rows.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start, "rows follow one another");
+        }
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(geometry.x_in_row(index, row.start), 0.0);
+            let right = geometry.x_in_row(index, row.end);
+            assert!(
+                right > 0.0 && right <= width + 1.0,
+                "row {index} ends at {right}"
+            );
+            let from_start = geometry.place_at_x(index, 0.0);
+            assert_eq!(from_start.offset, row.start);
+            let from_end = geometry.place_at_x(index, right + 50.0);
+            assert_eq!(from_end.offset, row.end);
+            assert_eq!(
+                geometry.row_of(CaretPlace {
+                    offset: row.start,
+                    upstream: false
+                }),
+                index
+            );
+        }
+    }
+
+    fn mixed_len(paragraph: &RichParagraph) -> usize {
+        paragraph.runs.iter().map(|run| run.text.len()).sum()
     }
 
     #[gpui::test]

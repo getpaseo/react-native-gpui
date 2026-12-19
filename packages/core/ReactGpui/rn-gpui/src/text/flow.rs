@@ -8,7 +8,7 @@
 
 use super::{
     device_scale,
-    line::{browser_baseline, content_extent, natural_line_height, Row},
+    line::{browser_baseline, content_extent, natural_line_height, Row, RowSpan},
     ROUNDING_SLACK,
 };
 use gpui::{point, px, Bounds, Pixels, ShapedLine, SharedString, TextAlign, TextRun};
@@ -439,7 +439,7 @@ fn is_opening_punctuation(ch: char) -> bool {
 /// overflows. Spaces hang past the width.
 fn break_rows(units: &[MeasuredUnit], wrap_width: Option<f32>) -> Vec<Range<usize>> {
     let Some(limit) = wrap_width else {
-        return vec![0..units.len()];
+        return std::iter::once(0..units.len()).collect();
     };
     let mut rows = Vec::new();
     let mut start = 0;
@@ -501,6 +501,26 @@ impl FlowLine {
             .collect()
     }
 
+    pub(super) fn row_spans(&self) -> Vec<RowSpan> {
+        self.rows
+            .iter()
+            .map(|row| RowSpan {
+                range: row.range.clone(),
+                top: row.top,
+                height: row.height,
+            })
+            .collect()
+    }
+
+    pub(super) fn x_in_row(&self, row: usize, offset: usize) -> f32 {
+        let row = &self.rows[row];
+        Self::x_at(row, offset.clamp(row.range.start, row.range.end))
+    }
+
+    pub(super) fn closest_in_row(&self, row: usize, x: f32) -> usize {
+        Self::closest_in(&self.rows[row], x)
+    }
+
     /// The byte offset closest to a point in the line's box.
     pub(super) fn closest_index(&self, x: f32, y: f32) -> usize {
         let Some(row) = self
@@ -511,6 +531,10 @@ impl FlowLine {
         else {
             return 0;
         };
+        Self::closest_in(row, x)
+    }
+
+    fn closest_in(row: &FlowRow, x: f32) -> usize {
         let piece = row
             .pieces
             .iter()
