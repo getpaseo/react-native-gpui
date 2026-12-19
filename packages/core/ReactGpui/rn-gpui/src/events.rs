@@ -830,6 +830,7 @@ pub fn outside_window_pointer() -> impl gpui::IntoElement {
             |_, _, window, _| {
                 crate::wheel::install(window);
                 crate::builtins::text_select::follow_drag(window);
+                crate::component_drag::follow(window);
                 window.on_mouse_event(|event: &gpui::MouseMoveEvent, phase, window, cx| {
                     if phase != gpui::DispatchPhase::Capture
                         || event.pressed_button.is_none()
@@ -894,6 +895,7 @@ pub fn outside_window_pointer() -> impl gpui::IntoElement {
 /// The window stopped being active: every press still held ends with a cancel,
 /// as in a browser, and no button counts as held any more.
 pub fn cancel_presses(window: &mut Window, cx: &mut App) {
+    crate::component_drag::cancel(window, cx);
     let Some(store) = store_from(cx) else {
         return;
     };

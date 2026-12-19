@@ -6,7 +6,10 @@ use crate::host::Host;
 use crate::store::{
     LayoutEventOwner, OverlayHost, StoreGlobal, SurfaceRootView, ViewStore, APP_SURFACE_ID,
 };
-use gpui::{px, AppContext, TestAppContext};
+use gpui::{
+    point, px, AppContext, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PlatformInput, TestAppContext,
+};
 use rn_gpui_sys::ffi::{MountBatch, MountKind, MountOp, ParagraphFlat, RectF, ViewPropsFlat};
 
 pub(crate) fn op(kind: MountKind, tag: i32, parent_tag: i32, component: &'static str) -> MountOp {
@@ -79,4 +82,85 @@ pub(crate) fn store_with_root(cx: &mut TestAppContext) -> gpui::Entity<ViewStore
     cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
     store.update(cx, |store, _| store.register_root(APP_SURFACE_ID, root));
     store
+}
+
+/// Real pointer events sent through the window, as the platform would.
+pub(crate) struct Mouse {
+    window: gpui::AnyWindowHandle,
+}
+
+impl Mouse {
+    pub(crate) fn new(cx: &mut TestAppContext, store: &gpui::Entity<ViewStore>) -> Self {
+        cx.update(|app| crate::text::install_measure_handler(app));
+        Self {
+            window: store.read_with(cx, |store, _| store.window),
+        }
+    }
+
+    pub(crate) fn send(&self, cx: &mut TestAppContext, event: PlatformInput) {
+        self.window
+            .update(cx, |_, window, app| {
+                window.draw(app).clear(app);
+                window.dispatch_event(event, app);
+            })
+            .unwrap();
+    }
+
+    pub(crate) fn press(&self, cx: &mut TestAppContext, x: f32, y: f32) {
+        self.send(
+            cx,
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: point(px(x), px(y)),
+                click_count: 1,
+                ..Default::default()
+            }),
+        );
+    }
+
+    pub(crate) fn right_press(&self, cx: &mut TestAppContext, x: f32, y: f32) {
+        self.send(
+            cx,
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Right,
+                position: point(px(x), px(y)),
+                click_count: 1,
+                ..Default::default()
+            }),
+        );
+    }
+
+    pub(crate) fn drag_to(&self, cx: &mut TestAppContext, x: f32, y: f32) {
+        self.send(
+            cx,
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(x), px(y)),
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+        );
+    }
+
+    pub(crate) fn release(&self, cx: &mut TestAppContext, x: f32, y: f32) {
+        self.send(
+            cx,
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: point(px(x), px(y)),
+                click_count: 1,
+                ..Default::default()
+            }),
+        );
+    }
+
+    pub(crate) fn hover_to(&self, cx: &mut TestAppContext, x: f32, y: f32) {
+        self.send(
+            cx,
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(x), px(y)),
+                pressed_button: None,
+                ..Default::default()
+            }),
+        );
+    }
 }
