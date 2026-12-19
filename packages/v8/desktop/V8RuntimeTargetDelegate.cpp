@@ -66,25 +66,27 @@ v8_inspector::StringView toStringView(
     if (b0 < 0x80) {
       cp = b0;
       i += 1;
-    } else if ((b0 & 0xE0) == 0xC0 && i + 1 < len &&
-               (bytes[i + 1] & 0xC0) == 0x80) {
+    } else if (
+        (b0 & 0xE0) == 0xC0 && i + 1 < len && (bytes[i + 1] & 0xC0) == 0x80) {
       cp = ((b0 & 0x1F) << 6) | (bytes[i + 1] & 0x3F);
-      if (cp < 0x80) cp = 0xFFFD;
+      if (cp < 0x80)
+        cp = 0xFFFD;
       i += 2;
-    } else if ((b0 & 0xF0) == 0xE0 && i + 2 < len &&
-               (bytes[i + 1] & 0xC0) == 0x80 &&
-               (bytes[i + 2] & 0xC0) == 0x80) {
+    } else if (
+        (b0 & 0xF0) == 0xE0 && i + 2 < len && (bytes[i + 1] & 0xC0) == 0x80 &&
+        (bytes[i + 2] & 0xC0) == 0x80) {
       cp = ((b0 & 0x0F) << 12) | ((bytes[i + 1] & 0x3F) << 6) |
           (bytes[i + 2] & 0x3F);
-      if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+      if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))
+        cp = 0xFFFD;
       i += 3;
-    } else if ((b0 & 0xF8) == 0xF0 && i + 3 < len &&
-               (bytes[i + 1] & 0xC0) == 0x80 &&
-               (bytes[i + 2] & 0xC0) == 0x80 &&
-               (bytes[i + 3] & 0xC0) == 0x80) {
+    } else if (
+        (b0 & 0xF8) == 0xF0 && i + 3 < len && (bytes[i + 1] & 0xC0) == 0x80 &&
+        (bytes[i + 2] & 0xC0) == 0x80 && (bytes[i + 3] & 0xC0) == 0x80) {
       cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3F) << 12) |
           ((bytes[i + 2] & 0x3F) << 6) | (bytes[i + 3] & 0x3F);
-      if (cp < 0x10000 || cp > 0x10FFFF) cp = 0xFFFD;
+      if (cp < 0x10000 || cp > 0x10FFFF)
+        cp = 0xFFFD;
       i += 4;
     } else {
       cp = 0xFFFD;
@@ -223,9 +225,8 @@ class V8SamplingProfilerHelper {
     }
     return jsinspector::tracing::RuntimeSamplingProfile{
         "V8",
-        jsinspector::tracing::ProcessId{
-            static_cast<uint64_t>(
-                facebook::react::oscompat::getCurrentProcessId())},
+        jsinspector::tracing::ProcessId{static_cast<uint64_t>(
+            facebook::react::oscompat::getCurrentProcessId())},
         {},
         std::make_unique<jsinspector::tracing::RawRuntimeProfile>()};
   }
@@ -266,7 +267,8 @@ class V8SamplingProfilerHelper {
           kind = Frame::Kind::HostFunction;
         }
         const int rawScriptId = node->GetScriptId();
-        uint32_t scriptId = rawScriptId > 0 ? static_cast<uint32_t>(rawScriptId) : 0;
+        uint32_t scriptId =
+            rawScriptId > 0 ? static_cast<uint32_t>(rawScriptId) : 0;
         const int line = node->GetLineNumber();
         const int col = node->GetColumnNumber();
         std::string_view fnName = pool->intern(node->GetFunctionNameStr());
@@ -276,7 +278,8 @@ class V8SamplingProfilerHelper {
             .scriptId = scriptId,
             .functionName = fnName,
             .scriptURL = url.empty() ? std::nullopt : std::optional(url),
-            .lineNumber = line != v8::CpuProfileNode::kNoLineNumberInfo && line > 0
+            .lineNumber =
+                line != v8::CpuProfileNode::kNoLineNumberInfo && line > 0
                 ? std::optional<uint32_t>(static_cast<uint32_t>(line - 1))
                 : std::nullopt,
             .columnNumber =
@@ -384,8 +387,8 @@ folly::dynamic toCdpRemoteObject(
   if (value.isNumber()) {
     double n = value.getNumber();
     if (std::isnan(n)) {
-      return folly::dynamic::object("type", "number")("unserializableValue", "NaN")(
-          "description", "NaN");
+      return folly::dynamic::object("type", "number")(
+          "unserializableValue", "NaN")("description", "NaN");
     }
     if (std::isinf(n)) {
       const char* label = n > 0 ? "Infinity" : "-Infinity";
@@ -414,8 +417,8 @@ folly::dynamic toCdpRemoteObject(
   }
   auto obj = value.getObject(runtime);
   if (obj.isFunction(runtime)) {
-    return folly::dynamic::object("type", "function")(
-        "className", "Function")("description", "function() {}");
+    return folly::dynamic::object("type", "function")("className", "Function")(
+        "description", "function() {}");
   }
   if (obj.isArray(runtime)) {
     return folly::dynamic::object("type", "object")("subtype", "array")(
@@ -428,10 +431,10 @@ folly::dynamic toCdpRemoteObject(
 folly::dynamic serializeStackTraceDynamic(const V8StackTraceWrapper& trace) {
   folly::dynamic callFrames = folly::dynamic::array();
   for (const auto& frame : trace.frames()) {
-    folly::dynamic entry = folly::dynamic::object(
-        "functionName", frame.functionName)(
-        "scriptId", std::to_string(frame.scriptId))("url", frame.sourceURL)(
-        "lineNumber", frame.lineNumber)("columnNumber", frame.columnNumber);
+    folly::dynamic entry =
+        folly::dynamic::object("functionName", frame.functionName)(
+            "scriptId", std::to_string(frame.scriptId))("url", frame.sourceURL)(
+            "lineNumber", frame.lineNumber)("columnNumber", frame.columnNumber);
     callFrames.push_back(std::move(entry));
   }
   return folly::dynamic::object("callFrames", std::move(callFrames));
@@ -452,7 +455,8 @@ bool rewriteContextIdInDynamic(
   return false;
 }
 
-class V8ExportedState final : public jsinspector::RuntimeAgentDelegate::ExportedState {
+class V8ExportedState final
+    : public jsinspector::RuntimeAgentDelegate::ExportedState {
  public:
   explicit V8ExportedState(std::vector<uint8_t> bytes)
       : bytes_(std::move(bytes)) {}
@@ -474,9 +478,7 @@ class V8InspectorState final
   explicit V8InspectorState(jsi::Runtime& runtime)
       : runtime_(runtime), samplingProfiler_(runtime) {}
 
-  void initializeLocked(
-      v8::Isolate* isolate,
-      v8::Local<v8::Context> ctx);
+  void initializeLocked(v8::Isolate* isolate, v8::Local<v8::Context> ctx);
 
   void teardownLocked(v8::Isolate* isolate, v8::Local<v8::Context> ctx);
   void teardown();
@@ -591,8 +593,7 @@ struct SessionBox {
 
 class V8Channel final : public v8_inspector::V8Inspector::Channel {
  public:
-  explicit V8Channel(std::shared_ptr<SessionBox> box)
-      : box_(std::move(box)) {}
+  explicit V8Channel(std::shared_ptr<SessionBox> box) : box_(std::move(box)) {}
 
   void sendResponse(
       int callId,
@@ -733,9 +734,10 @@ void V8InspectorState::teardown() {
   if (alreadyDown) {
     return;
   }
-  withV8Scope(runtime_, [this](v8::Isolate* isolate, v8::Local<v8::Context> ctx) {
-    teardownLocked(isolate, ctx);
-  });
+  withV8Scope(
+      runtime_, [this](v8::Isolate* isolate, v8::Local<v8::Context> ctx) {
+        teardownLocked(isolate, ctx);
+      });
 }
 
 void V8InspectorState::enqueueTask(
@@ -774,8 +776,8 @@ void V8InspectorState::onForegroundTaskPosted() {
   facebook::react::RuntimeExecutor executor;
   {
     std::lock_guard lock(queueMutex_);
-    if (shuttingDown_ || !pauseQuitFlags_.empty() || foregroundDrainScheduled_ ||
-        !lastRuntimeExecutor_) {
+    if (shuttingDown_ || !pauseQuitFlags_.empty() ||
+        foregroundDrainScheduled_ || !lastRuntimeExecutor_) {
       return;
     }
     foregroundDrainScheduled_ = true;
@@ -905,7 +907,8 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
       jsinspector::SessionState& sessionState,
       std::unique_ptr<RuntimeAgentDelegate::ExportedState>
           previouslyExportedState,
-      const jsinspector::ExecutionContextDescription& executionContextDescription,
+      const jsinspector::ExecutionContextDescription&
+          executionContextDescription,
       facebook::react::RuntimeExecutor runtimeExecutor)
       : box_(std::make_shared<SessionBox>()) {
     box_->state = state;
@@ -916,8 +919,8 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
     state->trackSession(box_);
 
     std::vector<uint8_t> restoredState;
-    if (auto* exported = dynamic_cast<V8ExportedState*>(
-            previouslyExportedState.get())) {
+    if (auto* exported =
+            dynamic_cast<V8ExportedState*>(previouslyExportedState.get())) {
       restoredState = exported->bytes();
     }
     bool enableRuntime = sessionState.isRuntimeDomainEnabled;
@@ -960,13 +963,13 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
           if (restoredState.empty()) {
             if (enableRuntime) {
               std::u16string u16;
-              box->session->dispatchProtocolMessage(toStringView(
-                  R"({"id":-1,"method":"Runtime.enable"})", u16));
+              box->session->dispatchProtocolMessage(
+                  toStringView(R"({"id":-1,"method":"Runtime.enable"})", u16));
             }
             if (enableDebugger) {
               std::u16string u16;
-              box->session->dispatchProtocolMessage(toStringView(
-                  R"({"id":-2,"method":"Debugger.enable"})", u16));
+              box->session->dispatchProtocolMessage(
+                  toStringView(R"({"id":-2,"method":"Debugger.enable"})", u16));
             }
           }
         });
@@ -981,8 +984,7 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
     if (box_->state && !box_->state->isShuttingDown()) {
       auto box = box_;
       box_->state->enqueueTask(
-          box_->runtimeExecutor,
-          [box](v8::Isolate*, v8::Local<v8::Context>) {
+          box_->runtimeExecutor, [box](v8::Isolate*, v8::Local<v8::Context>) {
             if (box->session) {
               box->session->stop();
               box->session.reset();
@@ -1074,8 +1076,7 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
             guard->set({});
           }
         });
-    if (future.wait_for(std::chrono::seconds(2)) !=
-        std::future_status::ready) {
+    if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
       return std::make_unique<ExportedState>();
     }
     return std::make_unique<V8ExportedState>(future.get());
@@ -1091,9 +1092,10 @@ class V8RuntimeTargetDelegate::Impl final {
  public:
   explicit Impl(jsi::Runtime& runtime)
       : state_(std::make_shared<V8InspectorState>(runtime)) {
-    withV8Scope(runtime, [this](v8::Isolate* isolate, v8::Local<v8::Context> ctx) {
-      state_->initializeLocked(isolate, ctx);
-    });
+    withV8Scope(
+        runtime, [this](v8::Isolate* isolate, v8::Local<v8::Context> ctx) {
+          state_->initializeLocked(isolate, ctx);
+        });
     setBeforeDisposeHook(
         runtime,
         [weakState = std::weak_ptr(state_)](
@@ -1133,9 +1135,9 @@ class V8RuntimeTargetDelegate::Impl final {
     for (const auto& arg : message.args) {
       args.push_back(toCdpRemoteObject(runtime, arg));
     }
-    folly::dynamic params = folly::dynamic::object(
-        "type", consoleTypeName(message.type))(
-        "args", std::move(args))("timestamp", message.timestamp);
+    folly::dynamic params =
+        folly::dynamic::object("type", consoleTypeName(message.type))(
+            "args", std::move(args))("timestamp", message.timestamp);
     if (message.stackTrace) {
       if (auto serialized = serializeStackTrace(*message.stackTrace)) {
         params["stackTrace"] = std::move(*serialized);
@@ -1152,28 +1154,30 @@ class V8RuntimeTargetDelegate::Impl final {
       jsi::Runtime& runtime,
       size_t framesToSkip) {
     std::vector<V8StackFrameData> captured;
-    withV8Scope(runtime, [this, framesToSkip, &captured](v8::Isolate*, v8::Local<v8::Context>) {
-      v8_inspector::V8Inspector* inspector = state_->inspector();
-      if (inspector == nullptr) {
-        return;
-      }
-      std::unique_ptr<v8_inspector::V8StackTrace> trace =
-          inspector->captureStackTrace(/*fullStack=*/false);
-      if (!trace) {
-        return;
-      }
-      auto frames = trace->frames();
-      for (size_t i = framesToSkip; i < frames.size(); ++i) {
-        const auto& frame = frames[i];
-        captured.push_back(V8StackFrameData{
-            .functionName = toUtf8(frame.functionName),
-            .sourceURL = toUtf8(frame.sourceURL),
-            .scriptId = frame.scriptId,
-            .lineNumber = frame.lineNumber,
-            .columnNumber = frame.columnNumber,
+    withV8Scope(
+        runtime,
+        [this, framesToSkip, &captured](v8::Isolate*, v8::Local<v8::Context>) {
+          v8_inspector::V8Inspector* inspector = state_->inspector();
+          if (inspector == nullptr) {
+            return;
+          }
+          std::unique_ptr<v8_inspector::V8StackTrace> trace =
+              inspector->captureStackTrace(/*fullStack=*/false);
+          if (!trace) {
+            return;
+          }
+          auto frames = trace->frames();
+          for (size_t i = framesToSkip; i < frames.size(); ++i) {
+            const auto& frame = frames[i];
+            captured.push_back(V8StackFrameData{
+                .functionName = toUtf8(frame.functionName),
+                .sourceURL = toUtf8(frame.sourceURL),
+                .scriptId = frame.scriptId,
+                .lineNumber = frame.lineNumber,
+                .columnNumber = frame.columnNumber,
+            });
+          }
         });
-      }
-    });
     return std::make_unique<V8StackTraceWrapper>(std::move(captured));
   }
 
@@ -1212,8 +1216,7 @@ class V8RuntimeTargetDelegate::Impl final
         samplingProfiler_(std::make_shared<V8SamplingProfilerHelper>(runtime)) {
     auto weakProfiler = std::weak_ptr(samplingProfiler_);
     setBeforeDisposeHook(
-        runtime,
-        [weakProfiler](v8::Isolate*, v8::Local<v8::Context>) {
+        runtime, [weakProfiler](v8::Isolate*, v8::Local<v8::Context>) {
           if (auto profiler = weakProfiler.lock()) {
             profiler->disposeLocked();
           }

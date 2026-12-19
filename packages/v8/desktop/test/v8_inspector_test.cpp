@@ -25,12 +25,12 @@ namespace jsi = facebook::jsi;
 namespace jsinspector = facebook::react::jsinspector_modern;
 
 static int failures = 0;
-#define EXPECT(cond)                                                        \
-  do {                                                                      \
-    if (!(cond)) {                                                          \
-      std::fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #cond);   \
-      failures++;                                                           \
-    }                                                                       \
+#define EXPECT(cond)                                                      \
+  do {                                                                    \
+    if (!(cond)) {                                                        \
+      std::fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); \
+      failures++;                                                         \
+    }                                                                     \
   } while (0)
 
 namespace {
@@ -38,12 +38,15 @@ namespace {
 class TestJsThread {
  public:
   TestJsThread() : thread_([this] { run(); }) {}
-  ~TestJsThread() { stop(); }
+  ~TestJsThread() {
+    stop();
+  }
 
   void post(std::function<void()> fn) {
     {
       std::lock_guard lock(mutex_);
-      if (stopped_) return;
+      if (stopped_)
+        return;
       queue_.push_back(std::move(fn));
     }
     cv_.notify_one();
@@ -66,7 +69,8 @@ class TestJsThread {
   void stop() {
     {
       std::lock_guard lock(mutex_);
-      if (stopped_) return;
+      if (stopped_)
+        return;
       stopped_ = true;
     }
     cv_.notify_all();
@@ -82,7 +86,8 @@ class TestJsThread {
       {
         std::unique_lock lock(mutex_);
         cv_.wait(lock, [this] { return stopped_ || !queue_.empty(); });
-        if (stopped_ && queue_.empty()) return;
+        if (stopped_ && queue_.empty())
+          return;
         fn = std::move(queue_.front());
         queue_.pop_front();
       }
@@ -121,7 +126,8 @@ class MessageRecorder {
       return false;
     });
     EXPECT(ok);
-    if (!ok) return folly::dynamic::object();
+    if (!ok)
+      return folly::dynamic::object();
     for (size_t i = 0; i < messages_.size(); ++i) {
       if (messages_[i].count("id") && messages_[i]["id"].isInt() &&
           messages_[i]["id"].asInt() == id) {
@@ -145,7 +151,8 @@ class MessageRecorder {
       return false;
     });
     EXPECT(ok);
-    if (!ok) return folly::dynamic::object();
+    if (!ok)
+      return folly::dynamic::object();
     for (size_t i = 0; i < messages_.size(); ++i) {
       if (messages_[i].count("method") && messages_[i]["method"].isString() &&
           messages_[i]["method"].asString() == method) {
@@ -198,11 +205,12 @@ int main() {
 
   jsThread.runSync([&] {
     runtime = rngpui::v8engine::makeV8Runtime();
-    delegate = std::make_unique<rngpui::v8engine::V8RuntimeTargetDelegate>(*runtime);
+    delegate =
+        std::make_unique<rngpui::v8engine::V8RuntimeTargetDelegate>(*runtime);
   });
 
-  auto executor = [&jsThread, &runtime](
-                      std::function<void(jsi::Runtime&)>&& cb) {
+  auto executor = [&jsThread,
+                   &runtime](std::function<void(jsi::Runtime&)>&& cb) {
     jsThread.post([&runtime, cb = std::move(cb)]() mutable {
       if (runtime) {
         cb(*runtime);
@@ -299,7 +307,8 @@ int main() {
       folly::dynamic::object("reportProgress", false))));
   auto r8 = recorder.waitForResponse(8);
   EXPECT(!r8.count("error"));
-  auto chunks = recorder.drainNotifications("HeapProfiler.addHeapSnapshotChunk");
+  auto chunks =
+      recorder.drainNotifications("HeapProfiler.addHeapSnapshotChunk");
   EXPECT(!chunks.empty());
   std::string snapshotJson;
   for (const auto& chunk : chunks) {
@@ -371,7 +380,8 @@ int main() {
   EXPECT(profile.runtimeName == "V8");
   EXPECT(!profile.samples.empty());
 
-  // 6. ExportedState + reload with new contextId (2), torn down off the JS thread
+  // 6. ExportedState + reload with new contextId (2), torn down off the JS
+  // thread
   auto exported = agent->getExportedState();
   EXPECT(exported != nullptr);
   agent.reset();
@@ -384,10 +394,11 @@ int main() {
   TestJsThread jsThread2;
   jsThread2.runSync([&] {
     runtime = rngpui::v8engine::makeV8Runtime();
-    delegate = std::make_unique<rngpui::v8engine::V8RuntimeTargetDelegate>(*runtime);
+    delegate =
+        std::make_unique<rngpui::v8engine::V8RuntimeTargetDelegate>(*runtime);
   });
-  auto executor2 = [&jsThread2, &runtime](
-                       std::function<void(jsi::Runtime&)>&& cb) {
+  auto executor2 = [&jsThread2,
+                    &runtime](std::function<void(jsi::Runtime&)>&& cb) {
     jsThread2.post([&runtime, cb = std::move(cb)]() mutable {
       if (runtime) {
         cb(*runtime);
@@ -402,7 +413,11 @@ int main() {
       .uniqueId = std::nullopt,
   };
   auto agent2 = delegate->createAgentDelegate(
-      recorder2.channel(), sessionState, std::move(exported), ctxDesc2, executor2);
+      recorder2.channel(),
+      sessionState,
+      std::move(exported),
+      ctxDesc2,
+      executor2);
   EXPECT(agent2->handleRequest(makeReq(
       12,
       "Runtime.evaluate",
@@ -410,13 +425,15 @@ int main() {
   auto r12 = recorder2.waitForResponse(12);
   EXPECT(r12["result"]["result"]["value"] == 42);
   // V8's duplicate Runtime.executionContextCreated must be suppressed.
-  EXPECT(recorder2.drainNotifications("Runtime.executionContextCreated").empty());
+  EXPECT(
+      recorder2.drainNotifications("Runtime.executionContextCreated").empty());
   agent2.reset();
 
   // 7. Full RuntimeTarget integration (console forwarding without duplicates)
   std::shared_ptr<jsinspector::RuntimeTarget> runtimeTarget;
   auto selfExecutor = [&jsThread2, &runtimeTarget](std::function<void()>&& cb) {
-    jsThread2.post([weakTarget = std::weak_ptr(runtimeTarget), cb = std::move(cb)]() mutable {
+    jsThread2.post([weakTarget = std::weak_ptr(runtimeTarget),
+                    cb = std::move(cb)]() mutable {
       if (!weakTarget.expired()) {
         cb();
       }
@@ -428,7 +445,8 @@ int main() {
 
   MessageRecorder recorder3;
   jsinspector::SessionState sessionState3;
-  auto runtimeAgent = runtimeTarget->createAgent(recorder3.channel(), sessionState3);
+  auto runtimeAgent =
+      runtimeTarget->createAgent(recorder3.channel(), sessionState3);
   EXPECT(runtimeAgent != nullptr);
   EXPECT(runtimeAgent->handleRequest(makeReq(20, "Runtime.enable")));
   auto r20 = recorder3.waitForResponse(20);
