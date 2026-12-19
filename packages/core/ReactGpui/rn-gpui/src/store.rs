@@ -1605,15 +1605,13 @@ pub(crate) fn test_store_handle(cx: &mut gpui::TestAppContext) -> crate::extensi
 }
 
 #[cfg(test)]
-mod test_app_context_tests {
-    use super::{
-        LayoutEventOwner, OverlayHost, StoreGlobal, SurfaceKind, SurfaceRootView, ViewStore,
-    };
+pub(crate) mod test_support {
+    use super::{LayoutEventOwner, OverlayHost, StoreGlobal, SurfaceRootView, ViewStore};
     use crate::{frame::FrameHook, host::Host};
     use gpui::{px, AppContext, TestAppContext};
     use rn_gpui_sys::ffi::{MountBatch, MountKind, MountOp, ParagraphFlat, RectF, ViewPropsFlat};
 
-    fn op(kind: MountKind) -> MountOp {
+    pub(crate) fn op(kind: MountKind) -> MountOp {
         MountOp {
             kind,
             tag: 101,
@@ -1645,36 +1643,34 @@ mod test_app_context_tests {
     }
 
     /// The registry index each native test component was declared at.
-    fn native_indices() -> &'static std::sync::Mutex<std::collections::HashMap<String, i32>> {
+    pub(crate) fn native_indices(
+    ) -> &'static std::sync::Mutex<std::collections::HashMap<String, i32>> {
         static INDICES: std::sync::OnceLock<
             std::sync::Mutex<std::collections::HashMap<String, i32>>,
         > = std::sync::OnceLock::new();
         INDICES.get_or_init(Default::default)
     }
 
-    /// Declares a host component whose content the OS composites, for the
-    /// counter tests below. Declared once per name at a fresh index; an op for it
-    /// carries that index, as a real one does.
-    fn register_native_component(name: &str) {
-        let mut indices = native_indices().lock().unwrap();
-        if indices.contains_key(name) {
-            return;
+    pub(crate) fn create(tag: i32, component: &'static str) -> MountOp {
+        let mut create = op(MountKind::Create);
+        create.tag = tag;
+        create.component = component.into();
+        if let Some(index) = native_indices().lock().unwrap().get(component) {
+            create.host_index = *index;
         }
-        let index = 1000 + indices.len() as u32;
-        crate::host_component::declare_host_component(
-            index,
-            name,
-            crate::host_component::HostComponentOptions {
-                native_surface: true,
-                ..Default::default()
-            },
-        );
-        indices.insert(name.to_string(), index as i32);
+        create
+    }
+
+    pub(crate) fn insert(tag: i32, parent: i32) -> MountOp {
+        let mut insert = op(MountKind::Insert);
+        insert.tag = tag;
+        insert.parent_tag = parent;
+        insert
     }
 
     /// Builds a store whose surface root is a real window root, and returns
     /// both the store and that root.
-    fn store_with_layout_owner(
+    pub(crate) fn store_with_layout_owner(
         cx: &mut TestAppContext,
         layout_event_owner: LayoutEventOwner,
     ) -> (gpui::Entity<ViewStore>, gpui::Entity<SurfaceRootView>) {
@@ -1701,14 +1697,18 @@ mod test_app_context_tests {
         (store, root)
     }
 
-    fn store_with_root(
+    pub(crate) fn store_with_root(
         cx: &mut TestAppContext,
     ) -> (gpui::Entity<ViewStore>, gpui::Entity<SurfaceRootView>) {
         store_with_layout_owner(cx, LayoutEventOwner::ShadowTree)
     }
 
     /// Applies a batch of `(kind, tag, parent)` triples.
-    fn apply(cx: &mut TestAppContext, store: &gpui::Entity<ViewStore>, ops: Vec<MountOp>) {
+    pub(crate) fn apply(
+        cx: &mut TestAppContext,
+        store: &gpui::Entity<ViewStore>,
+        ops: Vec<MountOp>,
+    ) {
         store.update(cx, |store, cx| {
             store.apply_batch(
                 MountBatch {
@@ -1721,21 +1721,90 @@ mod test_app_context_tests {
         });
     }
 
-    fn create(tag: i32, component: &'static str) -> MountOp {
-        let mut create = op(MountKind::Create);
-        create.tag = tag;
-        create.component = component.into();
-        if let Some(index) = native_indices().lock().unwrap().get(component) {
-            create.host_index = *index;
-        }
-        create
+    pub(crate) fn draw(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) {
+        cx.update_window(window, |_, window, app| window.draw(app).clear(app))
+            .unwrap();
     }
 
-    fn insert(tag: i32, parent: i32) -> MountOp {
-        let mut insert = op(MountKind::Insert);
-        insert.tag = tag;
-        insert.parent_tag = parent;
-        insert
+    /// The window the user is working in: GPUI reports focus changes only
+    /// from an active window.
+    pub(crate) fn activate(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) {
+        cx.update_window(window, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    pub(crate) fn focus_node(
+        cx: &mut TestAppContext,
+        store: &gpui::Entity<ViewStore>,
+        window: gpui::AnyWindowHandle,
+        tag: i32,
+    ) {
+        let node = cx.read_entity(store, |store, _| store.nodes[&tag].clone());
+        cx.update_window(window, |_, window, app| {
+            let handle = node
+                .read(app)
+                .focus_handle
+                .clone()
+                .expect("node has a handle");
+            window.focus(&handle, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, store, window), Some(tag));
+    }
+
+    /// The tag of the node that has keyboard focus, if any.
+    pub(crate) fn focused_tag(
+        cx: &mut TestAppContext,
+        store: &gpui::Entity<ViewStore>,
+        window: gpui::AnyWindowHandle,
+    ) -> Option<i32> {
+        let store = store.clone();
+        cx.update_window(window, |_, window, app| {
+            let focused = window.focused(app)?;
+            store
+                .read(app)
+                .nodes
+                .iter()
+                .find(|(_, node)| node.read(app).focus_handle.as_ref() == Some(&focused))
+                .map(|(tag, _)| *tag)
+        })
+        .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod test_app_context_tests {
+    use super::test_support::{
+        activate, apply, create, draw, focus_node, focused_tag, insert, native_indices, op,
+        store_with_layout_owner, store_with_root,
+    };
+    use super::{
+        LayoutEventOwner, OverlayHost, StoreGlobal, SurfaceKind, SurfaceRootView, ViewStore,
+    };
+    use crate::{frame::FrameHook, host::Host};
+    use gpui::{px, AppContext, TestAppContext};
+    use rn_gpui_sys::ffi::{MountBatch, MountKind, MountOp, RectF};
+
+    /// Declares a host component whose content the OS composites, for the
+    /// counter tests below. Declared once per name at a fresh index; an op for it
+    /// carries that index, as a real one does.
+    fn register_native_component(name: &str) {
+        let mut indices = native_indices().lock().unwrap();
+        if indices.contains_key(name) {
+            return;
+        }
+        let index = 1000 + indices.len() as u32;
+        crate::host_component::declare_host_component(
+            index,
+            name,
+            crate::host_component::HostComponentOptions {
+                native_surface: true,
+                ..Default::default()
+            },
+        );
+        indices.insert(name.to_string(), index as i32);
     }
 
     fn remove(tag: i32, parent: i32) -> MountOp {
@@ -2921,39 +2990,6 @@ mod test_app_context_tests {
         node
     }
 
-    fn draw(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) {
-        cx.update_window(window, |_, window, app| window.draw(app).clear(app))
-            .unwrap();
-    }
-
-    /// The window the user is working in: GPUI reports focus changes only
-    /// from an active window.
-    fn activate(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) {
-        cx.update_window(window, |_, window, _| window.activate_window())
-            .unwrap();
-        cx.run_until_parked();
-    }
-
-    fn focus_node(
-        cx: &mut TestAppContext,
-        store: &gpui::Entity<ViewStore>,
-        window: gpui::AnyWindowHandle,
-        tag: i32,
-    ) {
-        let node = cx.read_entity(store, |store, _| store.nodes[&tag].clone());
-        cx.update_window(window, |_, window, app| {
-            let handle = node
-                .read(app)
-                .focus_handle
-                .clone()
-                .expect("node has a handle");
-            window.focus(&handle, app);
-        })
-        .unwrap();
-        draw(cx, window);
-        assert_eq!(focused_tag(cx, store, window), Some(tag));
-    }
-
     /// Mounts a focusable `outer` (tag 1) holding a focusable `inner` (tag 2),
     /// focuses `inner`, and returns the store with its window.
     fn focused_inner(cx: &mut TestAppContext) -> (gpui::Entity<ViewStore>, gpui::AnyWindowHandle) {
@@ -2973,25 +3009,6 @@ mod test_app_context_tests {
         draw(cx, window);
         focus_node(cx, &store, window, 2);
         (store, window)
-    }
-
-    /// The tag of the node that has keyboard focus, if any.
-    fn focused_tag(
-        cx: &mut TestAppContext,
-        store: &gpui::Entity<ViewStore>,
-        window: gpui::AnyWindowHandle,
-    ) -> Option<i32> {
-        let store = store.clone();
-        cx.update_window(window, |_, window, app| {
-            let focused = window.focused(app)?;
-            store
-                .read(app)
-                .nodes
-                .iter()
-                .find(|(_, node)| node.read(app).focus_handle.as_ref() == Some(&focused))
-                .map(|(tag, _)| *tag)
-        })
-        .unwrap()
     }
 
     fn press_key(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, key: &'static str) {
