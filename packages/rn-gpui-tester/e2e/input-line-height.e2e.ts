@@ -48,3 +48,14 @@ test.each([13, 15, 16, 20])(
     expect(await height(`line-explicit-${size}`)).toBe(size * 2);
   },
 );
+
+test('a multiline input takes the height of its text as soon as the text changes', async () => {
+  const input = app.getByTestId('line-multiline');
+  const oneRow = await height('line-multiline');
+  await input.type('one');
+  expect(await height('line-multiline')).toBe(oneRow);
+  await input.press('enter');
+  expect(await height('line-multiline')).toBe(oneRow * 2);
+  await input.press('backspace');
+  expect(await height('line-multiline')).toBe(oneRow);
+});

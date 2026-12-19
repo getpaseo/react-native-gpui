@@ -540,62 +540,148 @@ fn font_of(fragment: &TextFragmentFlat) -> Font {
     font
 }
 
-/// Measure the insertion point with the same font shaping GPUI uses to paint
-/// the input text, so proportional fonts and Unicode land the caret correctly.
-pub(crate) fn input_caret_x(
-    text_system: &gpui::WindowTextSystem,
-    paragraph: &ParagraphFlat,
-    line: &str,
-    byte_index: usize,
-) -> f32 {
-    if line.is_empty() {
-        return 0.0;
-    }
-    let Some(fragment) = paragraph.fragments.first() else {
-        return 0.0;
-    };
-    let font = font_of(fragment);
-    let text = SharedString::from(line.to_owned());
-    let run = TextRun {
-        len: text.len(),
-        font,
-        color: crate::style::color(fragment.color),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    f32::from(
-        text_system
-            .shape_line(text, px(font_size_of(fragment.font_size)), &[run], None)
-            .x_for_index(byte_index.min(line.len())),
-    )
+/// One visual row of a shaped text: a hard line, or a wrapped piece of one.
+/// `start..end` are byte offsets into the whole text. A wrapped row ends where
+/// the next begins; a hard line's last row (`ends_line`) ends before its newline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TextRow {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) top: f32,
+    pub(crate) height: f32,
+    pub(crate) ends_line: bool,
+    line: usize,
+    /// The byte offset in the whole text where this row's hard line starts.
+    line_start: usize,
 }
 
-pub(crate) fn input_index_for_x(
-    text_system: &gpui::WindowTextSystem,
-    paragraph: &ParagraphFlat,
-    line: &str,
-    x: f32,
-) -> usize {
-    if line.is_empty() {
-        return 0;
+/// A caret place: a byte offset, plus which side of a soft wrap it sits on.
+/// An offset where one row wraps into the next is the end of the first and the
+/// start of the second; `upstream` picks the first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CaretPlace {
+    pub(crate) offset: usize,
+    pub(crate) upstream: bool,
+}
+
+/// The rows of a shaped text and where every byte offset sits in them. Hit
+/// testing, the caret, selection rectangles, vertical movement and the scroll
+/// extent of a text input all read this, so they cannot disagree about where a
+/// wrapped line breaks.
+pub(crate) struct TextGeometry {
+    shaped: Arc<ShapedParagraph>,
+    rows: Vec<TextRow>,
+}
+
+impl TextGeometry {
+    /// Shapes `paragraph` into `width`; a width of zero or less does not wrap.
+    /// Text with no lines still has one empty row, `empty_row_height` tall.
+    pub(crate) fn shape(
+        paragraph: &ParagraphFlat,
+        width: f32,
+        empty_row_height: f32,
+    ) -> Option<Self> {
+        let shaped = TEXT_SERVICE.get()?.shape(paragraph, width);
+        let mut rows = Vec::with_capacity(shaped.visual_lines.max(1));
+        let mut line_start = 0usize;
+        let mut top = 0.0f32;
+        for (line_index, (line, height)) in
+            shaped.lines.iter().zip(&shaped.line_heights).enumerate()
+        {
+            let layout = &line.unwrapped_layout;
+            let wraps = line
+                .wrap_boundaries
+                .iter()
+                .map(|boundary| layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index);
+            let ends = wraps.chain([line.len()]).collect::<Vec<_>>();
+            let mut start = 0usize;
+            for (position, end) in ends.iter().copied().enumerate() {
+                rows.push(TextRow {
+                    start: line_start + start,
+                    end: line_start + end,
+                    top,
+                    height: *height,
+                    ends_line: position + 1 == ends.len(),
+                    line: line_index,
+                    line_start,
+                });
+                top += height;
+                start = end;
+            }
+            line_start += line.len() + 1;
+        }
+        if rows.is_empty() {
+            rows.push(TextRow {
+                start: 0,
+                end: 0,
+                top: 0.0,
+                height: empty_row_height,
+                ends_line: true,
+                line: 0,
+                line_start: 0,
+            });
+        }
+        Some(Self { shaped, rows })
     }
-    let Some(fragment) = paragraph.fragments.first() else {
-        return 0;
-    };
-    let font = font_of(fragment);
-    let text = SharedString::from(line.to_owned());
-    let run = TextRun {
-        len: text.len(),
-        font,
-        color: crate::style::color(fragment.color),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    text_system
-        .shape_line(text, px(font_size_of(fragment.font_size)), &[run], None)
-        .closest_index_for_x(px(x.max(0.0)))
+
+    pub(crate) fn rows(&self) -> &[TextRow] {
+        &self.rows
+    }
+
+    /// The bottom of the last row.
+    pub(crate) fn height(&self) -> f32 {
+        self.rows.last().map_or(0.0, |row| row.top + row.height)
+    }
+
+    /// The row holding `place`.
+    pub(crate) fn row_of(&self, place: CaretPlace) -> usize {
+        let mut found = 0;
+        for (index, row) in self.rows.iter().enumerate() {
+            if place.offset >= row.start && place.offset <= row.end {
+                found = index;
+                if place.upstream {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// The row a vertical position falls in; above the first is the first, below
+    /// the last is the last.
+    pub(crate) fn row_at_y(&self, y: f32) -> usize {
+        self.rows
+            .iter()
+            .rposition(|row| row.top <= y)
+            .unwrap_or_default()
+    }
+
+    /// How far right of its row's left edge `offset` sits.
+    pub(crate) fn x_in_row(&self, row: usize, offset: usize) -> f32 {
+        let row = self.rows[row];
+        let Some(line) = self.shaped.lines.get(row.line) else {
+            return 0.0;
+        };
+        let layout = &line.unwrapped_layout;
+        let local = offset.clamp(row.start, row.end) - row.line_start;
+        f32::from(layout.x_for_index(local) - layout.x_for_index(row.start - row.line_start))
+    }
+
+    /// The place in `row` closest to `x`, measured from the row's left edge.
+    pub(crate) fn place_at_x(&self, row: usize, x: f32) -> CaretPlace {
+        let row = self.rows[row];
+        let Some(line) = self.shaped.lines.get(row.line) else {
+            return CaretPlace::default();
+        };
+        let layout = &line.unwrapped_layout;
+        let origin = layout.x_for_index(row.start - row.line_start);
+        let local = layout.closest_index_for_x(origin + px(x.max(0.0)));
+        let offset = (row.line_start + local).clamp(row.start, row.end);
+        CaretPlace {
+            offset,
+            upstream: !row.ends_line && offset == row.end,
+        }
+    }
 }
 
 fn make_runs(paragraph: &ParagraphFlat) -> (String, Vec<TextRun>) {

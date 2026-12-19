@@ -1581,6 +1581,7 @@ impl RNNodeView {
 
     pub fn update_from_op(&mut self, op: &MountOp, app: Option<&mut gpui::App>) {
         let extension_props = crate::extensions::parse_extension_props(&op.extension_props_json);
+        let previous_size = (self.frame.w, self.frame.h);
         self.frame =
             if crate::extensions::component_portal(&op.component, &extension_props).is_some() {
                 rn_gpui_sys::ffi::RectF {
@@ -1609,6 +1610,11 @@ impl RNNodeView {
         }
         if !op.props_changed && op.layout_patch & 15 != 0 {
             self.patch_layout_view(op);
+        }
+        // An input that grows to fit its text is laid out after the edit that
+        // scrolled it, so its offset can be past the end of the taller content.
+        if self.component == "TextInput" && previous_size != (self.frame.w, self.frame.h) {
+            crate::builtins::textinput::input::keep_caret_visible(self);
         }
         if op.layout_patch & 16 != 0 {
             if let Some(paragraph) = self.paragraph.as_mut() {
@@ -4471,7 +4477,6 @@ impl Render for RNNodeView {
                     &scaled_paragraph,
                     (scale_x, scale_y),
                     frame,
-                    window,
                 );
             } else {
                 let prepared = self.prepared_paragraph.as_ref().filter(|_| {
@@ -4771,7 +4776,7 @@ impl Render for RNNodeView {
             }
             if self.component == "TextInput" && !self.input().multiline {
                 element = element.on_scroll(cx.listener(
-                    |this, event: &gpui::ScrollEvent, window, cx| {
+                    |this, event: &gpui::ScrollEvent, _window, cx| {
                         let delta = match &event.delta {
                             gpui::ScrollDelta::Pixels(delta) => {
                                 let x = f32::from(delta.x);
@@ -4793,19 +4798,7 @@ impl Render for RNNodeView {
                             - this.view.content_insets.left
                             - this.view.content_insets.right)
                             .max(0.0);
-                        let natural_width = this
-                            .paragraph
-                            .as_ref()
-                            .map(|paragraph| {
-                                let line = this.input().text.split('\n').next().unwrap_or_default();
-                                crate::text::input_caret_x(
-                                    window.text_system(),
-                                    paragraph,
-                                    line,
-                                    line.len(),
-                                )
-                            })
-                            .unwrap_or(0.0);
+                        let natural_width = crate::builtins::textinput::input::natural_width(this);
                         let max_offset = (natural_width - viewport).max(0.0);
                         let next = (this.input().scroll_x - delta).clamp(0.0, max_offset);
                         if (next - this.input().scroll_x).abs() > f32::EPSILON {
@@ -5834,17 +5827,12 @@ impl RNNodeView {
                     }
                     if is_text_input {
                         node.update(cx, |this, cx| {
-                            if event.click_count >= 2 {
-                                crate::builtins::textinput::input::select_all(this, window, cx);
-                            } else {
-                                crate::builtins::textinput::input::select_at_point(
-                                    this,
-                                    event.position,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            }
+                            let select = match event.click_count {
+                                0 | 1 => crate::builtins::textinput::input::begin_selection,
+                                2 => crate::builtins::textinput::input::select_word_at_point,
+                                _ => crate::builtins::textinput::input::select_paragraph_at_point,
+                            };
+                            select(this, event.position, window, cx);
                         });
                     }
                     crate::events::send(
@@ -5920,12 +5908,10 @@ impl RNNodeView {
                     let Some(node) = move_node.upgrade() else {
                         return;
                     };
-                    let (hit_target, selecting, selecting_text) = {
+                    let (hit_target, selecting_text) = {
                         let this = node.read(cx);
                         (
                             crate::events::target(cx, this),
-                            this.component == "TextInput"
-                                && this.input().selection_anchor.is_some(),
                             this.text_selection_anchor.is_some(),
                         )
                     };
@@ -5949,17 +5935,6 @@ impl RNNodeView {
                         if selecting_text {
                             node.update(cx, |this, cx| {
                                 crate::builtins::text_select::extend(this, event.position, cx);
-                            });
-                        }
-                        if selecting {
-                            node.update(cx, |this, cx| {
-                                crate::builtins::textinput::input::select_at_point(
-                                    this,
-                                    event.position,
-                                    true,
-                                    window,
-                                    cx,
-                                );
                             });
                         }
                         // RN keeps the touch target fixed from mouse-down to
