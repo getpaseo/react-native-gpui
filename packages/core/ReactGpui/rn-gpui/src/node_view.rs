@@ -5908,13 +5908,7 @@ impl RNNodeView {
                     let Some(node) = move_node.upgrade() else {
                         return;
                     };
-                    let (hit_target, selecting_text) = {
-                        let this = node.read(cx);
-                        (
-                            crate::events::target(cx, this),
-                            this.text_selection_anchor.is_some(),
-                        )
-                    };
+                    let hit_target = crate::events::target(cx, node.read(cx));
                     if crate::drag_drop::tracking() {
                         crate::drag_drop::moved(
                             window,
@@ -5932,11 +5926,6 @@ impl RNNodeView {
                         return;
                     }
                     if event.pressed_button.is_some() {
-                        if selecting_text {
-                            node.update(cx, |this, cx| {
-                                crate::builtins::text_select::extend(this, event.position, cx);
-                            });
-                        }
                         // RN keeps the touch target fixed from mouse-down to
                         // release, including when the pointer leaves the view.
                         crate::events::move_pressed(
@@ -7199,13 +7188,10 @@ fn handle_drag_region_press(window: &impl DragRegionWindow, click_count: usize, 
 #[cfg(test)]
 mod drag_region_tests {
     use super::{handle_drag_region_press, DragRegionWindow, WindowControlRole};
-    use crate::frame::FrameHook;
-    use crate::host::Host;
-    use crate::store::{
-        LayoutEventOwner, OverlayHost, StoreGlobal, SurfaceRootView, ViewStore, APP_SURFACE_ID,
-    };
-    use gpui::{px, AppContext, TestAppContext};
-    use rn_gpui_sys::ffi::{MountBatch, MountKind, MountOp, ParagraphFlat, RectF, ViewPropsFlat};
+    use crate::mount_harness::{apply_ops, op, store_with_root};
+    use crate::store::ViewStore;
+    use gpui::TestAppContext;
+    use rn_gpui_sys::ffi::MountKind;
     use std::cell::RefCell;
 
     struct FakeDragWindow {
@@ -7269,74 +7255,6 @@ mod drag_region_tests {
         let double_linux_fixed = FakeDragWindow::new(false);
         handle_drag_region_press(&double_linux_fixed, 2, true);
         assert!(double_linux_fixed.calls().is_empty());
-    }
-
-    fn op(kind: MountKind, tag: i32, parent_tag: i32, component: &'static str) -> MountOp {
-        MountOp {
-            kind,
-            tag,
-            parent_tag,
-            index: 0,
-            component: component.into(),
-            frame: RectF {
-                x: 0.0,
-                y: 0.0,
-                w: 100.0,
-                h: 36.0,
-            },
-            props_changed: true,
-            view: ViewPropsFlat {
-                opacity: 1.0,
-                ..Default::default()
-            },
-            extension_props_json: String::new(),
-            host_index: -1,
-            host_props_handle: 0,
-            host_emitter_handle: 0,
-            host_changed: 0,
-            host_changed_more: Vec::new(),
-            has_paragraph: false,
-            paragraph: ParagraphFlat::default(),
-            layout_changed: false,
-            layout_patch: 0,
-        }
-    }
-
-    fn apply_ops(cx: &mut TestAppContext, store: &gpui::Entity<ViewStore>, ops: Vec<MountOp>) {
-        store.update(cx, |store, cx| {
-            store.apply_batch(
-                MountBatch {
-                    surface_id: APP_SURFACE_ID,
-                    ops,
-                    ..Default::default()
-                },
-                cx,
-            );
-        });
-    }
-
-    fn store_with_root(cx: &mut TestAppContext) -> gpui::Entity<ViewStore> {
-        crate::builtins::scrollview::register();
-        let overlay_host = cx.new(|_| OverlayHost::new());
-        let window = cx.open_window(gpui::size(px(200.0), px(100.0)), {
-            let overlay_host = overlay_host.clone();
-            move |_, _| SurfaceRootView::new(APP_SURFACE_ID).with_overlay_host(overlay_host)
-        });
-        let root = window.root(cx).expect("surface root exists");
-        let host = Host::test_stub();
-        let frame_hook = FrameHook::new(host.clone());
-        let store = cx.new(|_| {
-            ViewStore::new(
-                host,
-                window,
-                frame_hook,
-                overlay_host,
-                LayoutEventOwner::ShadowTree,
-            )
-        });
-        cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
-        store.update(cx, |store, _| store.register_root(APP_SURFACE_ID, root));
-        store
     }
 
     fn area_of(
