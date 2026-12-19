@@ -1422,7 +1422,7 @@ pub fn perform_role(cx: &mut App, role: &str) -> DesktopResult {
     Ok(json!({"role": role}))
 }
 
-fn perform_edit(cx: &mut App, kind: &str, handle: Option<gpui::AnyWindowHandle>) {
+pub(crate) fn perform_edit(cx: &mut App, kind: &str, handle: Option<gpui::AnyWindowHandle>) {
     let kind = kind.to_string();
     // Deferred: the action is dispatched from inside a window update, and GPUI
     // forbids re-entering the same window.
@@ -1434,17 +1434,11 @@ fn perform_edit(cx: &mut App, kind: &str, handle: Option<gpui::AnyWindowHandle>)
         let focused =
             focused_text_input(cx, window).filter(|node| node.read(cx).component == "TextInput");
         let Some(node) = focused else {
-            // Selected `Text` takes Copy and Select All when no input is focused.
-            if let Some(selected) = crate::builtins::text_select::active_node(cx) {
-                match kind.as_str() {
-                    "copy" => {
-                        crate::builtins::text_select::copy_active(cx);
-                    }
-                    "selectAll" => selected.update(cx, |node, cx| {
-                        crate::builtins::text_select::select_all(node, cx)
-                    }),
-                    _ => {}
-                }
+            // Whatever holds the text selection takes the command when no input
+            // is focused.
+            if crate::extensions::input::EditCommand::from_kind(&kind)
+                .is_some_and(|command| crate::builtins::text_select::edit_active(command, cx))
+            {
                 return;
             }
             if debug {

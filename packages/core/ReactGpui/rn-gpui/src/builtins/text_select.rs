@@ -77,23 +77,52 @@ fn line_range(text: &str, index: usize) -> Range<usize> {
 }
 
 fn claim(node: &mut RNNodeView, cx: &mut Context<RNNodeView>) {
-    let tag = node.tag;
+    claim_tag(node.tag, cx);
+}
+
+/// Makes `tag` the node holding the selection. The previous holder, a `Text` or
+/// a component, drops its selection once the current update is over.
+pub(crate) fn claim_tag(tag: i32, cx: &mut gpui::App) {
     let previous = cx
         .try_global::<ActiveSelection>()
         .and_then(|active| active.0)
         .filter(|previous| *previous != tag);
     cx.set_global(ActiveSelection(Some(tag)));
-    if let (Some(previous), Some(store)) = (previous, store_from(cx)) {
-        if let Some(entity) = store.read(cx).nodes.get(&previous).cloned() {
-            cx.defer(move |cx| {
-                entity.update(cx, |node, cx| {
-                    node.text_selection = 0..0;
-                    node.text_selection_anchor = None;
-                    cx.notify();
-                });
-            });
-        }
+    if let Some(previous) = previous {
+        cx.defer(move |cx| drop_selection(previous, cx));
     }
+}
+
+/// Stops `tag` holding the selection, if it does, without telling it.
+pub(crate) fn release(tag: i32, cx: &mut gpui::App) {
+    if cx
+        .try_global::<ActiveSelection>()
+        .is_some_and(|active| active.0 == Some(tag))
+    {
+        cx.set_global(ActiveSelection(None));
+    }
+}
+
+/// Empties what the node holds selected and repaints it. A component renderer
+/// is told first, outside the node's own update, so it can reach the node.
+fn drop_selection(tag: i32, cx: &mut gpui::App) {
+    let Some(entity) = store_from(cx).and_then(|store| store.read(cx).nodes.get(&tag).cloned())
+    else {
+        return;
+    };
+    let hosted = {
+        let node = entity.read(cx);
+        crate::extensions::component_renderer(&node.component)
+            .map(|renderer| (node.renderer_node(&*renderer, cx), renderer))
+    };
+    if let Some((component, renderer)) = hosted {
+        renderer.clear_selection(&component, cx);
+    }
+    entity.update(cx, |node, cx| {
+        node.text_selection = 0..0;
+        node.text_selection_anchor = None;
+        cx.notify();
+    });
 }
 
 /// A press on selectable text: a caret for one click, a word for two, a line
@@ -210,16 +239,50 @@ pub(crate) fn clear_active(cx: &mut gpui::App) {
         return;
     };
     cx.set_global(ActiveSelection(None));
-    let Some(store) = store_from(cx) else {
-        return;
-    };
-    if let Some(entity) = store.read(cx).nodes.get(&tag).cloned() {
-        entity.update(cx, |node, cx| {
-            node.text_selection = 0..0;
-            node.text_selection_anchor = None;
-            cx.notify();
-        });
+    drop_selection(tag, cx);
+}
+
+/// A press on a node that is not selectable text drops the selection, unless
+/// the node holds it: that press is the holder's own to handle.
+pub(crate) fn clear_for_press_on(tag: i32, cx: &mut gpui::App) {
+    let held_by_pressed = cx
+        .try_global::<ActiveSelection>()
+        .is_some_and(|active| active.0 == Some(tag));
+    if !held_by_pressed {
+        clear_active(cx);
     }
+}
+
+/// Runs an Edit command on the node holding the selection, returning whether
+/// there is one. A component renderer takes any command; a `Text` takes Copy and
+/// Select All.
+pub(crate) fn edit_active(
+    command: crate::extensions::input::EditCommand,
+    cx: &mut gpui::App,
+) -> bool {
+    use crate::extensions::input::EditCommand;
+    let Some(entity) = active_node(cx) else {
+        return false;
+    };
+    let hosted = {
+        let node = entity.read(cx);
+        crate::extensions::component_renderer(&node.component)
+            .map(|renderer| (node.renderer_node(&*renderer, cx), renderer))
+    };
+    if let Some((component, renderer)) = hosted {
+        if renderer.on_edit_command(&component, command, cx) {
+            entity.update(cx, |_, cx| cx.notify());
+        }
+        return true;
+    }
+    match command {
+        EditCommand::Copy => {
+            copy_active(cx);
+        }
+        EditCommand::SelectAll => entity.update(cx, select_all),
+        _ => {}
+    }
+    true
 }
 
 /// The node holding the selection, for the menu's Copy and Select All.
@@ -317,7 +380,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod drag_tests {
+mod mounted_tests {
     use crate::mount_harness::{apply_ops, op, store_with_root};
     use crate::store::ViewStore;
     use gpui::{point, px, MouseButton, PlatformInput, TestAppContext};
@@ -401,6 +464,18 @@ mod drag_tests {
                 cx,
                 PlatformInput::MouseDown(gpui::MouseDownEvent {
                     button: MouseButton::Left,
+                    position: point(px(x), px(y)),
+                    click_count: 1,
+                    ..Default::default()
+                }),
+            );
+        }
+
+        fn right_press(&self, cx: &mut TestAppContext, x: f32, y: f32) {
+            self.send(
+                cx,
+                PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: MouseButton::Right,
                     position: point(px(x), px(y)),
                     click_count: 1,
                     ..Default::default()
@@ -508,5 +583,256 @@ mod drag_tests {
         let released = selection(cx, &store);
         mouse.hover_to(cx, 120.0, 20.0);
         assert_eq!(selection(cx, &store), released);
+    }
+    use crate::desktop::context_menu::{
+        fake_dismiss, fake_select, ContextMenuPresenterGlobal, FakeContextMenu,
+        FakeContextMenuGlobal,
+    };
+    use crate::events::Button;
+    use crate::extensions::input::{
+        ButtonSet, ContextMenuItem, ContextMenuTrigger, EditCommand, InputContext, InputSpec,
+        MouseEvent, Propagation,
+    };
+    use crate::extensions::{ComponentNode, ComponentRenderer};
+    use std::sync::{Arc, Mutex};
+
+    const WIDGET_TAG: i32 = 4;
+    const OTHER_WIDGET_TAG: i32 = 5;
+    const WIDGET_TEXT: &str = "text of the widget";
+
+    /// A component that holds the selection when pressed, and records what the
+    /// window asks of it.
+    struct SelectableWidget {
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ComponentRenderer for SelectableWidget {
+        fn render(
+            &self,
+            _node: &ComponentNode,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::App,
+        ) -> Option<gpui::AnyElement> {
+            None
+        }
+
+        fn input(&self, _node: &ComponentNode) -> InputSpec {
+            InputSpec {
+                mouse_buttons: ButtonSet::one(Button::Left),
+                context_menu: true,
+                ..InputSpec::default()
+            }
+        }
+
+        fn claims_press(&self, _node: &ComponentNode) -> bool {
+            true
+        }
+
+        fn on_mouse_down(
+            &self,
+            node: &ComponentNode,
+            _event: &MouseEvent,
+            cx: &mut InputContext<'_>,
+        ) -> Propagation {
+            self.log.lock().unwrap().push(format!("down {}", node.tag));
+            cx.claim_selection();
+            Propagation::Continue
+        }
+
+        fn on_context_menu(
+            &self,
+            _node: &ComponentNode,
+            event: &ContextMenuTrigger,
+            cx: &mut InputContext<'_>,
+        ) -> Propagation {
+            let log = self.log.clone();
+            cx.show_menu(
+                vec![
+                    ContextMenuItem::new("copy", "Copy"),
+                    ContextMenuItem::new("all", "Select All").disabled(),
+                ],
+                event.position,
+                move |id, _cx| log.lock().unwrap().push(format!("chose {id}")),
+            );
+            Propagation::Stop
+        }
+
+        fn clear_selection(&self, node: &ComponentNode, _cx: &mut gpui::App) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("cleared {}", node.tag));
+        }
+
+        fn on_edit_command(
+            &self,
+            node: &ComponentNode,
+            command: EditCommand,
+            cx: &mut gpui::App,
+        ) -> bool {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{command:?} {}", node.tag));
+            match command {
+                EditCommand::Copy => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(WIDGET_TEXT.into()));
+                    false
+                }
+                EditCommand::SelectAll => true,
+                _ => false,
+            }
+        }
+    }
+
+    /// The paragraph and two widgets under the surface root, with the fake menu
+    /// presenter installed.
+    fn with_widgets(
+        cx: &mut TestAppContext,
+        component: &'static str,
+    ) -> (gpui::Entity<ViewStore>, Arc<Mutex<Vec<String>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        crate::extensions::register_component_renderer(
+            component,
+            Arc::new(SelectableWidget { log: log.clone() }),
+        );
+        let store = store_with_root(cx);
+        let widget = |tag: i32, x: f32, w: f32| {
+            let mut create = op(MountKind::Create, tag, -1, component);
+            create.frame = RectF {
+                x,
+                y: 60.0,
+                w,
+                h: 30.0,
+            };
+            vec![create, op(MountKind::Insert, tag, 1, component)]
+        };
+        let mut ops = container(1, -1, "View");
+        ops.extend(paragraph(TEXT_TAG, 1));
+        ops.extend(widget(WIDGET_TAG, 10.0, 120.0));
+        ops.extend(widget(OTHER_WIDGET_TAG, 140.0, 40.0));
+        apply_ops(cx, &store, ops);
+        cx.update(|app| {
+            let fake = std::rc::Rc::new(FakeContextMenu::new());
+            app.set_global(FakeContextMenuGlobal(fake.clone()));
+            app.set_global(ContextMenuPresenterGlobal(fake));
+        });
+        (store, log)
+    }
+
+    fn log_of(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    fn holder(cx: &mut TestAppContext) -> Option<i32> {
+        cx.update(|app| app.try_global::<super::ActiveSelection>().and_then(|a| a.0))
+    }
+
+    #[gpui::test]
+    fn a_component_claiming_the_selection_clears_the_text_that_held_it(cx: &mut TestAppContext) {
+        let (store, log) = with_widgets(cx, "ClaimingWidget");
+        let mouse = Mouse::new(cx, &store);
+        mouse.press(cx, 11.0, 20.0);
+        mouse.drag_to(cx, 90.0, 20.0);
+        mouse.release(cx, 90.0, 20.0);
+        assert!(!selection(cx, &store).is_empty());
+
+        mouse.press(cx, 20.0, 70.0);
+        cx.run_until_parked();
+        assert_eq!(selection(cx, &store), 0..0);
+        assert_eq!(holder(cx), Some(WIDGET_TAG));
+        assert_eq!(log_of(&log), vec![format!("down {WIDGET_TAG}")]);
+    }
+
+    #[gpui::test]
+    fn a_press_elsewhere_clears_the_selection_a_component_holds(cx: &mut TestAppContext) {
+        let (store, log) = with_widgets(cx, "ClearedWidget");
+        let mouse = Mouse::new(cx, &store);
+
+        // A press on the holder is its own to handle.
+        mouse.press(cx, 20.0, 70.0);
+        mouse.release(cx, 20.0, 70.0);
+        mouse.press(cx, 25.0, 70.0);
+        cx.run_until_parked();
+        assert_eq!(holder(cx), Some(WIDGET_TAG));
+        assert!(!log_of(&log)
+            .iter()
+            .any(|entry| entry.starts_with("cleared")));
+
+        // Selectable text takes the selection.
+        mouse.press(cx, 11.0, 20.0);
+        cx.run_until_parked();
+        assert_eq!(holder(cx), Some(TEXT_TAG));
+        assert_eq!(
+            log_of(&log).last().unwrap(),
+            &format!("cleared {WIDGET_TAG}")
+        );
+
+        // Another component takes it from the first, which is told.
+        mouse.press(cx, 20.0, 70.0);
+        mouse.press(cx, 150.0, 70.0);
+        cx.run_until_parked();
+        assert_eq!(holder(cx), Some(OTHER_WIDGET_TAG));
+        assert_eq!(
+            log_of(&log).last().unwrap(),
+            &format!("cleared {WIDGET_TAG}")
+        );
+
+        // A view that is not selectable text drops it.
+        mouse.press(cx, 190.0, 95.0);
+        cx.run_until_parked();
+        assert_eq!(holder(cx), None);
+        assert_eq!(
+            log_of(&log).last().unwrap(),
+            &format!("cleared {OTHER_WIDGET_TAG}")
+        );
+    }
+
+    #[gpui::test]
+    fn the_edit_menu_reaches_the_component_holding_the_selection(cx: &mut TestAppContext) {
+        let (store, log) = with_widgets(cx, "EditedWidget");
+        let mouse = Mouse::new(cx, &store);
+        let window = store.read_with(cx, |store, _| store.window);
+        mouse.press(cx, 20.0, 70.0);
+
+        cx.update(|app| crate::desktop::app_menu::perform_edit(app, "copy", Some(window)));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(WIDGET_TEXT.to_string())
+        );
+        cx.update(|app| crate::desktop::app_menu::perform_edit(app, "selectAll", Some(window)));
+        assert_eq!(
+            log_of(&log),
+            vec![
+                format!("down {WIDGET_TAG}"),
+                format!("Copy {WIDGET_TAG}"),
+                format!("SelectAll {WIDGET_TAG}"),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_menu_a_component_shows_answers_with_the_chosen_item(cx: &mut TestAppContext) {
+        let (store, log) = with_widgets(cx, "MenuWidget");
+        let mouse = Mouse::new(cx, &store);
+
+        mouse.right_press(cx, 30.0, 70.0);
+        cx.run_until_parked();
+        let shown = cx.update(|app| crate::desktop::context_menu::fake_model(app).unwrap());
+        assert_eq!(shown["x"], 30.0);
+        assert_eq!(shown["y"], 70.0);
+        assert_eq!(shown["items"][0]["id"], "copy");
+        assert_eq!(shown["items"][1]["enabled"], false);
+        assert!(log_of(&log).is_empty());
+
+        assert!(cx.update(|app| fake_select(app, "copy")));
+        cx.run_until_parked();
+        assert_eq!(log_of(&log), vec!["chose copy".to_string()]);
+
+        mouse.right_press(cx, 40.0, 70.0);
+        cx.run_until_parked();
+        assert!(cx.update(|app| fake_dismiss(app)));
+        cx.run_until_parked();
+        assert_eq!(log_of(&log), vec!["chose copy".to_string()]);
     }
 }

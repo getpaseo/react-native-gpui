@@ -778,6 +778,22 @@ pub trait ComponentRenderer: Send + Sync + 'static {
         input::Propagation::Continue
     }
 
+    /// Another press or selection took the text selection this component held
+    /// through `InputContext::claim_selection`. The node repaints afterwards.
+    fn clear_selection(&self, _node: &ComponentNode, _cx: &mut App) {}
+
+    /// An Edit command arrived while this component holds the text selection.
+    /// Returning true means it changed what the node shows, and the node
+    /// repaints.
+    fn on_edit_command(
+        &self,
+        _node: &ComponentNode,
+        _command: input::EditCommand,
+        _cx: &mut App,
+    ) -> bool {
+        false
+    }
+
     /// Marks this node's box as a title-bar area. `desktopDragRegion` does the
     /// same for a `View`; a caption button is a component rather than a prop, so
     /// this hook is the only way to claim one.
