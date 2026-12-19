@@ -288,6 +288,12 @@ export const screens = [
     fixture: 'MenuUnderPointerFixture',
   },
   {
+    id: 'measure-while-scrolling',
+    title: 'Measure a row while its ScrollView scrolls',
+    group: 'Views',
+    fixture: 'MeasureWhileScrollingFixture',
+  },
+  {
     id: 'hover-rows',
     title: 'Hover rows in a ScrollView',
     group: 'Views',

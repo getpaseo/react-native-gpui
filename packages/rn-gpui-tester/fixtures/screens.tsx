@@ -356,6 +356,11 @@ export const renderScreen: Record<
       require('./components/MenuUnderPointerFixture').default,
       props,
     ),
+  'measure-while-scrolling': props =>
+    React.createElement(
+      require('./components/MeasureWhileScrollingFixture').default,
+      props,
+    ),
   'hover-rows': props =>
     React.createElement(
       require('./components/HoverRowsFixture').default,
