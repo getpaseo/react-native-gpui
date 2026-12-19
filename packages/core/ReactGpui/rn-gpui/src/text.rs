@@ -1897,10 +1897,11 @@ mod rich_text_tests {
         }
     }
 
-    #[cfg(feature = "visual-capture")]
+    // gpui has no `render_to_image` on Windows; the image comes back blank.
+    #[cfg(all(feature = "visual-capture", not(windows)))]
     struct Page(std::sync::Arc<super::ShapedParagraph>);
 
-    #[cfg(feature = "visual-capture")]
+    #[cfg(all(feature = "visual-capture", not(windows)))]
     impl gpui::Render for Page {
         fn render(
             &mut self,
@@ -1923,7 +1924,7 @@ mod rich_text_tests {
 
     /// The painted rows and columns `(left, top, right, bottom)` of `image` whose
     /// pixels `matches`, or `None` when none do.
-    #[cfg(feature = "visual-capture")]
+    #[cfg(all(feature = "visual-capture", not(windows)))]
     fn ink(
         image: &image::RgbaImage,
         matches: impl Fn(&image::Rgba<u8>) -> bool,
@@ -1937,7 +1938,7 @@ mod rich_text_tests {
             })
     }
 
-    #[cfg(feature = "visual-capture")]
+    #[cfg(all(feature = "visual-capture", not(windows)))]
     #[gpui::test]
     fn painted_runs_sit_on_one_baseline_each_at_its_own_size(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
