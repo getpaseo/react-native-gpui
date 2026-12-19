@@ -845,7 +845,9 @@ test('packaging copies Cargo dSYM contents without retaining its build-tree syml
   const release = nodePath.join(crateDir, 'target/release');
   const symbols = nodePath.join(release, 'deps/app-hash.dSYM');
   const dwarf = 'Contents/Resources/DWARF/app';
-  fs.mkdirSync(nodePath.dirname(nodePath.join(symbols, dwarf)), { recursive: true });
+  fs.mkdirSync(nodePath.dirname(nodePath.join(symbols, dwarf)), {
+    recursive: true,
+  });
   fs.writeFileSync(nodePath.join(symbols, dwarf), 'debug symbols');
   const cargoLink = nodePath.join(release, 'app.dSYM');
   fs.symlinkSync('deps/app-hash.dSYM', cargoLink);
@@ -855,7 +857,11 @@ test('packaging copies Cargo dSYM contents without retaining its build-tree syml
   copyDebugSymbols({ crateDir, binaryName: 'app', outDir });
 
   expect(fs.lstatSync(cargoLink).isSymbolicLink()).toBe(true);
-  expect(fs.lstatSync(nodePath.join(outDir, 'app.dSYM')).isSymbolicLink()).toBe(false);
+  expect(fs.lstatSync(nodePath.join(outDir, 'app.dSYM')).isSymbolicLink()).toBe(
+    false,
+  );
   fs.rmSync(release, { recursive: true });
-  expect(fs.readFileSync(nodePath.join(outDir, 'app.dSYM', dwarf), 'utf8')).toBe('debug symbols');
+  expect(
+    fs.readFileSync(nodePath.join(outDir, 'app.dSYM', dwarf), 'utf8'),
+  ).toBe('debug symbols');
 });
