@@ -292,7 +292,15 @@ fn dispatch_right_press(
             // its own; a `View` with the prop dispatches to JS. The hook has to be
             // preferred, or a `ContextMenuView` would both open natively and tell
             // JS about a press it already handled.
-            if !run_component_context_menu(&owner, event.position, false, modifiers, window, cx) {
+            if !run_component_context_menu(
+                &owner,
+                &entity,
+                event.position,
+                false,
+                modifiers,
+                window,
+                cx,
+            ) {
                 dispatch_context_menu(
                     owner.tag,
                     event.position,
@@ -353,16 +361,19 @@ fn inside_extension_component(entity: &gpui::Entity<RNNodeView>, cx: &gpui::App)
 /// `View` with `onContextMenu`, which the caller dispatches to JS instead.
 fn run_component_context_menu(
     owner: &crate::events::ContextMenuOwner,
+    hit: &gpui::Entity<RNNodeView>,
     position: gpui::Point<gpui::Pixels>,
     is_keyboard: bool,
     modifiers: crate::events::ModifierState,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) -> bool {
-    let Some(entity) = owner.entity.clone() else {
-        return false;
+    // The owner is the hit node itself when it carries no entity of its own.
+    let node = match owner.entity.as_ref() {
+        Some(owner) => owner.upgrade(),
+        None => Some(hit.clone()),
     };
-    let Some(node) = entity.upgrade() else {
+    let Some(node) = node else {
         return false;
     };
     let component = node.read(cx).component.clone();
@@ -437,7 +448,15 @@ fn ctrl_click_context_menu(
     let Some(owner) = owner else {
         return false;
     };
-    if !run_component_context_menu(&owner, event.position, false, modifiers, window, cx) {
+    if !run_component_context_menu(
+        &owner,
+        &entity,
+        event.position,
+        false,
+        modifiers,
+        window,
+        cx,
+    ) {
         dispatch_context_menu(
             owner.tag,
             event.position,
@@ -5801,12 +5820,13 @@ impl RNNodeView {
                     if node.read(cx).shares_pointer_with_native(cx) {
                         crate::events::mark_native_press();
                     }
-                    let (target, is_text_input, selectable_text) = {
+                    let (target, is_text_input, selectable_text, tag) = {
                         let this = node.read(cx);
                         (
                             crate::events::target(cx, this),
                             this.component == "TextInput",
                             crate::builtins::text_select::is_selectable(this),
+                            this.tag,
                         )
                     };
                     if selectable_text {
@@ -5819,7 +5839,7 @@ impl RNNodeView {
                             );
                         });
                     } else {
-                        crate::builtins::text_select::clear_active(cx);
+                        crate::builtins::text_select::clear_for_press_on(tag, cx);
                     }
                     let Some(target) = target else {
                         return;

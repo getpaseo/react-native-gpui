@@ -143,6 +143,60 @@ pub struct ContextMenuTrigger {
     pub modifiers: ModifierState,
 }
 
+/// An Edit menu command, or its shortcut, that reaches the component holding
+/// the window's text selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EditCommand {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+impl EditCommand {
+    /// The command a menu role performs, by the name `perform_edit` is given.
+    pub(crate) fn from_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "undo" => Some(Self::Undo),
+            "redo" => Some(Self::Redo),
+            "cut" => Some(Self::Cut),
+            "copy" => Some(Self::Copy),
+            "paste" => Some(Self::Paste),
+            "selectAll" => Some(Self::SelectAll),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of a menu a component shows with `InputContext::show_menu`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ContextMenuItem {
+    /// Handed back to `on_select` when the entry is chosen.
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+}
+
+impl ContextMenuItem {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            enabled: true,
+        }
+    }
+
+    #[must_use]
+    pub fn disabled(mut self) -> Self {
+        self.enabled = false;
+        self
+    }
+}
+
 /// What a hook may do while it runs.
 ///
 /// The fields are private so a hook cannot hold onto the window or the app past
@@ -227,6 +281,71 @@ impl<'a> InputContext<'a> {
                 }));
             }));
         crate::desktop::context_menu::present(self.cx, model, window, (x, y), responder);
+    }
+
+    /// Shows a menu whose choice comes back to Rust, at `position` in the
+    /// window the press arrived in.
+    ///
+    /// It is presented the way `show_context_menu` presents one. `on_select`
+    /// runs on the main thread once the menu has closed, outside any window
+    /// update, with the chosen entry's id. It does not run when the menu is
+    /// dismissed.
+    pub fn show_menu(
+        &mut self,
+        items: Vec<ContextMenuItem>,
+        position: gpui::Point<gpui::Pixels>,
+        on_select: impl FnOnce(&str, &mut App) + 'static,
+    ) {
+        use crate::desktop::menu_model::{MenuItemDef, MenuModel, MenuNode};
+        let model = MenuModel {
+            items: items
+                .into_iter()
+                .map(|item| {
+                    MenuNode::Item(MenuItemDef {
+                        id: item.id,
+                        label: item.label,
+                        accelerator: None,
+                        enabled: item.enabled,
+                        checked: false,
+                        role: None,
+                        icon: None,
+                    })
+                })
+                .collect(),
+        };
+        let (chosen, selection) = futures::channel::oneshot::channel();
+        let mut chosen = Some(chosen);
+        let responder =
+            crate::desktop::context_menu::Responder::callback(Box::new(move |selection| {
+                if let Some(chosen) = chosen.take() {
+                    let _ = chosen.send(selection);
+                }
+            }));
+        // The answer can arrive while the presenter still holds the app, so it
+        // is awaited on a task that runs after the update.
+        self.cx
+            .spawn(async move |cx| {
+                if let Ok(Some(id)) = selection.await {
+                    cx.update(|cx| on_select(&id, cx));
+                }
+            })
+            .detach();
+        let window = self.window.window_handle();
+        let position = (f32::from(position.x), f32::from(position.y));
+        crate::desktop::context_menu::present(self.cx, model, window, position, responder);
+    }
+
+    /// Makes this component the one holding the window's text selection, so the
+    /// Edit menu's Copy and Select All reach its `on_edit_command`. Whatever held
+    /// the selection before, built-in `Text` or another component, loses it.
+    pub fn claim_selection(&mut self) {
+        crate::builtins::text_select::claim_tag(self.node.tag, self.cx);
+    }
+
+    /// Gives up the selection this component holds, for a component that cleared
+    /// it itself. Its `clear_selection` hook is not called for this.
+    pub fn clear_selection(&mut self) {
+        crate::builtins::text_select::release(self.node.tag, self.cx);
     }
 
     /// Stops capture early, on the drag's end.
