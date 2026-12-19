@@ -1581,6 +1581,7 @@ impl RNNodeView {
 
     pub fn update_from_op(&mut self, op: &MountOp, app: Option<&mut gpui::App>) {
         let extension_props = crate::extensions::parse_extension_props(&op.extension_props_json);
+        let previous_size = (self.frame.w, self.frame.h);
         self.frame =
             if crate::extensions::component_portal(&op.component, &extension_props).is_some() {
                 rn_gpui_sys::ffi::RectF {
@@ -1609,6 +1610,11 @@ impl RNNodeView {
         }
         if !op.props_changed && op.layout_patch & 15 != 0 {
             self.patch_layout_view(op);
+        }
+        // An input that grows to fit its text is laid out after the edit that
+        // scrolled it, so its offset can be past the end of the taller content.
+        if self.component == "TextInput" && previous_size != (self.frame.w, self.frame.h) {
+            crate::builtins::textinput::input::keep_caret_visible(self);
         }
         if op.layout_patch & 16 != 0 {
             if let Some(paragraph) = self.paragraph.as_mut() {

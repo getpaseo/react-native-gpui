@@ -5,14 +5,14 @@
 use super::input::input_line_height;
 use crate::node_view::RNNodeView;
 use crate::store::test_support::{
-    activate, apply, create, draw, focus_node, insert, store_with_root,
+    activate, apply, create, draw, focus_node, insert, op, store_with_root,
 };
 use crate::store::ViewStore;
 use gpui::{
     point, px, AnyWindowHandle, AppContext, Bounds, Entity, EntityInputHandler, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, TestAppContext,
 };
-use rn_gpui_sys::ffi::{ParagraphFlat, TextFragmentFlat};
+use rn_gpui_sys::ffi::{MountKind, ParagraphFlat, TextFragmentFlat};
 use std::ops::Range;
 
 const MAC: bool = cfg!(target_os = "macos");
@@ -219,6 +219,23 @@ impl Input {
             .into_iter()
             .map(|(_, name, payload)| (name, payload))
             .collect()
+    }
+
+    fn scroll_y(&self, cx: &mut TestAppContext) -> f32 {
+        cx.read_entity(&self.node, |node, _| node.input().scroll_y)
+    }
+
+    /// React laying the input out at another height, as it does once the text
+    /// it committed needs more or fewer rows.
+    fn resize(&self, cx: &mut TestAppContext, height: f32) {
+        let frame = cx.read_entity(&self.node, |node, _| node.frame);
+        let mut update = op(MountKind::Update);
+        update.tag = 1;
+        update.component = "TextInput".into();
+        update.props_changed = false;
+        update.frame = rn_gpui_sys::ffi::RectF { h: height, ..frame };
+        apply(cx, &self.store, vec![update]);
+        draw(cx, self.window);
     }
 
     fn content_heights(&self, cx: &mut TestAppContext) -> Vec<f64> {
@@ -619,4 +636,28 @@ fn deleting_the_last_wrapped_row_shrinks_the_content(cx: &mut TestAppContext) {
     let heights = input.content_heights(cx);
     let after = *heights.last().expect("the content shrank");
     assert!(after >= line && after < line * 4.0, "got {after}");
+}
+
+#[gpui::test]
+fn an_input_that_grows_to_fit_its_text_shows_the_first_row_again(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "one",
+            width: 200.0,
+            height: 20.0,
+        },
+    );
+    let line = input.line_height(cx);
+    input.press(cx, "enter");
+    assert!(
+        input.scroll_y(cx) > 0.0,
+        "while the box is one row tall the new row is scrolled into view"
+    );
+    input.resize(cx, line * 2.0);
+    assert_eq!(
+        input.scroll_y(cx),
+        0.0,
+        "once the box fits both rows nothing is scrolled out of sight"
+    );
 }
