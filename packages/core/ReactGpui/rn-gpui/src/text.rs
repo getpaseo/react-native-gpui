@@ -1921,22 +1921,20 @@ mod rich_text_tests {
         }
     }
 
-    /// The painted rows and columns of `image` whose pixels `matches`.
+    /// The painted rows and columns `(left, top, right, bottom)` of `image` whose
+    /// pixels `matches`, or `None` when none do.
     #[cfg(feature = "visual-capture")]
     fn ink(
         image: &image::RgbaImage,
         matches: impl Fn(&image::Rgba<u8>) -> bool,
-    ) -> (u32, u32, u32, u32) {
-        let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
-        for (x, y, pixel) in image.enumerate_pixels() {
-            if matches(pixel) {
-                left = left.min(x);
-                right = right.max(x);
-                top = top.min(y);
-                bottom = bottom.max(y);
-            }
-        }
-        (left, top, right, bottom)
+    ) -> Option<(u32, u32, u32, u32)> {
+        image
+            .enumerate_pixels()
+            .filter(|(_, _, pixel)| matches(pixel))
+            .fold(None, |bounds, (x, y, _)| {
+                let (left, top, right, bottom) = bounds.unwrap_or((x, y, x, y));
+                Some((left.min(x), top.min(y), right.max(x), bottom.max(y)))
+            })
     }
 
     #[cfg(feature = "visual-capture")]
@@ -1969,8 +1967,22 @@ mod rich_text_tests {
             .expect("test rendering");
         let dark = ink(&image, |p| p[0] < 80 && p[1] < 80 && p[2] < 80);
         let red = ink(&image, |p| p[0] > 180 && p[1] < 90 && p[2] < 90);
+        let (Some(dark), Some(red)) = (dark, red) else {
+            let painted: std::collections::BTreeSet<_> = image
+                .pixels()
+                .filter(|pixel| pixel.0 != [255, 255, 255, 255])
+                .map(|pixel| pixel.0)
+                .take(2000)
+                .collect();
+            panic!(
+                "no dark or red ink in a {}x{} image: dark {dark:?}, red {red:?}, {} colours that are not white, e.g. {:?}",
+                image.width(),
+                image.height(),
+                painted.len(),
+                painted.iter().take(6).collect::<Vec<_>>()
+            );
+        };
         let (dark_height, red_height) = (dark.3 - dark.1, red.3 - red.1);
-        assert!(red_height > 0 && dark_height > 0, "{dark:?} {red:?}");
         assert!(
             red_height * 3 < dark_height * 2,
             "20px caps are {red_height} tall, 40px caps {dark_height}"
