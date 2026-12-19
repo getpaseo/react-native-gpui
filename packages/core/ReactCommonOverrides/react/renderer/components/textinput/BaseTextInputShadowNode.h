@@ -202,6 +202,13 @@ class BaseTextInputShadowNode
         BaseShadowNode::getState()->getRevision() != State::initialRevisionValue &&
         BaseShadowNode::getStateData().reactTreeAttributedString.getBaseTextAttributes().fontSizeMultiplier ==
             layoutContext.fontSizeMultiplier;
+    // The state is rewritten from the React tree in `layout`, which runs after
+    // the measure. When React has committed other text since, the state is one
+    // edit behind and measuring it sizes the input for the text it just left:
+    // Enter would not add a row and Backspace would not remove one until the
+    // next change. Measure the committed text instead.
+    meaningfulState = meaningfulState &&
+        BaseShadowNode::getStateData().reactTreeAttributedString.isContentEqual(getAttributedString(layoutContext));
     if (meaningfulState) {
       const auto &stateData = BaseShadowNode::getStateData();
       auto attributedStringBox = stateData.attributedStringBox;
