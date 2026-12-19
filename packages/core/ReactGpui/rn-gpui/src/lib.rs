@@ -22,6 +22,7 @@ pub(crate) mod image_loader;
 pub(crate) mod interaction;
 pub(crate) mod live_scroll;
 mod modifier_keys;
+mod mount_coalesce;
 #[cfg(test)]
 mod mount_harness;
 pub mod native_surface;
