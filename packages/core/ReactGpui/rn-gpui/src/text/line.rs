@@ -274,8 +274,12 @@ impl WrappedRows {
     }
 
     fn closest_index(&self, x: f32, y: f32) -> usize {
+        // A point past the last row has no closest glyph; the end of the line
+        // is the answer, so keep it inside the last row.
+        let height = self.line_height * (self.line.wrap_boundaries.len() + 1) as f32;
+        let y = y.clamp(0.0, height - 0.01);
         self.line
-            .closest_index_for_position(point(px(x), px(y.max(0.0))), px(self.line_height))
+            .closest_index_for_position(point(px(x), px(y)), px(self.line_height))
             .unwrap_or_else(|nearest| nearest)
             .min(self.line.len())
     }

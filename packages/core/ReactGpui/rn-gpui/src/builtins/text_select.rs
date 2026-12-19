@@ -6,7 +6,9 @@
 
 use std::ops::Range;
 
-use gpui::{Context, Pixels, Point, Window};
+use gpui::{
+    Context, DispatchPhase, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window,
+};
 
 use crate::node_view::RNNodeView;
 use crate::store::store_from;
@@ -127,8 +129,27 @@ pub(crate) fn begin(
     cx.notify();
 }
 
-/// The pointer moved with the button down.
-pub(crate) fn extend(node: &mut RNNodeView, point: Point<Pixels>, cx: &mut Context<RNNodeView>) {
+/// Follows a drag that began on selectable text. It listens for the whole
+/// surface in the capture phase, so the selection keeps following the pointer
+/// when it leaves the text, crosses other nodes or goes past the window's edge.
+pub(crate) fn follow_drag(window: &mut Window) {
+    window.on_mouse_event(|event: &MouseMoveEvent, phase, _window, cx| {
+        if phase == DispatchPhase::Capture && event.pressed_button == Some(MouseButton::Left) {
+            if let Some(node) = active_node(cx) {
+                node.update(cx, |node, cx| extend(node, event.position, cx));
+            }
+        }
+    });
+    window.on_mouse_event(|event: &MouseUpEvent, phase, _window, cx| {
+        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+            if let Some(node) = active_node(cx) {
+                node.update(cx, |node, _| node.text_selection_anchor = None);
+            }
+        }
+    });
+}
+
+fn extend(node: &mut RNNodeView, point: Point<Pixels>, cx: &mut Context<RNNodeView>) {
     let Some(anchor) = node.text_selection_anchor else {
         return;
     };
@@ -292,5 +313,200 @@ mod tests {
         assert_eq!(line_range("one\ntwo\nthree", 5), 4..7);
         assert_eq!(line_range("one\ntwo", 0), 0..3);
         assert_eq!(line_range("one\ntwo", 7), 4..7);
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use crate::mount_harness::{apply_ops, op, store_with_root};
+    use crate::store::ViewStore;
+    use gpui::{point, px, MouseButton, PlatformInput, TestAppContext};
+    use rn_gpui_sys::ffi::{MountKind, MountOp, RectF, TextFragmentFlat};
+
+    const TEXT: &str = "hello big world of selectable text";
+    const TEXT_TAG: i32 = 3;
+
+    fn paragraph(tag: i32, parent: i32) -> Vec<MountOp> {
+        let mut create = op(MountKind::Create, tag, -1, "Paragraph");
+        create.frame = RectF {
+            x: 10.0,
+            y: 10.0,
+            w: 150.0,
+            h: 40.0,
+        };
+        create.has_paragraph = true;
+        create.paragraph.selectable = true;
+        create.paragraph.fragments = vec![TextFragmentFlat {
+            text: TEXT.into(),
+            font_size: 16.0,
+            font_weight: 400,
+            ..Default::default()
+        }];
+        vec![create, op(MountKind::Insert, tag, parent, "Paragraph")]
+    }
+
+    fn container(tag: i32, parent: i32, component: &'static str) -> Vec<MountOp> {
+        let mut create = op(MountKind::Create, tag, -1, component);
+        create.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        vec![create, op(MountKind::Insert, tag, parent, component)]
+    }
+
+    /// The paragraph directly under the surface root.
+    fn bare(cx: &mut TestAppContext) -> gpui::Entity<ViewStore> {
+        let store = store_with_root(cx);
+        let mut ops = container(1, -1, "View");
+        ops.extend(paragraph(TEXT_TAG, 1));
+        apply_ops(cx, &store, ops);
+        store
+    }
+
+    /// The paragraph inside `ScrollView > View`, as a chat bubble sits in a list.
+    fn in_scroll_view(cx: &mut TestAppContext) -> gpui::Entity<ViewStore> {
+        let store = store_with_root(cx);
+        let mut ops = container(1, -1, "ScrollView");
+        ops.extend(container(2, 1, "View"));
+        ops.extend(paragraph(TEXT_TAG, 2));
+        apply_ops(cx, &store, ops);
+        store
+    }
+
+    struct Mouse {
+        window: gpui::AnyWindowHandle,
+    }
+
+    impl Mouse {
+        fn new(cx: &mut TestAppContext, store: &gpui::Entity<ViewStore>) -> Self {
+            cx.update(|app| crate::text::install_measure_handler(app));
+            Self {
+                window: store.read_with(cx, |store, _| store.window),
+            }
+        }
+
+        fn send(&self, cx: &mut TestAppContext, event: PlatformInput) {
+            self.window
+                .update(cx, |_, window, app| {
+                    window.draw(app).clear(app);
+                    window.dispatch_event(event, app);
+                })
+                .unwrap();
+        }
+
+        fn press(&self, cx: &mut TestAppContext, x: f32, y: f32) {
+            self.send(
+                cx,
+                PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(x), px(y)),
+                    click_count: 1,
+                    ..Default::default()
+                }),
+            );
+        }
+
+        fn drag_to(&self, cx: &mut TestAppContext, x: f32, y: f32) {
+            self.send(
+                cx,
+                PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: point(px(x), px(y)),
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                }),
+            );
+        }
+
+        fn release(&self, cx: &mut TestAppContext, x: f32, y: f32) {
+            self.send(
+                cx,
+                PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: point(px(x), px(y)),
+                    click_count: 1,
+                    ..Default::default()
+                }),
+            );
+        }
+
+        fn hover_to(&self, cx: &mut TestAppContext, x: f32, y: f32) {
+            self.send(
+                cx,
+                PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: point(px(x), px(y)),
+                    pressed_button: None,
+                    ..Default::default()
+                }),
+            );
+        }
+    }
+
+    fn selection(
+        cx: &mut TestAppContext,
+        store: &gpui::Entity<ViewStore>,
+    ) -> std::ops::Range<usize> {
+        cx.update(|app| {
+            let node = store
+                .read(app)
+                .nodes
+                .get(&TEXT_TAG)
+                .expect("text node")
+                .clone();
+            node.read(app).text_selection.clone()
+        })
+    }
+
+    #[gpui::test]
+    fn dragging_across_a_bare_text_selects_what_it_crossed(cx: &mut TestAppContext) {
+        let store = bare(cx);
+        let mouse = Mouse::new(cx, &store);
+        mouse.press(cx, 11.0, 20.0);
+        for x in [20.0, 35.0, 60.0, 90.0] {
+            mouse.drag_to(cx, x, 20.0);
+        }
+        mouse.release(cx, 90.0, 20.0);
+        let selected = selection(cx, &store);
+        assert!(selected.start == 0 && selected.end > 3, "got {selected:?}");
+    }
+
+    #[gpui::test]
+    fn dragging_across_a_text_in_a_scroll_view_selects_what_it_crossed(cx: &mut TestAppContext) {
+        let store = in_scroll_view(cx);
+        let mouse = Mouse::new(cx, &store);
+        mouse.press(cx, 11.0, 20.0);
+        for x in [20.0, 35.0, 60.0, 90.0] {
+            mouse.drag_to(cx, x, 20.0);
+        }
+        mouse.release(cx, 90.0, 20.0);
+        let selected = selection(cx, &store);
+        assert!(selected.start == 0 && selected.end > 3, "got {selected:?}");
+    }
+
+    #[gpui::test]
+    fn the_selection_follows_the_pointer_out_of_the_text(cx: &mut TestAppContext) {
+        let store = in_scroll_view(cx);
+        let mouse = Mouse::new(cx, &store);
+        mouse.press(cx, 11.0, 20.0);
+        mouse.drag_to(cx, 60.0, 20.0);
+        let inside = selection(cx, &store);
+        // Past the paragraph's box, still inside the window.
+        mouse.drag_to(cx, 190.0, 80.0);
+        let outside = selection(cx, &store);
+        assert_eq!(outside, 0..TEXT.len(), "was {inside:?} inside the text");
+        mouse.release(cx, 190.0, 80.0);
+    }
+
+    #[gpui::test]
+    fn moving_after_the_release_does_not_change_the_selection(cx: &mut TestAppContext) {
+        let store = in_scroll_view(cx);
+        let mouse = Mouse::new(cx, &store);
+        mouse.press(cx, 11.0, 20.0);
+        mouse.drag_to(cx, 60.0, 20.0);
+        mouse.release(cx, 60.0, 20.0);
+        let released = selection(cx, &store);
+        mouse.hover_to(cx, 120.0, 20.0);
+        assert_eq!(selection(cx, &store), released);
     }
 }

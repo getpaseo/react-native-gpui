@@ -21,6 +21,8 @@ pub mod host_component;
 pub(crate) mod image_loader;
 pub(crate) mod interaction;
 mod modifier_keys;
+#[cfg(test)]
+mod mount_harness;
 pub mod native_surface;
 pub mod native_tree;
 #[cfg(target_os = "macos")]

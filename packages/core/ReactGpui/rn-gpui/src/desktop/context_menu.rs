@@ -58,6 +58,7 @@ impl Responder {
                 }
             }
             Self::Callback(callback) => {
+                log::warn!("[context-menu] {error}");
                 if let Some(mut callback) = callback.borrow_mut().take() {
                     callback(None);
                 }
@@ -155,6 +156,11 @@ pub fn show(
 /// before it gets here and knows which window the press arrived in. Sharing the
 /// tail means the JS command and the native path cannot disagree about which
 /// window hosts the menu or how the platform view is found.
+///
+/// A press calls this from inside the window's event dispatch, which holds the
+/// window: nothing can update it until the dispatch returns, and a presenter
+/// needs to (the platform view, a popup's placement). So the menu is shown one
+/// turn later, once the window is free.
 pub fn present(
     cx: &mut App,
     model: MenuModel,
@@ -162,15 +168,17 @@ pub fn present(
     position: (f32, f32),
     responder: Responder,
 ) {
-    let request = ContextMenuRequest {
-        window,
-        x: position.0,
-        y: position.1,
-        model,
-        native_view: native_view_of(cx, window),
-    };
-    let presenter = cx.global::<ContextMenuPresenterGlobal>().0.clone();
-    presenter.show(cx, request, responder);
+    cx.defer(move |cx| {
+        let request = ContextMenuRequest {
+            window,
+            x: position.0,
+            y: position.1,
+            model,
+            native_view: native_view_of(cx, window),
+        };
+        let presenter = cx.global::<ContextMenuPresenterGlobal>().0.clone();
+        presenter.show(cx, request, responder);
+    });
 }
 
 fn native_view_of(cx: &mut App, window: AnyWindowHandle) -> isize {
@@ -227,9 +235,12 @@ impl ContextMenuPresenter for NativeContextMenu {
     fn show(&self, cx: &mut App, request: ContextMenuRequest, responder: Responder) {
         // The native call runs a modal tracking loop, so it is deferred: GPUI
         // must not be inside an update while the menu is open.
-        cx.defer(move |_cx| {
+        cx.defer(move |cx| {
             if let Err(error) = native_show(&request, &responder) {
-                responder.reject(error);
+                log::error!(
+                    "[context-menu] the native menu did not open, using the GPUI menu: {error}"
+                );
+                GpuiContextMenu.show(cx, request, responder);
             }
         });
     }
@@ -498,6 +509,80 @@ mod tests {
     fn rejects_a_malformed_model_before_presenting() {
         let error = menu_model::parse_menu(&json!([{"id": "a"}])).expect_err("label is required");
         assert_eq!(error.code, crate::desktop::errors::codes::INVALID_ARGUMENT);
+    }
+
+    struct Blank;
+
+    impl gpui::Render for Blank {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+        }
+    }
+
+    fn one_item() -> MenuModel {
+        menu_model::parse_menu(&json!([{"id": "copy", "label": "Copy"}])).expect("valid")
+    }
+
+    /// Notes whether the window was free to be used when the menu was shown.
+    struct Probe(Rc<RefCell<Vec<bool>>>);
+
+    impl ContextMenuPresenter for Probe {
+        fn name(&self) -> &'static str {
+            "probe"
+        }
+
+        fn show(&self, cx: &mut App, request: ContextMenuRequest, _responder: Responder) {
+            let free = request.window.update(cx, |_, _, _| ()).is_ok();
+            self.0.borrow_mut().push(free);
+        }
+    }
+
+    #[gpui::test]
+    fn a_menu_asked_for_during_a_press_is_shown_once_the_window_is_free(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let shown = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|app| app.set_global(ContextMenuPresenterGlobal(Rc::new(Probe(shown.clone())))));
+        let window = cx.open_window(gpui::size(gpui::px(100.0), gpui::px(100.0)), |_, _| Blank);
+        window
+            .update(cx, |_, window, app| {
+                present(
+                    app,
+                    one_item(),
+                    window.window_handle(),
+                    (1.0, 1.0),
+                    Responder::callback(Box::new(|_| {})),
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(*shown.borrow(), vec![true]);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[gpui::test]
+    fn a_native_menu_that_cannot_open_falls_back_to_the_gpui_menu(cx: &mut gpui::TestAppContext) {
+        cx.update(|app| app.set_global(ContextMenuPresenterGlobal(Rc::new(NativeContextMenu))));
+        let window = cx.open_window(gpui::size(gpui::px(100.0), gpui::px(100.0)), |_, _| Blank);
+        cx.update(|app| {
+            present(
+                app,
+                one_item(),
+                window.into(),
+                (1.0, 1.0),
+                Responder::callback(Box::new(|_| {})),
+            );
+        });
+        cx.run_until_parked();
+        let open = cx.update(|app| {
+            app.try_global::<crate::desktop::gpui_menu::PendingMenuGlobal>()
+                .is_some_and(|pending| pending.0.borrow().is_some())
+        });
+        assert!(open, "the GPUI menu should have taken over");
     }
 
     #[test]

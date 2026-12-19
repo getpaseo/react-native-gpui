@@ -29,6 +29,7 @@ async function launch(
         'packages/rn-gpui-tester/desktop/build/test-e2e.bundle',
       ),
       RN_GPUI_DEV_PORT: '1',
+      RN_GPUI_TEST_FAKE_NATIVE_UI: '1',
       RN_GPUI_WINDOW_STATE: path.resolve(
         `.local/e2e-${module}-${scenario ?? 'default'}.json`,
       ),

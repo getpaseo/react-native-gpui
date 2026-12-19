@@ -1452,7 +1452,8 @@ pub(crate) fn paragraph_text(paragraph: &ParagraphFlat) -> String {
     paragraph.fragments.iter().map(fragment_text).collect()
 }
 
-/// The byte offset in the paragraph's text closest to a point in its box.
+/// The byte offset in the paragraph's text closest to a point in its box. A
+/// point below the text answers with the end of its last row.
 pub(crate) fn text_index_at(
     paragraph: &ParagraphFlat,
     width: f32,
