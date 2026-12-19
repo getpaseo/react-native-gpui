@@ -75,11 +75,13 @@ pub(crate) fn next_word_end(text: &str, offset: usize) -> usize {
 /// The word, or run of whitespace, under `offset`: what a double click selects.
 pub(crate) fn word_range_at(text: &str, offset: usize) -> Range<usize> {
     let offset = clamp_to_boundary(text, offset);
-    text.split_word_bound_indices()
+    let mut segments = text.split_word_bound_indices();
+    let (start, segment) = segments
+        .clone()
         .find(|(start, segment)| offset < start + segment.len())
-        .map_or(text.len()..text.len(), |(start, segment)| {
-            start..start + segment.len()
-        })
+        .or_else(|| segments.next_back())
+        .unwrap_or((0, ""));
+    start..start + segment.len()
 }
 
 /// The hard line around `offset`, without its newline: what a triple click selects.
@@ -164,7 +166,10 @@ mod tests {
         let text = "one two";
         assert_eq!(word_range_at(text, 5), 4..7);
         assert_eq!(word_range_at(text, 3), 3..4);
-        assert_eq!(word_range_at(text, 7), 7..7);
+        // Past the last character, as when double-clicking in the empty space
+        // after the text, a native textarea takes the last word.
+        assert_eq!(word_range_at(text, 7), 4..7);
+        assert_eq!(word_range_at("", 0), 0..0);
     }
 
     #[test]

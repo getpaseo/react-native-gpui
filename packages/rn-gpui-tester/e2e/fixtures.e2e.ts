@@ -307,7 +307,7 @@ test('pointer buttons, click count and modifier keys use the focused input', asy
         selection: { start: number; end: number };
       }
     ).selection,
-  ).toEqual({ start: 0, end: 'Café 👋'.length });
+  ).toEqual({ start: 'Café '.length, end: 'Café 👋'.length });
   await input.press('mod-a');
   await input.press('backspace');
   await desktopExpect(input).toHaveValue('');
