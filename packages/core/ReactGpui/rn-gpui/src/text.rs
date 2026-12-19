@@ -4,10 +4,15 @@
 //! `TextSystem` is an `Arc`-shared, synchronized service, so this module shapes
 //! there and keeps the paintable result in a bounded cache for the UI thread.
 
+mod flow;
+mod line;
+
+use flow::{is_mixed, RunBox, Shaper};
 use gpui::{
     canvas, font, point, prelude::*, px, App, ContentMask, Font, FontStyle, FontWeight,
-    SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, WrappedLine,
+    SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle,
 };
+use line::{content_extent, natural_line_height, ParagraphLine, WrappedRows};
 use rn_gpui_sys::ffi::{LineFlat, MeasureResult, ParagraphFlat, TextFragmentFlat};
 use std::{
     borrow::Cow,
@@ -84,11 +89,7 @@ impl ParagraphKey {
 }
 
 struct ShapedParagraph {
-    lines: Vec<WrappedLine>,
-    line_heights: Vec<f32>,
-    /// Per line, the ascent and descent of the tallest font it uses, fallback
-    /// fonts included, unrounded.
-    line_metrics: Vec<(f32, f32)>,
+    lines: Vec<ParagraphLine>,
     width: f32,
     height: f32,
     visual_lines: usize,
@@ -99,6 +100,11 @@ struct TextService {
     text_system: Arc<gpui::TextSystem>,
     cache: Mutex<ParagraphCache>,
 }
+
+/// The box a text was measured into is rounded to the pixel grid, so it can be
+/// a hair narrower than the text it was measured for. Text that fits within that
+/// hair is not truncated, and keeps its line.
+const ROUNDING_SLACK: f32 = 0.5;
 
 const MAX_CACHED_PARAGRAPHS: usize = 12_288;
 const MAX_CACHED_BYTES: usize = 48 << 20;
@@ -137,7 +143,11 @@ impl ParagraphCache {
             .map(|fragment| fragment.text.len())
             .sum::<usize>()
             * 48
-            + shaped.lines.len() * 256
+            + shaped
+                .lines
+                .iter()
+                .map(ParagraphLine::approx_bytes)
+                .sum::<usize>()
             + 512;
         if let Some(previous) = self.entries.insert(
             key,
@@ -551,6 +561,7 @@ pub(crate) struct TextRow {
     pub(crate) height: f32,
     pub(crate) ends_line: bool,
     line: usize,
+    row_in_line: usize,
     /// The byte offset in the whole text where this row's hard line starts.
     line_start: usize,
 }
@@ -585,29 +596,22 @@ impl TextGeometry {
         let mut rows = Vec::with_capacity(shaped.visual_lines.max(1));
         let mut line_start = 0usize;
         let mut top = 0.0f32;
-        for (line_index, (line, height)) in
-            shaped.lines.iter().zip(&shaped.line_heights).enumerate()
-        {
-            let layout = &line.unwrapped_layout;
-            let wraps = line
-                .wrap_boundaries
-                .iter()
-                .map(|boundary| layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index);
-            let ends = wraps.chain([line.len()]).collect::<Vec<_>>();
-            let mut start = 0usize;
-            for (position, end) in ends.iter().copied().enumerate() {
+        for (line_index, line) in shaped.lines.iter().enumerate() {
+            let spans = line.row_spans();
+            let last = spans.len().saturating_sub(1);
+            for (row_in_line, span) in spans.into_iter().enumerate() {
                 rows.push(TextRow {
-                    start: line_start + start,
-                    end: line_start + end,
-                    top,
-                    height: *height,
-                    ends_line: position + 1 == ends.len(),
+                    start: line_start + span.range.start,
+                    end: line_start + span.range.end,
+                    top: top + span.top,
+                    height: span.height,
+                    ends_line: row_in_line == last,
                     line: line_index,
+                    row_in_line,
                     line_start,
                 });
-                top += height;
-                start = end;
             }
+            top += line.height();
             line_start += line.len() + 1;
         }
         if rows.is_empty() {
@@ -618,6 +622,7 @@ impl TextGeometry {
                 height: empty_row_height,
                 ends_line: true,
                 line: 0,
+                row_in_line: 0,
                 line_start: 0,
             });
         }
@@ -662,9 +667,10 @@ impl TextGeometry {
         let Some(line) = self.shaped.lines.get(row.line) else {
             return 0.0;
         };
-        let layout = &line.unwrapped_layout;
-        let local = offset.clamp(row.start, row.end) - row.line_start;
-        f32::from(layout.x_for_index(local) - layout.x_for_index(row.start - row.line_start))
+        line.x_in_row(
+            row.row_in_line,
+            offset.clamp(row.start, row.end) - row.line_start,
+        )
     }
 
     /// The place in `row` closest to `x`, measured from the row's left edge.
@@ -673,9 +679,7 @@ impl TextGeometry {
         let Some(line) = self.shaped.lines.get(row.line) else {
             return CaretPlace::default();
         };
-        let layout = &line.unwrapped_layout;
-        let origin = layout.x_for_index(row.start - row.line_start);
-        let local = layout.closest_index_for_x(origin + px(x.max(0.0)));
+        let local = line.closest_in_row(row.row_in_line, x);
         let offset = (row.line_start + local).clamp(row.start, row.end);
         CaretPlace {
             offset,
@@ -684,9 +688,12 @@ impl TextGeometry {
     }
 }
 
-fn make_runs(paragraph: &ParagraphFlat) -> (String, Vec<TextRun>) {
+/// The paragraph's text, the run for each non-empty fragment, and what each
+/// asks for besides its font.
+fn make_runs(paragraph: &ParagraphFlat) -> (String, Vec<TextRun>, Vec<RunBox>) {
     let mut text = String::new();
     let mut runs = Vec::with_capacity(paragraph.fragments.len());
+    let mut boxes = Vec::with_capacity(paragraph.fragments.len());
     for fragment in &paragraph.fragments {
         if fragment.text.is_empty() {
             continue;
@@ -713,9 +720,13 @@ fn make_runs(paragraph: &ParagraphFlat) -> (String, Vec<TextRun>) {
                 color: None,
             }),
         });
+        boxes.push(RunBox {
+            size: font_size_of(fragment.font_size),
+            line_height: fragment.line_height,
+        });
         text.push_str(&shown);
     }
-    (text, runs)
+    (text, runs, boxes)
 }
 
 /// `natural` and `start` follow the trailing edge's mirror in a right-to-left
@@ -800,7 +811,93 @@ impl TextService {
             return shaped;
         }
 
-        let (mut text, mut runs) = make_runs(paragraph);
+        let (text, runs, boxes) = make_runs(paragraph);
+        let window_text_system = gpui::WindowTextSystem::new(self.text_system.clone());
+        let explicit_line_height = paragraph
+            .fragments
+            .iter()
+            .map(|fragment| fragment.line_height)
+            .find(|height| height.is_finite() && *height > 0.0);
+        let (lines, was_truncated) = if is_mixed(&boxes) {
+            let shaper = Shaper {
+                window_text: &window_text_system,
+                fonts: &self.text_system,
+                inherited_line_height: explicit_line_height,
+            };
+            let (lines, was_truncated) = shaper.paragraph(
+                &text,
+                &runs,
+                &boxes,
+                (width < f32::MAX).then_some(width),
+                paragraph.max_lines.max(0) as usize,
+                paragraph.ellipsize != 3,
+            );
+            (
+                lines.into_iter().map(ParagraphLine::Flow).collect(),
+                was_truncated,
+            )
+        } else {
+            self.wrapped_lines(
+                paragraph,
+                &window_text_system,
+                text,
+                runs,
+                width,
+                explicit_line_height,
+            )
+        };
+
+        let measured_width = lines.iter().map(ParagraphLine::width).fold(0.0, f32::max);
+        let mut measured_height: f32 = lines.iter().map(ParagraphLine::height).sum();
+        if paragraph.measure_empty_line {
+            let base_fragment = paragraph
+                .fragments
+                .iter()
+                .find(|fragment| !fragment.text.is_empty())
+                .or_else(|| paragraph.fragments.first());
+            let font_size = base_fragment
+                .map(|fragment| font_size_of(fragment.font_size))
+                .unwrap_or(14.0);
+            let base_font = base_fragment.map(font_of).unwrap_or_default();
+            let font_id = self.text_system.resolve_font(&base_font);
+            let size = px(font_size);
+            let ascent = f32::from(self.text_system.ascent(font_id, size));
+            let descent = f32::from(self.text_system.descent(font_id, size)).abs();
+            measured_height =
+                explicit_line_height.unwrap_or_else(|| natural_line_height(ascent, descent));
+        }
+
+        let visual_lines = lines.iter().map(ParagraphLine::row_count).sum();
+        let shaped = Arc::new(ShapedParagraph {
+            lines,
+            width: if was_truncated {
+                width
+            } else {
+                measured_width.min(width)
+            },
+            height: measured_height,
+            visual_lines,
+            text_align: text_align(resolve_alignment(paragraph.text_align)),
+        });
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(key, shaped.clone());
+        shaped
+    }
+
+    /// The paragraph shaped and wrapped by GPUI at the size of its first run, and
+    /// whether it was cut short to fit `max_lines`.
+    fn wrapped_lines(
+        &self,
+        paragraph: &ParagraphFlat,
+        window_text_system: &gpui::WindowTextSystem,
+        mut text: String,
+        mut runs: Vec<TextRun>,
+        width: f32,
+        explicit_line_height: Option<f32>,
+    ) -> (Vec<ParagraphLine>, bool) {
         let base_fragment = paragraph
             .fragments
             .iter()
@@ -811,11 +908,6 @@ impl TextService {
             .unwrap_or(14.0);
         let base_font = base_fragment.map(font_of).unwrap_or_default();
 
-        let window_text_system = gpui::WindowTextSystem::new(self.text_system.clone());
-        // The box a text was measured into is rounded to the pixel grid, so it can
-        // be a hair narrower than the text it was measured for. Text that fits
-        // within that hair is not truncated, and keeps its line.
-        const ROUNDING_SLACK: f32 = 0.5;
         let mut wrap_width = width;
         let mut fits = false;
         let mut was_truncated = false;
@@ -875,72 +967,26 @@ impl TextService {
             )
             .unwrap_or_default();
 
-        let explicit_line_height = paragraph
-            .fragments
-            .iter()
-            .map(|fragment| fragment.line_height)
-            .find(|height| height.is_finite() && *height > 0.0);
-        let mut lines = Vec::with_capacity(shaped_lines.len());
-        let mut line_heights = Vec::with_capacity(shaped_lines.len());
-        let mut line_metrics = Vec::with_capacity(shaped_lines.len());
-        let mut measured_width = 0.0f32;
-        let mut measured_height = 0.0f32;
-        for line in shaped_lines {
-            let (mut ascent, mut descent) = (f32::from(line.ascent()), f32::from(line.descent()));
-            for run in line.runs() {
-                if run.glyphs.iter().all(|glyph| glyph.is_emoji) {
-                    continue;
-                }
-                let size = px(font_size);
-                ascent = ascent.max(f32::from(self.text_system.ascent(run.font_id, size)));
-                descent = descent.max(f32::from(self.text_system.descent(run.font_id, size)).abs());
-            }
-            let line_height = explicit_line_height.unwrap_or_else(|| {
-                let scale = device_scale();
-                (((ascent * scale).round() + (descent * scale).round()) / scale).max(1.0)
-            });
-            line_metrics.push((ascent, descent));
-            let visual_lines = line.wrap_boundaries.len() + 1;
-            measured_width = measured_width.max(f32::from(line.width()));
-            measured_height += line_height * visual_lines as f32;
-            lines.push(line);
-            line_heights.push(line_height);
-        }
-
-        if paragraph.measure_empty_line {
-            let font_id = self.text_system.resolve_font(&base_font);
-            let size = px(font_size);
-            let ascent = f32::from(self.text_system.ascent(font_id, size));
-            let descent = f32::from(self.text_system.descent(font_id, size)).abs();
-            measured_height = explicit_line_height.unwrap_or_else(|| {
-                let scale = device_scale();
-                (((ascent * scale).round() + (descent * scale).round()) / scale).max(1.0)
-            });
-        }
-
-        let visual_lines = lines
-            .iter()
-            .map(|line| line.wrap_boundaries.len() + 1)
-            .sum();
-        let shaped = Arc::new(ShapedParagraph {
-            lines,
-            line_heights,
-            line_metrics,
-            width: if was_truncated {
-                width
-            } else {
-                measured_width.min(width)
-            },
-            height: measured_height,
-            visual_lines,
-            text_align: text_align(resolve_alignment(paragraph.text_align)),
-        });
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(key, shaped.clone());
-        shaped
+        let lines = shaped_lines
+            .into_iter()
+            .map(|line| {
+                let extent = content_extent(
+                    &self.text_system,
+                    line.ascent(),
+                    line.descent(),
+                    line.runs(),
+                    font_size,
+                );
+                let line_height =
+                    explicit_line_height.unwrap_or_else(|| natural_line_height(extent.0, extent.1));
+                ParagraphLine::Wrapped(WrappedRows {
+                    line,
+                    line_height,
+                    extent,
+                })
+            })
+            .collect();
+        (lines, was_truncated)
     }
 }
 
@@ -1180,42 +1226,21 @@ fn measure_lines(service: &TextService, paragraph: &ParagraphFlat, width: f32) -
     let shaped = service.shape(paragraph, width);
     let mut rows = Vec::with_capacity(shaped.visual_lines);
     let mut top = 0.0f32;
-    for (line, line_height) in shaped.lines.iter().zip(&shaped.line_heights) {
-        let lh = px(*line_height);
-        let count = line.wrap_boundaries.len() + 1;
-        let starts: Vec<usize> = (0..count)
-            .map(|row| {
-                if row == 0 {
-                    return 0;
-                }
-                let probe = point(px(0.0), lh * row as f32 + lh * 0.5);
-                line.closest_index_for_position(probe, lh)
-                    .unwrap_or_else(|nearest| nearest)
-                    .min(line.len())
-            })
-            .collect();
-        for (row, start) in starts.iter().enumerate() {
-            let end = starts.get(row + 1).copied().unwrap_or_else(|| line.len());
-            let from = f32::from(line.position_for_index(*start, lh).unwrap_or_default().x);
-            let to = f32::from(line.position_for_index(end, lh).unwrap_or_default().x);
-            let ascent = f32::from(line.ascent());
+    for line in &shaped.lines {
+        for row in line.rows() {
             rows.push(LineFlat {
-                text: line.text.get(*start..end).unwrap_or_default().to_string(),
-                x: from,
-                y: top + row as f32 * line_height,
-                width: if row + 1 == count {
-                    f32::from(line.width()) - from
-                } else {
-                    (to - from).max(0.0)
-                },
-                height: *line_height,
-                ascender: ascent,
-                descender: f32::from(line.descent()),
-                cap_height: ascent * 0.7,
-                x_height: ascent * 0.5,
+                text: row.text,
+                x: row.x,
+                y: top + row.y,
+                width: row.width,
+                height: row.height,
+                ascender: row.ascent,
+                descender: row.descent,
+                cap_height: row.ascent * 0.7,
+                x_height: row.ascent * 0.5,
             });
         }
-        top += line_height * count as f32;
+        top += line.height();
     }
     rows
 }
@@ -1245,8 +1270,6 @@ impl ParagraphPainter {
             .unwrap_or_else(|| {
                 Arc::new(ShapedParagraph {
                     lines: Vec::new(),
-                    line_heights: Vec::new(),
-                    line_metrics: Vec::new(),
                     visual_lines: 0,
                     width,
                     height,
@@ -1440,13 +1463,10 @@ pub(crate) fn text_index_at(
     let mut top = 0.0f32;
     let mut offset = 0usize;
     let last = shaped.lines.len().checked_sub(1)?;
-    for (index, (line, line_height)) in shaped.lines.iter().zip(&shaped.line_heights).enumerate() {
-        let height = line_height * (line.wrap_boundaries.len() + 1) as f32;
+    for (index, line) in shaped.lines.iter().enumerate() {
+        let height = line.height();
         if y < top + height || index == last {
-            let local = point(px(x), px((y - top).max(0.0)));
-            let within = line
-                .closest_index_for_position(local, px(*line_height))
-                .unwrap_or_else(|nearest| nearest);
+            let within = line.closest_index(x, (y - top).max(0.0));
             return Some(offset + within.min(line.len()));
         }
         top += height;
@@ -1470,35 +1490,21 @@ pub(crate) fn text_range_rects(
     };
     let mut top = 0.0f32;
     let mut offset = 0usize;
-    for (line, line_height) in shaped.lines.iter().zip(&shaped.line_heights) {
-        let rows = line.wrap_boundaries.len() + 1;
+    for line in &shaped.lines {
         let start = range.start.max(offset);
         let end = range.end.min(offset + line.len());
         if start < end || (range.start <= offset + line.len() && range.end > offset + line.len()) {
             let from = start.saturating_sub(offset).min(line.len());
             let to = end.saturating_sub(offset).min(line.len());
-            let lh = px(*line_height);
-            let a = line.position_for_index(from, lh).unwrap_or_default();
-            let b = line.position_for_index(to, lh).unwrap_or_default();
-            let row_a = (f32::from(a.y) / line_height).floor() as usize;
-            let row_b = (f32::from(b.y) / line_height).floor() as usize;
             // A selection that runs on past this line's end covers its newline.
             let newline = range.end > offset + line.len();
-            for row in row_a..=row_b.min(rows - 1) {
-                let x0 = if row == row_a { f32::from(a.x) } else { 0.0 };
-                let x1 = if row == row_b && !newline {
-                    f32::from(b.x)
-                } else if row == row_b {
-                    f32::from(b.x).max(shaped.width) + 4.0
-                } else {
-                    shaped.width.max(f32::from(a.x))
-                };
-                if x1 > x0 {
-                    rects.push((x0, top + row as f32 * line_height, x1 - x0, *line_height));
-                }
-            }
+            rects.extend(
+                line.range_rects(from, to, newline, shaped.width)
+                    .into_iter()
+                    .map(|(x, y, width, height)| (x, top + y, width, height)),
+            );
         }
-        top += line_height * rows as f32;
+        top += line.height();
         offset += line.len() + 1;
     }
     rects
@@ -1576,54 +1582,6 @@ fn shadow_layers(paragraph: &ParagraphFlat, width: f32) -> Vec<ShadowLayer> {
         .collect()
 }
 
-/// How far to move a line so its baseline sits where a browser puts it: the
-/// ascent and descent each rounded to whole device pixels and the half leading
-/// rounded down to one, added above the ascent. gpui centres the unrounded
-/// metrics instead.
-fn baseline_correction(
-    line: &gpui::WrappedLine,
-    line_height: f32,
-    (ascent, descent): (f32, f32),
-) -> f32 {
-    let scale = device_scale();
-    let (rounded_ascent, rounded_descent) = ((ascent * scale).round(), (descent * scale).round());
-    let browser = (rounded_ascent
-        + ((line_height * scale - rounded_ascent - rounded_descent) / 2.0).floor())
-        / scale;
-    let (own_ascent, own_descent) = (f32::from(line.ascent()), f32::from(line.descent()));
-    let gpui = (line_height - own_ascent - own_descent) / 2.0 + own_ascent;
-    browser - gpui
-}
-
-/// Where a highlight behind a run starts, relative to the top of its line: a
-/// browser paints it over the font's content area, which the line's leading
-/// centres in the line box. A line that wraps keeps GPUI's whole-line-tall
-/// rectangle, which steps with the line height.
-fn background_top(
-    line: &gpui::WrappedLine,
-    line_height: f32,
-    (ascent, descent): (f32, f32),
-) -> f32 {
-    if !line.wrap_boundaries.is_empty() {
-        return 0.0;
-    }
-    let scale = device_scale();
-    let content = (ascent * scale).round() + (descent * scale).round();
-    ((line_height * scale - content) / 2.0).floor() / scale
-}
-
-fn background_height(
-    line: &gpui::WrappedLine,
-    line_height: f32,
-    (ascent, descent): (f32, f32),
-) -> f32 {
-    if !line.wrap_boundaries.is_empty() {
-        return line_height;
-    }
-    let scale = device_scale();
-    ((ascent * scale).round() + (descent * scale).round()) / scale
-}
-
 fn paint_lines(
     shaped: &ShapedParagraph,
     origin: gpui::Point<gpui::Pixels>,
@@ -1632,41 +1590,9 @@ fn paint_lines(
     cx: &mut App,
 ) {
     let mut y = origin.y;
-    for ((line, line_height), metrics) in shaped
-        .lines
-        .iter()
-        .zip(&shaped.line_heights)
-        .zip(&shaped.line_metrics)
-    {
-        let baseline = point(
-            origin.x,
-            y + px(baseline_correction(line, *line_height, *metrics)),
-        );
-        let _ = line.paint_background(
-            point(
-                origin.x,
-                y + px(background_top(line, *line_height, *metrics)),
-            ),
-            px(background_height(line, *line_height, *metrics)),
-            shaped.text_align,
-            Some(bounds),
-            window,
-            cx,
-        );
-        if line
-            .paint(
-                baseline,
-                px(*line_height),
-                shaped.text_align,
-                Some(bounds),
-                window,
-                cx,
-            )
-            .is_err()
-        {
-            log::error!("failed to paint a shaped React Native text line");
-        }
-        y += px(*line_height * (line.wrap_boundaries.len() + 1) as f32);
+    for line in &shaped.lines {
+        line.paint(point(origin.x, y), shaped.text_align, bounds, window, cx);
+        y += px(line.height());
     }
 }
 
@@ -1691,8 +1617,9 @@ mod font_name_tests {
 #[cfg(test)]
 mod rich_text_tests {
     use super::{
-        install_measure_handler, measure_rich_text, rich_text_element, rich_text_index_at,
-        rich_text_range_rects, RichParagraph, RichTextAlign, RichTextRun,
+        install_measure_handler, line::ParagraphLine, measure_lines, measure_rich_text,
+        rich_text_element, rich_text_index_at, rich_text_range_rects, RichParagraph, RichTextAlign,
+        RichTextRun, TEXT_SERVICE,
     };
     use gpui::IntoElement;
 
@@ -1781,6 +1708,331 @@ mod rich_text_tests {
             (7..=13).contains(&hit),
             "expected index in 7..=13, got {hit}"
         );
+    }
+
+    fn run(text: &str, size: f32) -> RichTextRun {
+        RichTextRun {
+            text: text.to_string(),
+            size,
+            ..Default::default()
+        }
+    }
+
+    fn code_run(text: &str, size: f32) -> RichTextRun {
+        RichTextRun {
+            family: "monospace".to_string(),
+            ..run(text, size)
+        }
+    }
+
+    fn paragraph(runs: Vec<RichTextRun>) -> RichParagraph {
+        RichParagraph {
+            runs,
+            text_align: RichTextAlign::Left,
+            max_lines: 0,
+        }
+    }
+
+    fn width_of(runs: Vec<RichTextRun>) -> f32 {
+        measure_rich_text(&paragraph(runs), None)
+            .expect("text service installed")
+            .width
+    }
+
+    fn height_of(runs: Vec<RichTextRun>, width: f32) -> f32 {
+        measure_rich_text(&paragraph(runs), Some(width))
+            .expect("text service installed")
+            .height
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.6
+    }
+
+    #[gpui::test]
+    fn a_run_is_shaped_at_its_own_font_size(cx: &mut gpui::TestAppContext) {
+        cx.update(install_measure_handler);
+        for (prose, code) in [(15.0, 12.0), (24.0, 19.2)] {
+            let mixed = width_of(vec![run("Use the ", prose), code_run("inline_code", code)]);
+            let apart = width_of(vec![run("Use the ", prose)])
+                + width_of(vec![code_run("inline_code", code)]);
+            assert!(
+                close(mixed, apart),
+                "{prose}px prose with {code}px code is {mixed} wide, its parts add up to {apart}"
+            );
+            let all_prose = width_of(vec![run("Use the ", prose), code_run("inline_code", prose)]);
+            assert!(mixed < all_prose - 1.0);
+        }
+    }
+
+    #[gpui::test]
+    fn the_font_size_of_a_later_run_is_not_the_first_runs(cx: &mut gpui::TestAppContext) {
+        cx.update(install_measure_handler);
+        let mixed = width_of(vec![code_run("inline_code", 12.0), run(" and more", 24.0)]);
+        let apart =
+            width_of(vec![code_run("inline_code", 12.0)]) + width_of(vec![run(" and more", 24.0)]);
+        assert!(close(mixed, apart), "{mixed} against {apart}");
+    }
+
+    #[gpui::test]
+    fn a_line_is_as_tall_as_its_tallest_run(cx: &mut gpui::TestAppContext) {
+        cx.update(install_measure_handler);
+        let small_first = height_of(vec![run("small ", 12.0), run("big", 24.0)], 1000.0);
+        let big_only = height_of(vec![run("small big", 24.0)], 1000.0);
+        let big_first = height_of(vec![run("big ", 24.0), run("small", 12.0)], 1000.0);
+        assert!(
+            close(small_first, big_only),
+            "{small_first} against {big_only}"
+        );
+        assert!(close(big_first, big_only), "{big_first} against {big_only}");
+    }
+
+    #[gpui::test]
+    fn a_long_span_in_a_smaller_run_wraps_across_lines(cx: &mut gpui::TestAppContext) {
+        cx.update(install_measure_handler);
+        let code = "averyveryveryverylongcodespanwithoutanyspaces";
+        let mixed = paragraph(vec![
+            run("See ", 15.0),
+            code_run(code, 12.0),
+            run(" for details", 15.0),
+        ]);
+        let extent = measure_rich_text(&mixed, Some(120.0)).expect("text service installed");
+        assert!(extent.width <= 120.5, "{} wide", extent.width);
+        let line = height_of(vec![run("See", 15.0)], 120.0);
+        assert!(extent.height > line * 2.5, "{} tall", extent.height);
+
+        let service = TEXT_SERVICE.get().expect("text service installed");
+        let rows = measure_lines(service, &mixed.to_flat(), 120.0);
+        let joined: String = rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(joined, format!("See {code} for details"));
+        assert!(rows.len() >= 4, "{} rows", rows.len());
+        for row in &rows {
+            assert!(row.width <= 120.5, "{:?} is {} wide", row.text, row.width);
+        }
+        for pair in rows.windows(2) {
+            assert!(pair[1].y > pair[0].y, "rows go down");
+        }
+        let inner = rows
+            .iter()
+            .find(|row| code.contains(row.text.as_str()) && row.text.len() > 8)
+            .expect("a row of nothing but the code span");
+        let alone = width_of(vec![code_run(&inner.text, 12.0)]);
+        assert!(close(inner.width, alone), "{} against {alone}", inner.width);
+    }
+
+    #[gpui::test]
+    fn runs_of_one_size_stay_on_the_single_size_path(cx: &mut gpui::TestAppContext) {
+        cx.update(install_measure_handler);
+        let service = TEXT_SERVICE.get().expect("text service installed");
+        let uniform = paragraph(vec![run("Use ", 15.0), code_run("code", 15.0)]).to_flat();
+        let mixed = paragraph(vec![run("Use ", 15.0), code_run("code", 12.0)]).to_flat();
+        assert!(service
+            .shape(&uniform, f32::MAX)
+            .lines
+            .iter()
+            .all(|line| matches!(line, ParagraphLine::Wrapped(_))));
+        assert!(service
+            .shape(&mixed, f32::MAX)
+            .lines
+            .iter()
+            .all(|line| matches!(line, ParagraphLine::Flow(_))));
+    }
+
+    #[gpui::test]
+    fn a_mixed_paragraph_stops_at_max_lines_with_an_ellipsis(cx: &mut gpui::TestAppContext) {
+        cx.update(install_measure_handler);
+        let mut clamped = paragraph(vec![
+            run("alpha beta gamma ", 15.0),
+            code_run("delta epsilon zeta eta theta", 12.0),
+        ]);
+        clamped.max_lines = 2;
+        let service = TEXT_SERVICE.get().expect("text service installed");
+        let rows = measure_lines(service, &clamped.to_flat(), 100.0);
+        assert_eq!(
+            rows.len(),
+            2,
+            "{:?}",
+            rows.iter().map(|row| &row.text).collect::<Vec<_>>()
+        );
+        assert!(
+            rows[1].text.ends_with('…'),
+            "{:?}",
+            rows.iter().map(|row| &row.text).collect::<Vec<_>>()
+        );
+        assert!(rows.iter().all(|row| row.width <= 100.5));
+        let extent = measure_rich_text(&clamped, Some(100.0)).expect("text service installed");
+        assert!(close(extent.width, 100.0));
+    }
+
+    #[gpui::test]
+    fn text_geometry_reads_the_rows_of_a_mixed_size_paragraph(cx: &mut gpui::TestAppContext) {
+        use super::{CaretPlace, TextGeometry};
+        cx.update(install_measure_handler);
+        let mixed = paragraph(vec![
+            run("Use ", 15.0),
+            code_run("abcdefghijklmnop", 12.0),
+            run(" and then some prose", 15.0),
+        ]);
+        let width = 110.0;
+        let geometry =
+            TextGeometry::shape(&mixed.to_flat(), width, 18.0).expect("text service installed");
+        let rows = geometry.rows();
+        assert!(rows.len() > 1, "the paragraph wraps at {width}");
+        assert_eq!(rows[0].start, 0);
+        assert_eq!(rows.last().map(|row| row.end), Some(mixed_len(&mixed)));
+        for pair in rows.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start, "rows follow one another");
+        }
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(geometry.x_in_row(index, row.start), 0.0);
+            let right = geometry.x_in_row(index, row.end);
+            assert!(
+                right > 0.0 && right <= width + 1.0,
+                "row {index} ends at {right}"
+            );
+            let from_start = geometry.place_at_x(index, 0.0);
+            assert_eq!(from_start.offset, row.start);
+            let from_end = geometry.place_at_x(index, right + 50.0);
+            assert_eq!(from_end.offset, row.end);
+            assert_eq!(
+                geometry.row_of(CaretPlace {
+                    offset: row.start,
+                    upstream: false
+                }),
+                index
+            );
+        }
+    }
+
+    fn mixed_len(paragraph: &RichParagraph) -> usize {
+        paragraph.runs.iter().map(|run| run.text.len()).sum()
+    }
+
+    #[gpui::test]
+    fn hit_testing_follows_each_runs_own_advance(cx: &mut gpui::TestAppContext) {
+        cx.update(install_measure_handler);
+        let mixed = paragraph(vec![
+            run("Use ", 15.0),
+            code_run("abcdef", 12.0),
+            run(" end", 15.0),
+        ]);
+        let width = width_of(vec![
+            run("Use ", 15.0),
+            code_run("abcdef", 12.0),
+            run(" end", 15.0),
+        ]);
+        for char_ix in 4..10 {
+            let rects = rich_text_range_rects(&mixed, width, char_ix..char_ix + 1);
+            assert_eq!(rects.len(), 1);
+            let (x, y, w, h) = rects[0];
+            let advance = width_of(vec![code_run("a", 12.0)]);
+            assert!(
+                close(w, advance),
+                "char {char_ix} is {w} wide, not {advance}"
+            );
+            let hit = rich_text_index_at(&mixed, width, x + w * 0.25, y + h * 0.5);
+            assert_eq!(hit, Some(char_ix));
+        }
+    }
+
+    // gpui has no `render_to_image` on Windows; the image comes back blank.
+    #[cfg(all(feature = "visual-capture", not(windows)))]
+    struct Page(std::sync::Arc<super::ShapedParagraph>);
+
+    #[cfg(all(feature = "visual-capture", not(windows)))]
+    impl gpui::Render for Page {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            use gpui::{canvas, div, ParentElement, Styled};
+            let shaped = self.0.clone();
+            div().size_full().bg(gpui::rgb(0xffffff)).child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        super::paint_lines(&shaped, bounds.origin, bounds, window, cx)
+                    },
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    /// The painted rows and columns `(left, top, right, bottom)` of `image` whose
+    /// pixels `matches`, or `None` when none do.
+    #[cfg(all(feature = "visual-capture", not(windows)))]
+    fn ink(
+        image: &image::RgbaImage,
+        matches: impl Fn(&image::Rgba<u8>) -> bool,
+    ) -> Option<(u32, u32, u32, u32)> {
+        image
+            .enumerate_pixels()
+            .filter(|(_, _, pixel)| matches(pixel))
+            .fold(None, |bounds, (x, y, _)| {
+                let (left, top, right, bottom) = bounds.unwrap_or((x, y, x, y));
+                Some((left.min(x), top.min(y), right.max(x), bottom.max(y)))
+            })
+    }
+
+    #[cfg(all(feature = "visual-capture", not(windows)))]
+    #[gpui::test]
+    fn painted_runs_sit_on_one_baseline_each_at_its_own_size(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.enable_rendering(gpui_platform::cpu_test_rendering());
+        let service = cx.update(|cx| super::TextService {
+            text_system: cx.text_system().clone(),
+            cache: Default::default(),
+        });
+        let mixed = paragraph(vec![
+            RichTextRun {
+                color: 0xFF00_0000,
+                ..run("HH", 40.0)
+            },
+            RichTextRun {
+                color: 0xFFFF_0000,
+                ..run("HH", 20.0)
+            },
+        ]);
+        let window = cx.add_window(|_, _| Page(service.shape(&mixed.to_flat(), f32::MAX)));
+        let image = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.resize(gpui::size(gpui::px(300.0), gpui::px(120.0)));
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            })
+            .expect("window")
+            .expect("test rendering");
+        let dark = ink(&image, |p| p[0] < 80 && p[1] < 80 && p[2] < 80);
+        let red = ink(&image, |p| p[0] > 180 && p[1] < 90 && p[2] < 90);
+        let (Some(dark), Some(red)) = (dark, red) else {
+            let painted: std::collections::BTreeSet<_> = image
+                .pixels()
+                .filter(|pixel| pixel.0 != [255, 255, 255, 255])
+                .map(|pixel| pixel.0)
+                .take(2000)
+                .collect();
+            panic!(
+                "no dark or red ink in a {}x{} image: dark {dark:?}, red {red:?}, {} colours that are not white, e.g. {:?}",
+                image.width(),
+                image.height(),
+                painted.len(),
+                painted.iter().take(6).collect::<Vec<_>>()
+            );
+        };
+        let (dark_height, red_height) = (dark.3 - dark.1, red.3 - red.1);
+        assert!(
+            red_height * 3 < dark_height * 2,
+            "20px caps are {red_height} tall, 40px caps {dark_height}"
+        );
+        assert!(
+            red.3.abs_diff(dark.3) <= 1,
+            "bottoms {} and {}",
+            red.3,
+            dark.3
+        );
+        assert!(red.0 > dark.2, "code starts after the prose");
     }
 
     #[gpui::test]
