@@ -118,7 +118,7 @@ mod tests {
             tag,
             parent_tag,
             index: 0,
-            component: component.into(),
+            component,
             frame,
             props_changed: true,
             view: ViewPropsFlat {

@@ -4626,7 +4626,7 @@ impl Render for RNNodeView {
                         let scale = (scale_x, scale_y);
                         let view = cx.entity();
                         scroller =
-                            scroller.on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
+                            scroller.on_scroll(move |event: &gpui::ScrollEvent, _window, cx| {
                                 let delta = event.delta.pixel_delta(px(20.));
                                 let (dx, dy) = if horizontal {
                                     let swapped =
