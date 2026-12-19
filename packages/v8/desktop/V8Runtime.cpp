@@ -280,28 +280,35 @@ struct V8PointerValue final : jsi::Runtime::PointerValue {
       : isolate(isolate), releases(std::move(releases)), value(isolate, value) {
     std::lock_guard<std::mutex> lock(this->releases->mutex);
     next = this->releases->liveHead;
-    if (next) next->prev = this;
+    if (next)
+      next->prev = this;
     this->releases->liveHead = this;
   }
 
   ~V8PointerValue() {
     std::lock_guard<std::mutex> lock(releases->mutex);
-    if (prev) prev->next = next;
-    else if (releases->liveHead == this) releases->liveHead = next;
-    if (next) next->prev = prev;
+    if (prev)
+      prev->next = next;
+    else if (releases->liveHead == this)
+      releases->liveHead = next;
+    if (next)
+      next->prev = prev;
   }
 
   void invalidate() noexcept override {
     {
       std::lock_guard<std::mutex> lock(releases->mutex);
       if (releases->runtimeDestroyed.load(std::memory_order_acquire)) {
-        // ~V8Runtime() already Reset() all Global handles before Isolate::Dispose().
+        // ~V8Runtime() already Reset() all Global handles before
+        // Isolate::Dispose().
         goto destroy_now;
       }
       if (!v8::Locker::IsLocked(isolate)) {
         if (std::this_thread::get_id() != releases->jsThread &&
             !releases->reported.exchange(true)) {
-          std::fprintf(stderr, "[v8] a JSI value was released off the JS thread; deferring\n");
+          std::fprintf(
+              stderr,
+              "[v8] a JSI value was released off the JS thread; deferring\n");
         }
         releases->pending.push_back(this);
         releases->hasPending.store(true, std::memory_order_release);
@@ -355,9 +362,12 @@ struct FinalizedNode {
   FinalizedNode* next = nullptr;
 
   void unlink() {
-    if (prev) prev->next = next;
-    else if (head && *head == this) *head = next;
-    if (next) next->prev = prev;
+    if (prev)
+      prev->next = next;
+    else if (head && *head == this)
+      *head = next;
+    if (next)
+      next->prev = prev;
     head = nullptr;
     prev = nullptr;
     next = nullptr;
@@ -373,7 +383,8 @@ struct Finalized {
       FinalizedNode*& listHead) {
     data->head = &listHead;
     data->next = listHead;
-    if (listHead) listHead->prev = data;
+    if (listHead)
+      listHead->prev = data;
     listHead = data;
     data->weak.Reset(isolate, object);
     data->weak.SetWeak(data, &firstPass, v8::WeakCallbackType::kParameter);
@@ -440,8 +451,7 @@ class V8Runtime final : public jsi::Runtime {
     v8::Context::Scope contextScope(context);
     hostFunctionKey_.Reset(
         isolate_,
-        v8::Private::ForApi(
-            isolate_, literal("rn_gpui.v8.hostFunction")));
+        v8::Private::ForApi(isolate_, literal("rn_gpui.v8.hostFunction")));
     nativeStateKey_.Reset(
         isolate_,
         v8::Private::ForApi(isolate_, literal("rn_gpui.v8.nativeState")));
@@ -449,7 +459,10 @@ class V8Runtime final : public jsi::Runtime {
         v8::ObjectTemplate::New(isolate_);
     hostObjectTemplate->SetInternalFieldCount(2);
     hostObjectTemplate->SetHandler(v8::NamedPropertyHandlerConfiguration(
-        &hostObjectGet, &hostObjectSet, &hostObjectQuery, nullptr,
+        &hostObjectGet,
+        &hostObjectSet,
+        &hostObjectQuery,
+        nullptr,
         &hostObjectEnumerate));
     hostObjectTemplate->SetHandler(v8::IndexedPropertyHandlerConfiguration(
         &hostObjectGetIndex, &hostObjectSetIndex, &hostObjectQueryIndex));
@@ -482,20 +495,23 @@ class V8Runtime final : public jsi::Runtime {
       {
         std::lock_guard<std::mutex> lock(releases_->mutex);
         releases_->runtimeDestroyed.store(true, std::memory_order_release);
-        for (V8PointerValue* pv = releases_->liveHead; pv != nullptr; pv = pv->next) {
+        for (V8PointerValue* pv = releases_->liveHead; pv != nullptr;
+             pv = pv->next) {
           pv->value.Reset();
         }
         leftoverPending.swap(releases_->pending);
         releases_->hasPending.store(false, std::memory_order_relaxed);
       }
-      for (V8PointerValue* value : leftoverPending) delete value;
+      for (V8PointerValue* value : leftoverPending)
+        delete value;
     }
     foregroundHookRegistry().set(isolate_, nullptr);
     v8::platform::NotifyIsolateShutdown(platform_, isolate_);
     isolate_->Dispose();
   }
 
-  void runWithScope(const std::function<void(v8::Isolate*, v8::Local<v8::Context>)>& fn) {
+  void runWithScope(
+      const std::function<void(v8::Isolate*, v8::Local<v8::Context>)>& fn) {
     Scope scope(*this);
     fn(isolate_, context());
   }
@@ -518,7 +534,8 @@ class V8Runtime final : public jsi::Runtime {
   }
 
   v8::Local<v8::String> literal(const char* text) {
-    return v8::String::NewFromUtf8(isolate_, text, v8::NewStringType::kInternalized)
+    return v8::String::NewFromUtf8(
+               isolate_, text, v8::NewStringType::kInternalized)
         .ToLocalChecked();
   }
 
@@ -529,10 +546,14 @@ class V8Runtime final : public jsi::Runtime {
   }
 
   v8::Local<v8::Value> local(const jsi::Value& value) const {
-    if (value.isUndefined()) return v8::Undefined(isolate_);
-    if (value.isNull()) return v8::Null(isolate_);
-    if (value.isBool()) return v8::Boolean::New(isolate_, value.getBool());
-    if (value.isNumber()) return v8::Number::New(isolate_, value.getNumber());
+    if (value.isUndefined())
+      return v8::Undefined(isolate_);
+    if (value.isNull())
+      return v8::Null(isolate_);
+    if (value.isBool())
+      return v8::Boolean::New(isolate_, value.getBool());
+    if (value.isNumber())
+      return v8::Number::New(isolate_, value.getNumber());
     return static_cast<const V8PointerValue*>(getPointerValue(value))->get();
   }
 
@@ -546,24 +567,33 @@ class V8Runtime final : public jsi::Runtime {
   }
 
   void freeReleasedValues() {
-    if (!releases_->hasPending.load(std::memory_order_acquire)) return;
+    if (!releases_->hasPending.load(std::memory_order_acquire))
+      return;
     std::vector<V8PointerValue*> released;
     {
       std::lock_guard<std::mutex> lock(releases_->mutex);
       released.swap(releases_->pending);
       releases_->hasPending.store(false, std::memory_order_relaxed);
     }
-    for (V8PointerValue* value : released) delete value;
+    for (V8PointerValue* value : released)
+      delete value;
   }
 
   jsi::Value toJsi(v8::Local<v8::Value> value) {
-    if (value.IsEmpty() || value->IsUndefined()) return jsi::Value::undefined();
-    if (value->IsNull()) return jsi::Value::null();
-    if (value->IsBoolean()) return jsi::Value(value->IsTrue());
-    if (value->IsNumber()) return jsi::Value(value.As<v8::Number>()->Value());
-    if (value->IsString()) return make<jsi::String>(pointer(value));
-    if (value->IsSymbol()) return make<jsi::Symbol>(pointer(value));
-    if (value->IsBigInt()) return make<jsi::BigInt>(pointer(value));
+    if (value.IsEmpty() || value->IsUndefined())
+      return jsi::Value::undefined();
+    if (value->IsNull())
+      return jsi::Value::null();
+    if (value->IsBoolean())
+      return jsi::Value(value->IsTrue());
+    if (value->IsNumber())
+      return jsi::Value(value.As<v8::Number>()->Value());
+    if (value->IsString())
+      return make<jsi::String>(pointer(value));
+    if (value->IsSymbol())
+      return make<jsi::Symbol>(pointer(value));
+    if (value->IsBigInt())
+      return make<jsi::BigInt>(pointer(value));
     return make<jsi::Object>(pointer(value));
   }
 
@@ -571,8 +601,11 @@ class V8Runtime final : public jsi::Runtime {
     v8::Local<v8::String> s = value.As<v8::String>();
     size_t length = s->Utf8LengthV2(isolate_);
     std::string out(length, '\0');
-    s->WriteUtf8V2(isolate_, out.data(), length,
-                   v8::String::WriteFlags::kReplaceInvalidUtf8);
+    s->WriteUtf8V2(
+        isolate_,
+        out.data(),
+        length,
+        v8::String::WriteFlags::kReplaceInvalidUtf8);
     return out;
   }
 
@@ -588,12 +621,14 @@ class V8Runtime final : public jsi::Runtime {
   template <typename T>
   v8::Local<T> check(v8::MaybeLocal<T> maybe, v8::TryCatch& tc) {
     v8::Local<T> result;
-    if (!maybe.ToLocal(&result) || tc.HasCaught()) rethrow(tc);
+    if (!maybe.ToLocal(&result) || tc.HasCaught())
+      rethrow(tc);
     return result;
   }
 
   void check(v8::Maybe<bool> maybe, v8::TryCatch& tc) {
-    if (maybe.IsNothing() || tc.HasCaught()) rethrow(tc);
+    if (maybe.IsNothing() || tc.HasCaught())
+      rethrow(tc);
   }
 
   // Turns a C++ exception from host code into a JS exception. Called only
@@ -604,7 +639,8 @@ class V8Runtime final : public jsi::Runtime {
     } catch (const jsi::JSError& e) {
       isolate_->ThrowException(local(e.value()));
     } catch (const std::exception& e) {
-      std::string message = std::string("Exception in HostFunction: ") + e.what();
+      std::string message =
+          std::string("Exception in HostFunction: ") + e.what();
       isolate_->ThrowException(v8::Exception::Error(
           v8::String::NewFromUtf8(isolate_, message.c_str()).ToLocalChecked()));
     } catch (...) {
@@ -615,7 +651,8 @@ class V8Runtime final : public jsi::Runtime {
 
   // ---- callbacks
 
-  static void hostFunctionCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  static void hostFunctionCallback(
+      const v8::FunctionCallbackInfo<v8::Value>& info) {
     auto* data = static_cast<HostFunctionData*>(
         info.Data().As<v8::External>()->Value(kExternalTag));
     V8Runtime& rt = *data->runtime;
@@ -628,7 +665,8 @@ class V8Runtime final : public jsi::Runtime {
       heapArgs.resize(count);
       args = heapArgs.data();
     }
-    for (int i = 0; i < count; i++) args[i] = rt.toJsi(info[i]);
+    for (int i = 0; i < count; i++)
+      args[i] = rt.toJsi(info[i]);
     jsi::Value thisValue = rt.toJsi(info.This());
     try {
       jsi::Value result = data->function(rt, thisValue, args, count);
@@ -650,7 +688,8 @@ class V8Runtime final : public jsi::Runtime {
     V8Runtime& rt = *data->runtime;
     v8::HandleScope scope(rt.isolate_);
     try {
-      jsi::Value result = data->object->get(rt, make<jsi::PropNameID>(rt.pointer(name)));
+      jsi::Value result =
+          data->object->get(rt, make<jsi::PropNameID>(rt.pointer(name)));
       info.GetReturnValue().Set(rt.local(result));
     } catch (...) {
       rt.throwIntoJs(std::current_exception());
@@ -666,7 +705,8 @@ class V8Runtime final : public jsi::Runtime {
     V8Runtime& rt = *data->runtime;
     v8::HandleScope scope(rt.isolate_);
     try {
-      data->object->set(rt, make<jsi::PropNameID>(rt.pointer(name)), rt.toJsi(value));
+      data->object->set(
+          rt, make<jsi::PropNameID>(rt.pointer(name)), rt.toJsi(value));
     } catch (...) {
       rt.throwIntoJs(std::current_exception());
     }
@@ -690,7 +730,8 @@ class V8Runtime final : public jsi::Runtime {
     }
     v8::HandleScope scope(rt.isolate_);
     try {
-      jsi::Value result = data->object->get(rt, make<jsi::PropNameID>(rt.pointer(name)));
+      jsi::Value result =
+          data->object->get(rt, make<jsi::PropNameID>(rt.pointer(name)));
       if (result.isUndefined()) {
         return v8::Intercepted::kNo;
       }
@@ -709,10 +750,9 @@ class V8Runtime final : public jsi::Runtime {
       uint32_t index,
       const v8::PropertyCallbackInfo<v8::Integer>& info) {
     v8::Isolate* isolate = info.GetIsolate();
-    v8::Local<v8::String> name =
-        v8::Integer::NewFromUnsigned(isolate, index)
-            ->ToString(isolate->GetCurrentContext())
-            .ToLocalChecked();
+    v8::Local<v8::String> name = v8::Integer::NewFromUnsigned(isolate, index)
+                                     ->ToString(isolate->GetCurrentContext())
+                                     .ToLocalChecked();
     return hostObjectQueryName(name, info);
   }
 
@@ -731,10 +771,9 @@ class V8Runtime final : public jsi::Runtime {
       uint32_t index,
       const v8::PropertyCallbackInfo<v8::Value>& info) {
     v8::Isolate* isolate = info.GetIsolate();
-    v8::Local<v8::String> name =
-        v8::Integer::NewFromUnsigned(isolate, index)
-            ->ToString(isolate->GetCurrentContext())
-            .ToLocalChecked();
+    v8::Local<v8::String> name = v8::Integer::NewFromUnsigned(isolate, index)
+                                     ->ToString(isolate->GetCurrentContext())
+                                     .ToLocalChecked();
     return hostObjectGetName(name, info);
   }
   static v8::Intercepted hostObjectSetIndex(
@@ -742,20 +781,21 @@ class V8Runtime final : public jsi::Runtime {
       v8::Local<v8::Value> value,
       const v8::PropertyCallbackInfo<void>& info) {
     v8::Isolate* isolate = info.GetIsolate();
-    v8::Local<v8::String> name =
-        v8::Integer::NewFromUnsigned(isolate, index)
-            ->ToString(isolate->GetCurrentContext())
-            .ToLocalChecked();
+    v8::Local<v8::String> name = v8::Integer::NewFromUnsigned(isolate, index)
+                                     ->ToString(isolate->GetCurrentContext())
+                                     .ToLocalChecked();
     return hostObjectSetName(name, value, info);
   }
 
-  static void hostObjectEnumerate(const v8::PropertyCallbackInfo<v8::Array>& info) {
+  static void hostObjectEnumerate(
+      const v8::PropertyCallbackInfo<v8::Array>& info) {
     HostObjectData* data = hostObjectData(info.HolderV2());
     V8Runtime& rt = *data->runtime;
     v8::HandleScope scope(rt.isolate_);
     try {
       std::vector<jsi::PropNameID> names = data->object->getPropertyNames(rt);
-      v8::Local<v8::Array> result = v8::Array::New(rt.isolate_, static_cast<int>(names.size()));
+      v8::Local<v8::Array> result =
+          v8::Array::New(rt.isolate_, static_cast<int>(names.size()));
       v8::Local<v8::Context> context = rt.context();
       for (uint32_t i = 0; i < names.size(); i++) {
         result->Set(context, i, rt.local(names[i])).Check();
@@ -780,14 +820,17 @@ class V8Runtime final : public jsi::Runtime {
     // RN_GPUI_V8_CODE_CACHE=<file>: compile with V8's code cache, the analogue
     // of shipping bytecode. A missing or rejected cache is written after the
     // bundle has run, so it also holds the functions compiled during startup.
-    const char* cachePath = buffer->size() > (1 << 20) ? std::getenv("RN_GPUI_V8_CODE_CACHE") : nullptr;
+    const char* cachePath = buffer->size() > (1 << 20)
+        ? std::getenv("RN_GPUI_V8_CODE_CACHE")
+        : nullptr;
     std::string cacheBytes;
     if (cachePath) {
       if (FILE* f = std::fopen(cachePath, "rb")) {
         std::fseek(f, 0, SEEK_END);
         cacheBytes.resize(static_cast<size_t>(std::ftell(f)));
         std::fseek(f, 0, SEEK_SET);
-        cacheBytes.resize(std::fread(cacheBytes.data(), 1, cacheBytes.size(), f));
+        cacheBytes.resize(
+            std::fread(cacheBytes.data(), 1, cacheBytes.size(), f));
         std::fclose(f);
       }
     }
@@ -799,13 +842,21 @@ class V8Runtime final : public jsi::Runtime {
     v8::ScriptCompiler::Source compileSource(source, origin, cached);
     v8::Local<v8::Script> script = check(
         v8::ScriptCompiler::Compile(
-            ctx, &compileSource,
-            cached ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions),
+            ctx,
+            &compileSource,
+            cached ? v8::ScriptCompiler::kConsumeCodeCache
+                   : v8::ScriptCompiler::kNoCompileOptions),
         tc);
     const bool rejected = cached && compileSource.GetCachedData()->rejected;
     if (cachePath) {
-      std::fprintf(stderr, "[v8] code cache %s: %s (%zu bytes)\n", cachePath,
-                   !cached ? "none" : rejected ? "rejected" : "accepted", cacheBytes.size());
+      std::fprintf(
+          stderr,
+          "[v8] code cache %s: %s (%zu bytes)\n",
+          cachePath,
+          !cached        ? "none"
+              : rejected ? "rejected"
+                         : "accepted",
+          cacheBytes.size());
     }
     v8::Local<v8::Value> result = check(script->Run(ctx), tc);
     if (cachePath && (!cached || rejected)) {
@@ -815,7 +866,8 @@ class V8Runtime final : public jsi::Runtime {
         if (FILE* f = std::fopen(cachePath, "wb")) {
           std::fwrite(data->data, 1, static_cast<size_t>(data->length), f);
           std::fclose(f);
-          std::fprintf(stderr, "[v8] code cache written: %d bytes\n", data->length);
+          std::fprintf(
+              stderr, "[v8] code cache written: %d bytes\n", data->length);
         }
       }
     }
@@ -835,13 +887,17 @@ class V8Runtime final : public jsi::Runtime {
       }
     }
     if (ascii && size > 4096) {
-      return check(v8::String::NewExternalOneByte(
-                       isolate_, new BufferStringResource(buffer)),
-                   tc);
+      return check(
+          v8::String::NewExternalOneByte(
+              isolate_, new BufferStringResource(buffer)),
+          tc);
     }
     return check(
-        v8::String::NewFromUtf8(isolate_, reinterpret_cast<const char*>(data),
-                                v8::NewStringType::kNormal, static_cast<int>(size)),
+        v8::String::NewFromUtf8(
+            isolate_,
+            reinterpret_cast<const char*>(data),
+            v8::NewStringType::kNormal,
+            static_cast<int>(size)),
         tc);
   }
 
@@ -870,7 +926,8 @@ class V8Runtime final : public jsi::Runtime {
     freeReleasedValues();
     // Foreground tasks the platform posted (GC finalization, compile jobs)
     // run here, between JS tasks, since there is no other loop to run them.
-    for (int i = 0; i < 4 && v8::platform::PumpMessageLoop(platform_, isolate_); i++) {
+    for (int i = 0; i < 4 && v8::platform::PumpMessageLoop(platform_, isolate_);
+         i++) {
     }
     isolate_->PerformMicrotaskCheckpoint();
     return true;
@@ -890,40 +947,66 @@ class V8Runtime final : public jsi::Runtime {
   }
 
   PointerValue* clone(const PointerValue* pv) {
-    if (!pv) return nullptr;
+    if (!pv)
+      return nullptr;
     Scope scope(*this);
     return pointer(static_cast<const V8PointerValue*>(pv)->get());
   }
-  PointerValue* cloneSymbol(const PointerValue* pv) override { return clone(pv); }
-  PointerValue* cloneBigInt(const PointerValue* pv) override { return clone(pv); }
-  PointerValue* cloneString(const PointerValue* pv) override { return clone(pv); }
-  PointerValue* cloneObject(const PointerValue* pv) override { return clone(pv); }
-  PointerValue* clonePropNameID(const PointerValue* pv) override { return clone(pv); }
+  PointerValue* cloneSymbol(const PointerValue* pv) override {
+    return clone(pv);
+  }
+  PointerValue* cloneBigInt(const PointerValue* pv) override {
+    return clone(pv);
+  }
+  PointerValue* cloneString(const PointerValue* pv) override {
+    return clone(pv);
+  }
+  PointerValue* cloneObject(const PointerValue* pv) override {
+    return clone(pv);
+  }
+  PointerValue* clonePropNameID(const PointerValue* pv) override {
+    return clone(pv);
+  }
 
-  jsi::PropNameID createPropNameIDFromAscii(const char* str, size_t length) override {
+  jsi::PropNameID createPropNameIDFromAscii(const char* str, size_t length)
+      override {
     Scope scope(*this);
-    return make<jsi::PropNameID>(pointer(
-        v8::String::NewFromOneByte(isolate_, reinterpret_cast<const uint8_t*>(str),
-                                   v8::NewStringType::kInternalized, static_cast<int>(length))
-            .ToLocalChecked()));
+    return make<jsi::PropNameID>(
+        pointer(v8::String::NewFromOneByte(
+                    isolate_,
+                    reinterpret_cast<const uint8_t*>(str),
+                    v8::NewStringType::kInternalized,
+                    static_cast<int>(length))
+                    .ToLocalChecked()));
   }
-  jsi::PropNameID createPropNameIDFromUtf8(const uint8_t* utf8, size_t length) override {
+  jsi::PropNameID createPropNameIDFromUtf8(const uint8_t* utf8, size_t length)
+      override {
     Scope scope(*this);
-    return make<jsi::PropNameID>(pointer(
-        v8::String::NewFromUtf8(isolate_, reinterpret_cast<const char*>(utf8),
-                                v8::NewStringType::kInternalized, static_cast<int>(length))
-            .ToLocalChecked()));
+    return make<jsi::PropNameID>(
+        pointer(v8::String::NewFromUtf8(
+                    isolate_,
+                    reinterpret_cast<const char*>(utf8),
+                    v8::NewStringType::kInternalized,
+                    static_cast<int>(length))
+                    .ToLocalChecked()));
   }
-  jsi::PropNameID createPropNameIDFromUtf16(const char16_t* utf16, size_t length) override {
+  jsi::PropNameID createPropNameIDFromUtf16(
+      const char16_t* utf16,
+      size_t length) override {
     Scope scope(*this);
-    return make<jsi::PropNameID>(pointer(
-        v8::String::NewFromTwoByte(isolate_, reinterpret_cast<const uint16_t*>(utf16),
-                                   v8::NewStringType::kInternalized, static_cast<int>(length))
-            .ToLocalChecked()));
+    return make<jsi::PropNameID>(
+        pointer(v8::String::NewFromTwoByte(
+                    isolate_,
+                    reinterpret_cast<const uint16_t*>(utf16),
+                    v8::NewStringType::kInternalized,
+                    static_cast<int>(length))
+                    .ToLocalChecked()));
   }
   jsi::PropNameID createPropNameIDFromString(const jsi::String& str) override {
     Scope scope(*this);
-    return make<jsi::PropNameID>(pointer(local(str)->ToString(context()).ToLocalChecked()->InternalizeString(isolate_)));
+    return make<jsi::PropNameID>(pointer(
+        local(str)->ToString(context()).ToLocalChecked()->InternalizeString(
+            isolate_)));
   }
   jsi::PropNameID createPropNameIDFromSymbol(const jsi::Symbol& sym) override {
     Scope scope(*this);
@@ -933,7 +1016,8 @@ class V8Runtime final : public jsi::Runtime {
     Scope scope(*this);
     v8::Local<v8::Value> v = local(name);
     if (v->IsSymbol()) {
-      v8::Local<v8::Value> description = v.As<v8::Symbol>()->Description(isolate_);
+      v8::Local<v8::Value> description =
+          v.As<v8::Symbol>()->Description(isolate_);
       return description->IsString() ? utf8(description) : std::string();
     }
     return utf8(v);
@@ -945,8 +1029,10 @@ class V8Runtime final : public jsi::Runtime {
 
   std::string symbolToString(const jsi::Symbol& sym) override {
     Scope scope(*this);
-    v8::Local<v8::Value> description = local(sym).As<v8::Symbol>()->Description(isolate_);
-    return "Symbol(" + (description->IsString() ? utf8(description) : std::string()) + ")";
+    v8::Local<v8::Value> description =
+        local(sym).As<v8::Symbol>()->Description(isolate_);
+    return "Symbol(" +
+        (description->IsString() ? utf8(description) : std::string()) + ")";
   }
 
   jsi::BigInt createBigIntFromInt64(int64_t value) override {
@@ -955,7 +1041,8 @@ class V8Runtime final : public jsi::Runtime {
   }
   jsi::BigInt createBigIntFromUint64(uint64_t value) override {
     Scope scope(*this);
-    return make<jsi::BigInt>(pointer(v8::BigInt::NewFromUnsigned(isolate_, value)));
+    return make<jsi::BigInt>(
+        pointer(v8::BigInt::NewFromUnsigned(isolate_, value)));
   }
   bool bigintIsInt64(const jsi::BigInt& b) override {
     Scope scope(*this);
@@ -977,32 +1064,43 @@ class V8Runtime final : public jsi::Runtime {
     Scope scope(*this);
     v8::TryCatch tc(isolate_);
     v8::Local<v8::Object> wrapper = check(local(b)->ToObject(context()), tc);
-    v8::Local<v8::Value> fn = check(wrapper->Get(context(), literal("toString")), tc);
+    v8::Local<v8::Value> fn =
+        check(wrapper->Get(context(), literal("toString")), tc);
     v8::Local<v8::Value> arg = v8::Integer::New(isolate_, radix);
-    v8::Local<v8::Value> result = check(fn.As<v8::Function>()->Call(context(), local(b), 1, &arg), tc);
+    v8::Local<v8::Value> result =
+        check(fn.As<v8::Function>()->Call(context(), local(b), 1, &arg), tc);
     return make<jsi::String>(pointer(result));
   }
 
   jsi::String createStringFromAscii(const char* str, size_t length) override {
     Scope scope(*this);
-    return make<jsi::String>(pointer(
-        v8::String::NewFromOneByte(isolate_, reinterpret_cast<const uint8_t*>(str),
-                                   v8::NewStringType::kNormal, static_cast<int>(length))
-            .ToLocalChecked()));
+    return make<jsi::String>(pointer(v8::String::NewFromOneByte(
+                                         isolate_,
+                                         reinterpret_cast<const uint8_t*>(str),
+                                         v8::NewStringType::kNormal,
+                                         static_cast<int>(length))
+                                         .ToLocalChecked()));
   }
-  jsi::String createStringFromUtf8(const uint8_t* utf8, size_t length) override {
+  jsi::String createStringFromUtf8(const uint8_t* utf8, size_t length)
+      override {
     Scope scope(*this);
-    return make<jsi::String>(pointer(
-        v8::String::NewFromUtf8(isolate_, reinterpret_cast<const char*>(utf8),
-                                v8::NewStringType::kNormal, static_cast<int>(length))
-            .ToLocalChecked()));
+    return make<jsi::String>(pointer(v8::String::NewFromUtf8(
+                                         isolate_,
+                                         reinterpret_cast<const char*>(utf8),
+                                         v8::NewStringType::kNormal,
+                                         static_cast<int>(length))
+                                         .ToLocalChecked()));
   }
-  jsi::String createStringFromUtf16(const char16_t* utf16, size_t length) override {
+  jsi::String createStringFromUtf16(const char16_t* utf16, size_t length)
+      override {
     Scope scope(*this);
-    return make<jsi::String>(pointer(
-        v8::String::NewFromTwoByte(isolate_, reinterpret_cast<const uint16_t*>(utf16),
-                                   v8::NewStringType::kNormal, static_cast<int>(length))
-            .ToLocalChecked()));
+    return make<jsi::String>(
+        pointer(v8::String::NewFromTwoByte(
+                    isolate_,
+                    reinterpret_cast<const uint16_t*>(utf16),
+                    v8::NewStringType::kNormal,
+                    static_cast<int>(length))
+                    .ToLocalChecked()));
   }
   std::string utf8(const jsi::String& str) override {
     Scope scope(*this);
@@ -1013,12 +1111,16 @@ class V8Runtime final : public jsi::Runtime {
     return local(str).As<v8::String>()->Length();
   }
 
-  jsi::Value createValueFromJsonUtf8(const uint8_t* json, size_t length) override {
+  jsi::Value createValueFromJsonUtf8(const uint8_t* json, size_t length)
+      override {
     Scope scope(*this);
     v8::TryCatch tc(isolate_);
     v8::Local<v8::String> source = check(
-        v8::String::NewFromUtf8(isolate_, reinterpret_cast<const char*>(json),
-                                v8::NewStringType::kNormal, static_cast<int>(length)),
+        v8::String::NewFromUtf8(
+            isolate_,
+            reinterpret_cast<const char*>(json),
+            v8::NewStringType::kNormal,
+            static_cast<int>(length)),
         tc);
     return toJsi(check(v8::JSON::Parse(context(), source), tc));
   }
@@ -1030,34 +1132,41 @@ class V8Runtime final : public jsi::Runtime {
 
   jsi::Object createObject(std::shared_ptr<jsi::HostObject> ho) override {
     Scope scope(*this);
-    v8::Local<v8::Object> obj =
-        hostObjectTemplate_.Get(isolate_)->NewInstance(context()).ToLocalChecked();
+    v8::Local<v8::Object> obj = hostObjectTemplate_.Get(isolate_)
+                                    ->NewInstance(context())
+                                    .ToLocalChecked();
     auto* data = new HostObjectData(this, std::move(ho));
     obj->SetAlignedPointerInInternalField(0, data, kHostObjectTag);
-    obj->SetAlignedPointerInInternalField(1, &kHostObjectMarker, kHostObjectTag);
+    obj->SetAlignedPointerInInternalField(
+        1, &kHostObjectMarker, kHostObjectTag);
     Finalized<HostObjectData>::attach(isolate_, obj, data, finalizedHead_);
     return make<jsi::Object>(pointer(obj));
   }
 
   bool isHostObject(v8::Local<v8::Object> obj) const {
     return obj->InternalFieldCount() == 2 &&
-        obj->GetAlignedPointerFromInternalField(1, kHostObjectTag) == &kHostObjectMarker;
+        obj->GetAlignedPointerFromInternalField(1, kHostObjectTag) ==
+        &kHostObjectMarker;
   }
 
-  std::shared_ptr<jsi::HostObject> getHostObject(const jsi::Object& o) override {
+  std::shared_ptr<jsi::HostObject> getHostObject(
+      const jsi::Object& o) override {
     Scope scope(*this);
     v8::Local<v8::Object> obj = object(o);
-    if (!isHostObject(obj)) return nullptr;
+    if (!isHostObject(obj))
+      return nullptr;
     return hostObjectData(obj)->object;
   }
 
   HostFunctionData* hostFunctionData(v8::Local<v8::Object> fn) {
     v8::Local<v8::Value> marker;
-    if (!fn->GetPrivate(context(), hostFunctionKey_.Get(isolate_)).ToLocal(&marker) ||
+    if (!fn->GetPrivate(context(), hostFunctionKey_.Get(isolate_))
+             .ToLocal(&marker) ||
         !marker->IsExternal()) {
       return nullptr;
     }
-    return static_cast<HostFunctionData*>(marker.As<v8::External>()->Value(kExternalTag));
+    return static_cast<HostFunctionData*>(
+        marker.As<v8::External>()->Value(kExternalTag));
   }
 
   jsi::HostFunctionType& getHostFunction(const jsi::Function& f) override {
@@ -1072,20 +1181,25 @@ class V8Runtime final : public jsi::Runtime {
 
   NativeStateData* nativeStateData(v8::Local<v8::Object> obj) {
     v8::Local<v8::Value> value;
-    if (!obj->GetPrivate(context(), nativeStateKey_.Get(isolate_)).ToLocal(&value) ||
+    if (!obj->GetPrivate(context(), nativeStateKey_.Get(isolate_))
+             .ToLocal(&value) ||
         !value->IsExternal()) {
       return nullptr;
     }
-    return static_cast<NativeStateData*>(value.As<v8::External>()->Value(kExternalTag));
+    return static_cast<NativeStateData*>(
+        value.As<v8::External>()->Value(kExternalTag));
   }
 
-  std::shared_ptr<jsi::NativeState> getNativeState(const jsi::Object& o) override {
+  std::shared_ptr<jsi::NativeState> getNativeState(
+      const jsi::Object& o) override {
     Scope scope(*this);
     NativeStateData* data = nativeStateData(object(o));
     return data ? data->state : nullptr;
   }
 
-  void setNativeState(const jsi::Object& o, std::shared_ptr<jsi::NativeState> state) override {
+  void setNativeState(
+      const jsi::Object& o,
+      std::shared_ptr<jsi::NativeState> state) override {
     Scope scope(*this);
     v8::Local<v8::Object> obj = object(o);
     if (NativeStateData* existing = nativeStateData(obj)) {
@@ -1093,8 +1207,10 @@ class V8Runtime final : public jsi::Runtime {
       return;
     }
     auto* data = new NativeStateData(std::move(state));
-    obj->SetPrivate(context(), nativeStateKey_.Get(isolate_),
-                    v8::External::New(isolate_, data, kExternalTag))
+    obj->SetPrivate(
+           context(),
+           nativeStateKey_.Get(isolate_),
+           v8::External::New(isolate_, data, kExternalTag))
         .Check();
     Finalized<NativeStateData>::attach(isolate_, obj, data, finalizedHead_);
   }
@@ -1105,7 +1221,8 @@ class V8Runtime final : public jsi::Runtime {
         v8::Object::New(isolate_, local(prototype), nullptr, nullptr, 0)));
   }
 
-  void setPrototypeOf(const jsi::Object& o, const jsi::Value& prototype) override {
+  void setPrototypeOf(const jsi::Object& o, const jsi::Value& prototype)
+      override {
     Scope scope(*this);
     v8::TryCatch tc(isolate_);
     check(object(o)->SetPrototypeV2(context(), local(prototype)), tc);
@@ -1121,15 +1238,18 @@ class V8Runtime final : public jsi::Runtime {
     v8::TryCatch tc(isolate_);
     return toJsi(check(object(o)->Get(context(), key), tc));
   }
-  jsi::Value getProperty(const jsi::Object& o, const jsi::PropNameID& name) override {
+  jsi::Value getProperty(const jsi::Object& o, const jsi::PropNameID& name)
+      override {
     Scope scope(*this);
     return get(o, local(name));
   }
-  jsi::Value getProperty(const jsi::Object& o, const jsi::String& name) override {
+  jsi::Value getProperty(const jsi::Object& o, const jsi::String& name)
+      override {
     Scope scope(*this);
     return get(o, local(name));
   }
-  jsi::Value getProperty(const jsi::Object& o, const jsi::Value& name) override {
+  jsi::Value getProperty(const jsi::Object& o, const jsi::Value& name)
+      override {
     Scope scope(*this);
     return get(o, local(name));
   }
@@ -1153,22 +1273,32 @@ class V8Runtime final : public jsi::Runtime {
     return has(o, local(name));
   }
 
-  void set(const jsi::Object& o, v8::Local<v8::Value> key, const jsi::Value& value) {
+  void
+  set(const jsi::Object& o, v8::Local<v8::Value> key, const jsi::Value& value) {
     v8::TryCatch tc(isolate_);
     settingDepth_++;
     v8::Maybe<bool> done = object(o)->Set(context(), key, local(value));
     settingDepth_--;
     check(done, tc);
   }
-  void setPropertyValue(const jsi::Object& o, const jsi::PropNameID& name, const jsi::Value& value) override {
+  void setPropertyValue(
+      const jsi::Object& o,
+      const jsi::PropNameID& name,
+      const jsi::Value& value) override {
     Scope scope(*this);
     set(o, local(name), value);
   }
-  void setPropertyValue(const jsi::Object& o, const jsi::String& name, const jsi::Value& value) override {
+  void setPropertyValue(
+      const jsi::Object& o,
+      const jsi::String& name,
+      const jsi::Value& value) override {
     Scope scope(*this);
     set(o, local(name), value);
   }
-  void setPropertyValue(const jsi::Object& o, const jsi::Value& name, const jsi::Value& value) override {
+  void setPropertyValue(
+      const jsi::Object& o,
+      const jsi::Value& name,
+      const jsi::Value& value) override {
     Scope scope(*this);
     set(o, local(name), value);
   }
@@ -1177,7 +1307,8 @@ class V8Runtime final : public jsi::Runtime {
     v8::TryCatch tc(isolate_);
     check(object(o)->Delete(context(), key), tc);
   }
-  void deleteProperty(const jsi::Object& o, const jsi::PropNameID& name) override {
+  void deleteProperty(const jsi::Object& o, const jsi::PropNameID& name)
+      override {
     Scope scope(*this);
     remove(o, local(name));
   }
@@ -1224,9 +1355,12 @@ class V8Runtime final : public jsi::Runtime {
     v8::TryCatch tc(isolate_);
     v8::Local<v8::Array> names = check(
         object(o)->GetPropertyNames(
-            context(), v8::KeyCollectionMode::kIncludePrototypes,
-            static_cast<v8::PropertyFilter>(v8::ONLY_ENUMERABLE | v8::SKIP_SYMBOLS),
-            v8::IndexFilter::kIncludeIndices, v8::KeyConversionMode::kConvertToString),
+            context(),
+            v8::KeyCollectionMode::kIncludePrototypes,
+            static_cast<v8::PropertyFilter>(
+                v8::ONLY_ENUMERABLE | v8::SKIP_SYMBOLS),
+            v8::IndexFilter::kIncludeIndices,
+            v8::KeyConversionMode::kConvertToString),
         tc);
     return make<jsi::Object>(pointer(names)).getArray(*this);
   }
@@ -1240,27 +1374,32 @@ class V8Runtime final : public jsi::Runtime {
   jsi::Value lockWeakObject(const jsi::WeakObject& w) override {
     Scope scope(*this);
     auto* pv = static_cast<const V8PointerValue*>(getPointerValue(w));
-    if (pv->value.IsEmpty()) return jsi::Value::undefined();
+    if (pv->value.IsEmpty())
+      return jsi::Value::undefined();
     return toJsi(pv->get());
   }
 
   jsi::Array createArray(size_t length) override {
     Scope scope(*this);
-    return make<jsi::Object>(pointer(v8::Array::New(isolate_, static_cast<int>(length))))
+    return make<jsi::Object>(
+               pointer(v8::Array::New(isolate_, static_cast<int>(length))))
         .getArray(*this);
   }
-  jsi::ArrayBuffer createArrayBuffer(std::shared_ptr<jsi::MutableBuffer> buffer) override {
+  jsi::ArrayBuffer createArrayBuffer(
+      std::shared_ptr<jsi::MutableBuffer> buffer) override {
     Scope scope(*this);
     void* data = buffer->data();
     size_t size = buffer->size();
     auto* keep = new std::shared_ptr<jsi::MutableBuffer>(std::move(buffer));
     std::unique_ptr<v8::BackingStore> store = v8::ArrayBuffer::NewBackingStore(
-        data, size,
+        data,
+        size,
         [](void*, size_t, void* keep) {
           delete static_cast<std::shared_ptr<jsi::MutableBuffer>*>(keep);
         },
         keep);
-    return make<jsi::Object>(pointer(v8::ArrayBuffer::New(isolate_, std::move(store))))
+    return make<jsi::Object>(
+               pointer(v8::ArrayBuffer::New(isolate_, std::move(store))))
         .getArrayBuffer(*this);
   }
   size_t size(const jsi::Array& a) override {
@@ -1278,12 +1417,17 @@ class V8Runtime final : public jsi::Runtime {
   jsi::Value getValueAtIndex(const jsi::Array& a, size_t i) override {
     Scope scope(*this);
     v8::TryCatch tc(isolate_);
-    return toJsi(check(object(a)->Get(context(), static_cast<uint32_t>(i)), tc));
+    return toJsi(
+        check(object(a)->Get(context(), static_cast<uint32_t>(i)), tc));
   }
-  void setValueAtIndexImpl(const jsi::Array& a, size_t i, const jsi::Value& value) override {
+  void setValueAtIndexImpl(
+      const jsi::Array& a,
+      size_t i,
+      const jsi::Value& value) override {
     Scope scope(*this);
     v8::TryCatch tc(isolate_);
-    check(object(a)->Set(context(), static_cast<uint32_t>(i), local(value)), tc);
+    check(
+        object(a)->Set(context(), static_cast<uint32_t>(i), local(value)), tc);
   }
 
   jsi::Function createFunctionFromHostFunction(
@@ -1292,13 +1436,17 @@ class V8Runtime final : public jsi::Runtime {
       jsi::HostFunctionType func) override {
     Scope scope(*this);
     auto* data = new HostFunctionData(this, std::move(func));
-    v8::Local<v8::External> external = v8::External::New(isolate_, data, kExternalTag);
-    v8::Local<v8::Function> fn =
-        v8::Function::New(context(), &hostFunctionCallback, external,
-                          static_cast<int>(paramCount))
-            .ToLocalChecked();
+    v8::Local<v8::External> external =
+        v8::External::New(isolate_, data, kExternalTag);
+    v8::Local<v8::Function> fn = v8::Function::New(
+                                     context(),
+                                     &hostFunctionCallback,
+                                     external,
+                                     static_cast<int>(paramCount))
+                                     .ToLocalChecked();
     v8::Local<v8::Value> fnName = local(name);
-    if (fnName->IsString()) fn->SetName(fnName.As<v8::String>());
+    if (fnName->IsString())
+      fn->SetName(fnName.As<v8::String>());
     fn->SetPrivate(context(), hostFunctionKey_.Get(isolate_), external).Check();
     Finalized<HostFunctionData>::attach(isolate_, fn, data, finalizedHead_);
     return make<jsi::Object>(pointer(fn)).getFunction(*this);
@@ -1318,21 +1466,27 @@ class V8Runtime final : public jsi::Runtime {
       heapArgs.resize(count);
       argv = heapArgs.data();
     }
-    for (size_t i = 0; i < count; i++) argv[i] = local(args[i]);
+    for (size_t i = 0; i < count; i++)
+      argv[i] = local(args[i]);
     v8::Local<v8::Value> result = check(
-        local(f).As<v8::Function>()->Call(context(), local(jsThis),
-                                          static_cast<int>(count), argv),
+        local(f).As<v8::Function>()->Call(
+            context(), local(jsThis), static_cast<int>(count), argv),
         tc);
     return toJsi(result);
   }
 
-  jsi::Value callAsConstructor(const jsi::Function& f, const jsi::Value* args, size_t count) override {
+  jsi::Value callAsConstructor(
+      const jsi::Function& f,
+      const jsi::Value* args,
+      size_t count) override {
     Scope scope(*this);
     v8::TryCatch tc(isolate_);
     std::vector<v8::Local<v8::Value>> argv(count);
-    for (size_t i = 0; i < count; i++) argv[i] = local(args[i]);
+    for (size_t i = 0; i < count; i++)
+      argv[i] = local(args[i]);
     v8::Local<v8::Object> result = check(
-        local(f).As<v8::Function>()->NewInstance(context(), static_cast<int>(count), argv.data()),
+        local(f).As<v8::Function>()->NewInstance(
+            context(), static_cast<int>(count), argv.data()),
         tc);
     return toJsi(result);
   }
@@ -1405,9 +1559,7 @@ void setBeforeDisposeHook(
   static_cast<V8Runtime&>(runtime).setBeforeDisposeHook(std::move(hook));
 }
 
-void setForegroundTaskHook(
-    jsi::Runtime& runtime,
-    std::function<void()> hook) {
+void setForegroundTaskHook(jsi::Runtime& runtime, std::function<void()> hook) {
   static_cast<V8Runtime&>(runtime).setForegroundTaskHook(std::move(hook));
 }
 

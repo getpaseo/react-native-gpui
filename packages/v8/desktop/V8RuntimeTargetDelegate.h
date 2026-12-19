@@ -13,7 +13,8 @@ struct SessionState;
 namespace rngpui::v8engine {
 
 // Bridges React Native's `jsinspector_modern::RuntimeTargetDelegate` to V8's
-// native `v8_inspector::V8Inspector` / `V8InspectorSession` and `v8::CpuProfiler`.
+// native `v8_inspector::V8Inspector` / `V8InspectorSession` and
+// `v8::CpuProfiler`.
 class V8RuntimeTargetDelegate final
     : public facebook::react::jsinspector_modern::RuntimeTargetDelegate {
  public:
@@ -29,8 +30,8 @@ class V8RuntimeTargetDelegate final
   createAgentDelegate(
       facebook::react::jsinspector_modern::FrontendChannel channel,
       facebook::react::jsinspector_modern::SessionState& sessionState,
-      std::unique_ptr<
-          facebook::react::jsinspector_modern::RuntimeAgentDelegate::ExportedState>
+      std::unique_ptr<facebook::react::jsinspector_modern::
+                          RuntimeAgentDelegate::ExportedState>
           previouslyExportedState,
       const facebook::react::jsinspector_modern::ExecutionContextDescription&
           executionContextDescription,
@@ -52,7 +53,8 @@ class V8RuntimeTargetDelegate final
   collectSamplingProfile() override;
 
   std::optional<folly::dynamic> serializeStackTrace(
-      const facebook::react::jsinspector_modern::StackTrace& stackTrace) override;
+      const facebook::react::jsinspector_modern::StackTrace& stackTrace)
+      override;
 
  private:
   class Impl;

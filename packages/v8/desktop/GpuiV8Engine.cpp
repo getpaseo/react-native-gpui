@@ -50,7 +50,8 @@ class V8RuntimeFactory final : public facebook::react::JSRuntimeFactory {
       targetDelegate =
           std::make_unique<rngpui::v8engine::V8RuntimeTargetDelegate>(*runtime);
     });
-    std::fprintf(stderr, "[v8] initialized V8 %s\n", rngpui::v8engine::v8Version());
+    std::fprintf(
+        stderr, "[v8] initialized V8 %s\n", rngpui::v8engine::v8Version());
     return std::make_unique<V8JSRuntime>(
         std::move(runtime), std::move(targetDelegate));
   }
