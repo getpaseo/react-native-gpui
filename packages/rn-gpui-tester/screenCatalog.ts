@@ -18,6 +18,12 @@ export const screens = [
     fixture: 'ImageFixture',
   },
   {
+    id: 'image-contain',
+    title: 'Image contain',
+    group: 'Views',
+    fixture: 'ImageContainFixture',
+  },
+  {
     id: 'borders',
     title: 'Borders and outlines',
     group: 'Views',

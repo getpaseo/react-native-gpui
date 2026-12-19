@@ -307,6 +307,11 @@ export const renderScreen: Record<
       require('./components/MixedViewsFixture').default,
       props,
     ),
+  'image-contain': props =>
+    React.createElement(
+      require('./components/ImageContainFixture').default,
+      props,
+    ),
   'gradient-snap': props =>
     React.createElement(
       require('./components/GradientSnapFixture').default,
