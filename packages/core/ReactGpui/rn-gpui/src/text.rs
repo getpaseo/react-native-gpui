@@ -1941,7 +1941,7 @@ mod rich_text_tests {
     #[gpui::test]
     fn painted_runs_sit_on_one_baseline_each_at_its_own_size(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
-        cx.enable_rendering(gpui_platform::test_rendering());
+        cx.enable_rendering(gpui_platform::cpu_test_rendering());
         let service = cx.update(|cx| super::TextService {
             text_system: cx.text_system().clone(),
             cache: Default::default(),
