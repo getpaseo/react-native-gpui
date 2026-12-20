@@ -4,6 +4,7 @@ All notable changes to `@react-native-gpui/core` are listed here. Each version's
 
 ## Unreleased
 
+- Resizing no longer shapes text again for every new width. Each paragraph keeps its shaped lines and only wraps them again, and a `<Text numberOfLines>` that fits is laid out from them without being shaped. One that is cut short is shaped again only when the cut changes. Before, every paragraph was shaped from scratch at every width, and a cut one twice.
 - `StoreObserver::observed_components` lets an observer name the component names it reads. A mount batch with none of them reaches none of its hooks and can be folded with its neighbours, so a module that watches navigation no longer makes every layout animation or drag apply each Fabric commit separately. The default, `None`, reads every batch as before.
 - Fixed a macOS hang: a surface starting while React mounted a commit could deadlock the main and JavaScript threads on React's shadow tree list. The mount no longer locks that list again to read the surface's size, and reports the mount to React from a later JavaScript task.
 - A translucent view inside a rounded clip no longer disappears, and a rotated view no longer shows or takes clicks outside its container.
