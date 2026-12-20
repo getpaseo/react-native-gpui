@@ -5,15 +5,26 @@ const sizes = [13, 15, 16, 20];
 
 // A controlled multiline input with no height of its own: its height is the
 // height of the text React last committed.
-function ControlledMultiline() {
+function ControlledMultiline({
+  testID,
+  lineHeight,
+}: {
+  testID: string;
+  lineHeight?: number;
+}) {
   const [value, setValue] = useState('');
   return (
     <TextInput
-      testID="line-multiline"
+      testID={testID}
       multiline
       value={value}
       onChangeText={setValue}
-      style={[styles.multiline, { fontSize: 15, lineHeight: 20 }]}
+      style={[
+        styles.multiline,
+        lineHeight !== undefined
+          ? { fontSize: 15, lineHeight }
+          : { fontSize: 15 },
+      ]}
     />
   );
 }
@@ -47,7 +58,8 @@ function TextInputLineHeightFixture() {
           />
         </View>
       ))}
-      <ControlledMultiline />
+      <ControlledMultiline testID="line-multiline" lineHeight={20} />
+      <ControlledMultiline testID="line-multiline-natural" />
     </View>
   );
 }
@@ -56,7 +68,7 @@ const styles = StyleSheet.create({
   page: { flex: 1, padding: 24, gap: 12, backgroundColor: '#fff' },
   row: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
   input: { width: 80, padding: 0 },
-  multiline: { width: 200, padding: 0 },
+  multiline: { width: 200, padding: 0, backgroundColor: '#f3f4f6' },
 });
 
 export default TextInputLineHeightFixture;
