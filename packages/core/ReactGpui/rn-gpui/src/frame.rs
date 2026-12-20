@@ -1,7 +1,8 @@
 //! GPUI's frame hook is one-shot (`Window::on_next_frame`), so the chain
 //! re-arms itself from inside the callback, only while React Native has work.
-//! A platform can go idle with an outstanding one-shot callback, so
-//! NativeAnimated also has a 16 ms foreground timer.
+//! Animation therefore advances once per display frame. A platform can stop
+//! delivering frames, as for a hidden window, so while NativeAnimated is active
+//! a foreground timer stands in once none has arrived for a while.
 
 use crate::host::Host;
 use gpui::Window;
@@ -10,6 +11,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const ACTIVITY_WINDOW: Duration = Duration::from_millis(500);
+const FALLBACK_INTERVAL: Duration = Duration::from_millis(16);
+/// How many intervals without a display frame before the timer stands in.
+const STALLED_INTERVALS: u32 = 6;
 
 #[derive(Clone)]
 pub struct FrameHook {
@@ -27,6 +31,8 @@ struct State {
     generation: Cell<u64>,
     animation_active: Cell<bool>,
     animation_ticker_running: Cell<bool>,
+    /// How many display frames the chain has been given.
+    display_frames: Cell<u64>,
     gesture_active: Cell<bool>,
     /// When the outstanding callback was last run, in milliseconds since
     /// `epoch`. Used to detect a chain the platform never delivered a frame
@@ -45,6 +51,7 @@ impl FrameHook {
                 generation: Cell::new(0),
                 animation_active: Cell::new(false),
                 animation_ticker_running: Cell::new(false),
+                display_frames: Cell::new(0),
                 gesture_active: Cell::new(false),
                 last_tick_ms: Cell::new(0),
             }),
@@ -101,32 +108,41 @@ impl FrameHook {
         let host = self.host.clone();
         let state = self.state.clone();
         window
-            .spawn(cx, async move |cx| loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+            .spawn(cx, async move |cx| {
+                let mut seen = state.display_frames.get();
+                // Until the display has shown it delivers frames, stand in.
+                let mut quiet = STALLED_INTERVALS;
+                loop {
+                    cx.background_executor().timer(FALLBACK_INTERVAL).await;
 
-                if !state.animation_active.get() {
-                    state.animation_ticker_running.set(false);
-                    let hook = FrameHook {
-                        host: host.clone(),
-                        state: state.clone(),
-                    };
-                    let _ = cx.update(|window, _| hook.arm(window));
-                    break;
-                }
+                    if !state.animation_active.get() {
+                        state.animation_ticker_running.set(false);
+                        let hook = FrameHook {
+                            host: host.clone(),
+                            state: state.clone(),
+                        };
+                        let _ = cx.update(|window, _| hook.arm(window));
+                        break;
+                    }
 
-                state.active_until_ms.set(
-                    state.epoch.elapsed().as_millis() as u64 + ACTIVITY_WINDOW.as_millis() as u64,
-                );
-                if cx
-                    .update(|_window, _| {
-                        host.on_frame(crate::events::now_ms());
-                    })
-                    .is_err()
-                {
-                    state.animation_ticker_running.set(false);
-                    break;
+                    if state.display_frames.get() != seen {
+                        seen = state.display_frames.get();
+                        quiet = 0;
+                        continue;
+                    }
+                    if quiet < STALLED_INTERVALS {
+                        quiet += 1;
+                        continue;
+                    }
+                    // Updating the window also asks the platform again for the
+                    // frame the chain is waiting on.
+                    if cx
+                        .update(|_window, _| host.on_frame(crate::events::now_ms()))
+                        .is_err()
+                    {
+                        state.animation_ticker_running.set(false);
+                        break;
+                    }
                 }
             })
             .detach();
@@ -164,6 +180,9 @@ impl FrameHook {
                 return;
             }
             hook.state.last_tick_ms.set(hook.now_ms());
+            hook.state
+                .display_frames
+                .set(hook.state.display_frames.get() + 1);
             if std::env::var_os("RN_GPUI_DEBUG_ANIMATION").is_some() {
                 log::info!(
                     "[frame] callback generation={generation} active={}",
@@ -171,11 +190,7 @@ impl FrameHook {
                 );
             }
             if hook.state.animation_active.get() {
-                // The foreground timer is the frame source while native
-                // animation is active. Avoid double-ticking if GPUI also
-                // delivers this outstanding display callback.
-                hook.state.armed.set(false);
-                return;
+                hook.note_activity();
             }
             let gesture_only_tick = hook.state.gesture_active.get()
                 && !hook.state.animation_active.get()
@@ -192,8 +207,7 @@ impl FrameHook {
             }
         });
         // on_next_frame requests the platform tick without invalidating every
-        // retained RN sibling. Mount notifications dirty the changed views;
-        // the foreground ticker still handles missed animation callbacks.
+        // retained RN sibling. Mount notifications dirty the changed views.
     }
 
     fn is_active(&self) -> bool {
@@ -208,5 +222,57 @@ impl FrameHook {
 
     fn now_ms(&self) -> u64 {
         self.state.epoch.elapsed().as_millis() as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::mount_harness::store_with_root;
+    use gpui::{AppContext as _, TestAppContext};
+    use std::time::Duration;
+
+    #[gpui::test]
+    fn native_animation_runs_once_per_display_frame(cx: &mut TestAppContext) {
+        let store = store_with_root(cx);
+        let (window, hook, host) = store.read_with(cx, |store, _| {
+            (store.window, store.frame_hook.clone(), store.host.clone())
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            hook.set_animation_active(true, window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let display_frame = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let wait = |cx: &mut TestAppContext, ticks: u32| {
+            for _ in 0..ticks {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                cx.run_until_parked();
+            }
+        };
+
+        // A window never shown gets no display frames, and still has to start.
+        let before = host.frames_run();
+        wait(cx, 2);
+        assert_eq!(host.frames_run() - before, 2);
+
+        // Once the display delivers frames, they alone drive it.
+        display_frame(cx);
+        wait(cx, 1);
+        let before = host.frames_run();
+        for frame in 1..=3 {
+            display_frame(cx);
+            wait(cx, 1);
+            assert_eq!(host.frames_run() - before, frame);
+        }
+
+        // Hidden later, it gets none again.
+        let before = host.frames_run();
+        wait(cx, 30);
+        assert!(host.frames_run() - before >= 20);
     }
 }

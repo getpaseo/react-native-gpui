@@ -5,7 +5,7 @@
 use gpui::{
     point, prelude::*, px, size, AnyElement, App, Bounds, DispatchPhase, Element, ElementId,
     GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, ScrollEvent, Window,
 };
 use std::rc::Rc;
 
@@ -85,6 +85,7 @@ pub(crate) struct PointerHandlers<N = Node> {
     /// Hover samples: each handler is told whether the pointer is over the area
     /// and decides for itself whether that is a change.
     pub(crate) hover: Vec<HoverHandler<N>>,
+    pub(crate) wheel: Vec<PointerHandler<ScrollEvent, N>>,
 }
 
 impl<N> Default for PointerHandlers<N> {
@@ -102,6 +103,7 @@ impl<N> Default for PointerHandlers<N> {
             forward_up: Vec::new(),
             mouse_move: Vec::new(),
             hover: Vec::new(),
+            wheel: Vec::new(),
         }
     }
 }
@@ -113,6 +115,7 @@ impl<N> PointerHandlers<N> {
             .all(|button| self.down(*button).is_empty() && self.up(*button).is_empty())
             && self.mouse_move.is_empty()
             && self.hover.is_empty()
+            && self.wheel.is_empty()
     }
 
     fn down(&self, button: PointerButton) -> &Vec<PointerHandler<MouseDownEvent, N>> {
@@ -318,6 +321,14 @@ fn register_listeners<N: 'static>(
             }
             let hovered = hitbox.is_hovered(window);
             target.1.hover[index](&target.0, hovered, window, cx);
+        });
+    }
+    for index in 0..handlers.wheel.len() {
+        let target = target.clone();
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                target.1.wheel[index](&target.0, event, window, cx);
+            }
         });
     }
 }

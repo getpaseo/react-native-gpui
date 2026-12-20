@@ -903,8 +903,10 @@ pub trait ComponentRenderer: Send + Sync + 'static {
 
 /// Watches the mounted tree. Used for navigation, overlays and anything that
 /// has to react to a component appearing, changing or going away.
-/// Watches the mounted tree. Used for navigation, overlays and anything that
-/// has to react to a component appearing, changing or going away.
+///
+/// A batch that only hands scroll views back the offsets they reported is not
+/// delivered: nothing in the tree changes, and applying it would repaint every
+/// scroll view.
 pub trait StoreObserver: Send + Sync + 'static {
     /// A component was created or inserted.
     fn on_mount(&self, node: &ComponentNode, handle: &StoreHandle, cx: &mut App);

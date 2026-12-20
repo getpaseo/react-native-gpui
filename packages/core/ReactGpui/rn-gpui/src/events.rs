@@ -7,7 +7,7 @@
 
 use crate::node_view::RNNodeView;
 use crate::store::{store_from, StoreGlobal};
-use gpui::{point, px, App, Pixels, Point, WeakEntity, Window};
+use gpui::{point, px, App, AppContext as _, Pixels, Point, WeakEntity, Window};
 use serde_json::{json, Map, Value};
 
 const POINTER_ID: i32 = 1;
@@ -972,8 +972,7 @@ fn shared_root_len(previous: &[i32], next: &[i32]) -> usize {
     shared
 }
 
-/// `target` is `None` over a subtree `pointerEvents` made untouchable, which
-/// leaves the old chain.
+/// `target` is `None` where nothing takes the pointer, which leaves every view.
 pub fn hover(window: &mut Window, cx: &mut App, target: Option<&Target>, position: Point<Pixels>) {
     let Some(store) = store_from(cx) else {
         return;
@@ -1039,9 +1038,44 @@ pub fn flush_hover_retarget(window: &mut Window, cx: &mut App) {
     let Some(store) = store_from(cx) else {
         return;
     };
-    if store.read(cx).hover_retarget_pending.replace(false) {
+    let store = store.read(cx);
+    // While content scrolls, the retarget waits for it to settle.
+    if store.hover_retarget_pending.replace(false) && store.scrolled_at.get().is_none() {
         retarget_hover(window, cx);
     }
+}
+
+/// How long content has to hold still before hover is worked out against it.
+const SCROLL_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Content scrolled under the pointer: what it is over is worked out once the
+/// scrolling settles, not on every tick. This must not update the store, which
+/// nearly every node reads while rendering: that would rebuild them all and
+/// cost every scroll view its scroll layer.
+pub(crate) fn retarget_hover_after_scroll(cx: &mut App) {
+    let Some(store) = store_from(cx) else {
+        return;
+    };
+    let (scrolled_at, window) = {
+        let store = store.read(cx);
+        (store.scrolled_at.clone(), store.window)
+    };
+    let now = cx.background_executor().now();
+    if scrolled_at.replace(Some(now)).is_some() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        while let Some(at) = scrolled_at.get() {
+            let still = cx.background_executor().now().saturating_duration_since(at);
+            if still >= SCROLL_SETTLE {
+                break;
+            }
+            cx.background_executor().timer(SCROLL_SETTLE - still).await;
+        }
+        scrolled_at.set(None);
+        let _ = cx.update_window(window, |_, window, cx| retarget_hover(window, cx));
+    })
+    .detach();
 }
 
 /// Sends the pointer's last position again, so what it is over is worked out

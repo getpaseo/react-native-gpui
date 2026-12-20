@@ -102,6 +102,9 @@ pub struct ViewStore {
     /// moves and its release follow.
     pub(crate) button_target: RefCell<Option<crate::events::Target>>,
     pub(crate) hover_retarget_pending: Rc<Cell<bool>>,
+    /// When a user scroll last moved content, until it has settled and hover
+    /// has been worked out against where it came to rest.
+    pub(crate) scrolled_at: Rc<Cell<Option<std::time::Instant>>>,
     /// Nodes a transition was started on and has not been seen to finish, for
     /// the test driver to keep drawing without scanning every node.
     pub(crate) transitioning: RefCell<std::collections::HashSet<i32>>,
@@ -167,6 +170,7 @@ impl ViewStore {
             buttons_held: Cell::new(0),
             button_target: RefCell::new(None),
             hover_retarget_pending: Rc::default(),
+            scrolled_at: Rc::default(),
             transitioning: RefCell::default(),
             top_inset: 0.0,
             active_touch_target: None,
@@ -655,6 +659,23 @@ impl ViewStore {
                 });
             });
         });
+    }
+
+    /// Whether `batch` is only Fabric handing scroll views back the offsets it
+    /// was told once they came to rest.
+    fn is_scroll_echo(&self, batch: &MountBatch, cx: &App) -> bool {
+        let resizes = batch.has_content_size
+            && self.surface_content_sizes.get(&batch.surface_id)
+                != Some(&(batch.content_width, batch.content_height));
+        !resizes
+            && !batch.ops.is_empty()
+            && batch.ops.iter().all(|op| {
+                op.kind == MountKind::Update
+                    && self
+                        .nodes
+                        .get(&op.tag)
+                        .is_some_and(|node| node.read(cx).is_scroll_echo(op))
+            })
     }
 
     pub fn apply_batch(&mut self, batch: MountBatch, cx: &mut Context<Self>) {
@@ -1579,6 +1600,16 @@ pub(crate) fn after_on_store(
         })
         .detach();
     });
+}
+
+/// Applies a batch Fabric mounted, unless it would change nothing on screen.
+/// Nearly every node reads the store while rendering, so even an update with
+/// nothing in it repaints them all and every scroll layer.
+pub(crate) fn apply_mount_batch(store: &Entity<ViewStore>, batch: MountBatch, cx: &mut App) {
+    if store.read(cx).is_scroll_echo(&batch, cx) {
+        return;
+    }
+    store.update(cx, |store, cx| store.apply_batch(batch, cx));
 }
 
 #[cfg(test)]

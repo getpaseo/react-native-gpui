@@ -2538,6 +2538,11 @@ fn idle_status(
             json!({"source": "wheel", "detail": "a wheel event is waiting for its JS handlers"}),
         );
     }
+    if store.scrolled_at.get().is_some() && !ignore.iter().any(|item| item == "wheel") {
+        busy.push(
+            json!({"source": "wheel", "detail": "a scroll has not settled, so hover is not yet worked out"}),
+        );
+    }
     if store.frame_hook.gesture_is_active() && !ignore.iter().any(|item| item == "gestures") {
         busy.push(json!({"source": "gestures", "detail": "native pointer gesture is active"}));
     }

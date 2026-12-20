@@ -1,0 +1,461 @@
+//! Real wheel and pointer input over mounted nodes: whether a scroll view keeps
+//! its scroll layer, and what hover JS is told while nothing it is over changes.
+
+use crate::events::POINTER_EVENTS_NONE;
+use crate::extensions::{register_store_observer, ComponentNode, StoreHandle, StoreObserver};
+use crate::mount_harness::{apply_ops, op, store_with_root, Mouse};
+use crate::store::{ViewStore, APP_SURFACE_ID};
+use gpui::{
+    point, px, AppContext as _, Entity, PlatformInput, ScrollDelta, ScrollEvent, TestAppContext,
+};
+use rn_gpui_sys::ffi::{MountBatch, MountKind, MountOp, RectF};
+use std::time::Duration;
+
+const ROWS: i32 = 40;
+const ROW_HEIGHT: f32 = 50.0;
+
+/// A node and its insertion at `index` under `parent`.
+fn node(
+    tag: i32,
+    parent: i32,
+    index: i32,
+    component: &'static str,
+    [x, y, w, h]: [f32; 4],
+    change: impl FnOnce(&mut MountOp),
+) -> [MountOp; 2] {
+    let mut create = op(MountKind::Create, tag, -1, component);
+    create.frame = RectF { x, y, w, h };
+    change(&mut create);
+    let mut insert = op(MountKind::Insert, tag, parent, component);
+    insert.index = index;
+    [create, insert]
+}
+
+fn mount(cx: &mut TestAppContext, nodes: Vec<[MountOp; 2]>) -> Entity<ViewStore> {
+    let store = store_with_root(cx);
+    cx.update(|_| crate::desktop::gpui_menu::set_menu_bar_visible(APP_SURFACE_ID as u32, false));
+    let window = store.read_with(cx, |store, _| store.window);
+    cx.update_window(window, |_, window, _| window.set_scroll_layers(true))
+        .unwrap();
+    apply_ops(cx, &store, nodes.into_iter().flatten().collect());
+    frame(cx, &store);
+    store
+}
+
+/// The end of one display frame: what was deferred runs and the next frame's
+/// callbacks fire. A test window draws as soon as something dirties it, so
+/// drawing here as well would add a frame in which nothing scrolled.
+fn frame(cx: &mut TestAppContext, store: &Entity<ViewStore>) {
+    cx.run_until_parked();
+    let window = store.read_with(cx, |store, _| store.window);
+    cx.update_window(window, |_, window, cx| {
+        window.simulate_next_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn wheel(cx: &mut TestAppContext, store: &Entity<ViewStore>, x: f32, y: f32, by: f32) {
+    let window = store.read_with(cx, |store, _| store.window);
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: point(px(x), px(y)),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-by))),
+                modifiers: Default::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+}
+
+/// The events sent to JS since the last call, as `(tag, name)`.
+fn events(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> Vec<(i32, String)> {
+    cx.run_until_parked();
+    cx.read_entity(store, |store, _| store.host.take_dispatched_events())
+        .into_iter()
+        .map(|(tag, name, _)| (tag, name))
+        .collect()
+}
+
+fn hover_edges(events: &[(i32, String)]) -> Vec<(i32, String)> {
+    events
+        .iter()
+        .filter(|(_, name)| name == "topPointerEnter" || name == "topPointerLeave")
+        .cloned()
+        .collect()
+}
+
+/// A scroll view over the whole window with a row per 50 points, each holding
+/// what `inside_row` adds under it.
+fn scroll_view(throttle: f32, inside_row: impl Fn(i32) -> Vec<[MountOp; 2]>) -> Vec<[MountOp; 2]> {
+    let content_height = ROWS as f32 * ROW_HEIGHT;
+    let mut nodes = vec![
+        node(1, -1, 0, "View", [0.0, 0.0, 200.0, 100.0], |_| {}),
+        node(2, 1, 0, "ScrollView", [0.0, 0.0, 200.0, 100.0], |op| {
+            op.extension_props_json = format!(
+                r#"{{"contentWidth":200,"contentHeight":{content_height},"scrollEventThrottle":{throttle}}}"#
+            );
+            op.view.background_color = 0xff20_2020;
+        }),
+    ];
+    for row in 0..ROWS {
+        let tag = 100 + row * 10;
+        nodes.push(node(
+            tag,
+            2,
+            row,
+            "View",
+            [0.0, row as f32 * ROW_HEIGHT, 200.0, ROW_HEIGHT],
+            |op| op.view.background_color = 0xff40_4040,
+        ));
+        nodes.extend(inside_row(tag));
+    }
+    nodes
+}
+
+/// Row actions that only show on hover: there, laid out and fully transparent.
+fn hidden_actions(row: i32) -> Vec<[MountOp; 2]> {
+    vec![
+        node(row + 1, row, 0, "View", [150.0, 10.0, 40.0, 30.0], |op| {
+            op.view.opacity = 0.0
+        }),
+        node(row + 2, row + 1, 0, "View", [0.0, 0.0, 40.0, 30.0], |op| {
+            op.view.background_color = 0xffff_0000
+        }),
+    ]
+}
+
+#[gpui::test]
+fn a_scroll_view_holding_invisible_containers_keeps_its_scroll_layer(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, hidden_actions));
+    let window = store.read_with(cx, |store, _| store.window);
+    // gpui-fast makes the layer once the container has scrolled.
+    for _ in 0..4 {
+        wheel(cx, &store, 20.0, 20.0, 3.0);
+        frame(cx, &store);
+    }
+    cx.update_window(window, |_, window, _| window.reset_layout_stats())
+        .unwrap();
+
+    for _ in 0..60 {
+        wheel(cx, &store, 20.0, 20.0, 3.0);
+        frame(cx, &store);
+    }
+
+    let stats = cx
+        .update_window(window, |_, window, _| window.layout_stats())
+        .unwrap();
+    assert_eq!(stats.layers_demoted, 0, "{stats:?}");
+    assert!(stats.layer_frames_composited > 54, "{stats:?}");
+}
+
+/// What Fabric mounts after a scroll pauses: the scroll view as it was, carrying
+/// the offset it was told.
+fn echo_scroll_offset(cx: &mut TestAppContext, store: &Entity<ViewStore>, offset: f32) {
+    let [mut update, _] = node(2, 1, 0, "ScrollView", [0.0, 0.0, 200.0, 100.0], |op| {
+        op.extension_props_json = format!(
+            r#"{{"contentWidth":200,"contentHeight":{},"scrollEventThrottle":16,"offsetX":0,"offsetY":{offset}}}"#,
+            ROWS as f32 * ROW_HEIGHT
+        );
+        op.view.background_color = 0xff20_2020;
+    });
+    update.kind = MountKind::Update;
+    let batch = MountBatch {
+        surface_id: APP_SURFACE_ID,
+        ops: vec![update],
+        ..Default::default()
+    };
+    cx.update(|cx| crate::store::apply_mount_batch(store, batch, cx));
+}
+
+/// Stands in for a module that watches the tree, as navigation does.
+struct Watcher;
+
+impl StoreObserver for Watcher {
+    fn on_mount(&self, _: &ComponentNode, _: &StoreHandle, _: &mut gpui::App) {}
+    fn on_update(&self, _: &ComponentNode, _: &ComponentNode, _: &StoreHandle, _: &mut gpui::App) {}
+    fn on_remove(&self, _: i32, _: &StoreHandle, _: &mut gpui::App) {}
+}
+
+#[gpui::test]
+fn scrolling_again_after_a_pause_keeps_the_scroll_layer(cx: &mut TestAppContext) {
+    register_store_observer(std::sync::Arc::new(Watcher));
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let window = store.read_with(cx, |store, _| store.window);
+    let mut offset = 0.0;
+    for gesture in 0..4 {
+        for _ in 0..10 {
+            wheel(cx, &store, 20.0, 20.0, 3.0);
+            frame(cx, &store);
+            offset += 3.0;
+        }
+        // gpui-fast holds hover still after a wheel event on the real clock,
+        // and redraws once the hold ends.
+        std::thread::sleep(Duration::from_millis(120));
+        cx.executor().advance_clock(Duration::from_millis(200));
+        frame(cx, &store);
+        echo_scroll_offset(cx, &store, offset);
+        frame(cx, &store);
+        if gesture == 0 {
+            cx.update_window(window, |_, window, _| window.reset_layout_stats())
+                .unwrap();
+        }
+    }
+
+    let stats = cx
+        .update_window(window, |_, window, _| window.layout_stats())
+        .unwrap();
+    assert_eq!(stats.layers_demoted, 0, "{stats:?}");
+    assert!(stats.layer_frames_composited > 24, "{stats:?}");
+}
+
+#[gpui::test]
+fn pointer_moves_over_a_pointer_events_none_overlay_keep_what_is_under_it_hovered(
+    cx: &mut TestAppContext,
+) {
+    let full = [0.0, 0.0, 200.0, 100.0];
+    let store = mount(
+        cx,
+        vec![
+            node(1, -1, 0, "View", full, |_| {}),
+            node(2, 1, 0, "View", full, |_| {}),
+            node(90, 1, 1, "View", full, |op| {
+                op.view.pointer_events = POINTER_EVENTS_NONE
+            }),
+            node(91, 90, 0, "View", full, |_| {}),
+        ],
+    );
+    let mouse = Mouse::new(cx, &store);
+    mouse.hover_to(cx, 20.0, 20.0);
+    events(cx, &store);
+
+    for x in 21..25 {
+        mouse.hover_to(cx, x as f32, 20.0);
+        let window = store.read_with(cx, |store, _| store.window);
+        cx.update_window(window, |_, window, cx| {
+            crate::events::retarget_hover(window, cx)
+        })
+        .unwrap();
+    }
+
+    let sent = events(cx, &store);
+    assert_eq!(hover_edges(&sent), vec![], "{sent:?}");
+}
+
+#[gpui::test]
+fn hover_follows_a_scroll_only_once_it_settles(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mouse = Mouse::new(cx, &store);
+    mouse.hover_to(cx, 20.0, 20.0);
+    frame(cx, &store);
+    assert_eq!(
+        cx.read_entity(&store, |store, _| store.hovered.borrow().first().copied()),
+        Some(100)
+    );
+    events(cx, &store);
+    let store_changed = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _observer = cx.update(|cx| {
+        let store_changed = store_changed.clone();
+        cx.observe(&store, move |_, _| {
+            store_changed.set(store_changed.get() + 1)
+        })
+    });
+
+    // Past the first row and on, a frame apart, without settling in between.
+    for _ in 0..6 {
+        wheel(cx, &store, 20.0, 20.0, 20.0);
+        cx.executor().advance_clock(Duration::from_millis(16));
+        frame(cx, &store);
+    }
+    let during = events(cx, &store);
+    assert_eq!(hover_edges(&during), vec![], "{during:?}");
+    assert_eq!(store_changed.get(), 0, "scrolling updated the view store");
+
+    cx.executor().advance_clock(Duration::from_millis(200));
+    frame(cx, &store);
+    frame(cx, &store);
+    let settled = events(cx, &store);
+    assert!(
+        settled.contains(&(100, "topPointerLeave".into()))
+            && settled.contains(&(120, "topPointerEnter".into())),
+        "{settled:?}"
+    );
+}
+
+#[gpui::test]
+fn wheel_ticks_within_one_frame_send_one_scroll_event(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    for _ in 0..4 {
+        wheel(cx, &store, 20.0, 20.0, 5.0);
+        cx.run_until_parked();
+    }
+    let sent = events(cx, &store);
+    let scrolls = sent
+        .iter()
+        .filter(|(tag, name)| *tag == 2 && name == "topScroll")
+        .count();
+    assert_eq!(scrolls, 1, "{sent:?}");
+
+    // The rest of the movement is reported once the frame is over.
+    cx.executor().advance_clock(Duration::from_millis(17));
+    frame(cx, &store);
+    let later = events(cx, &store);
+    assert!(later.contains(&(2, "topScroll".into())), "{later:?}");
+}
+
+/// A faded row with content, which only an offset the node applies itself can
+/// scroll.
+fn faded_content(row: i32) -> Vec<[MountOp; 2]> {
+    vec![
+        node(row + 1, row, 0, "View", [0.0, 0.0, 40.0, 30.0], |op| {
+            op.view.opacity = 0.5
+        }),
+        node(row + 2, row + 1, 0, "View", [0.0, 0.0, 40.0, 30.0], |_| {}),
+    ]
+}
+
+#[gpui::test]
+fn a_scroll_view_that_offsets_its_own_content_still_reports_the_scroll(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, faded_content));
+    events(cx, &store);
+
+    wheel(cx, &store, 20.0, 20.0, 20.0);
+    cx.run_until_parked();
+
+    let offsets: Vec<f64> = cx
+        .read_entity(&store, |store, _| store.host.take_dispatched_events())
+        .into_iter()
+        .filter(|(tag, name, _)| *tag == 2 && name == "topScroll")
+        .filter_map(|(_, _, payload)| payload["contentOffset"]["y"].as_f64())
+        .collect();
+    assert_eq!(offsets, vec![20.0]);
+}
+
+/// Flicks a list inside the first row of a scroll view whose rows hold what
+/// `inside_row` adds, and asserts the scroll view around it stayed put.
+fn flick_a_nested_list(cx: &mut TestAppContext, inside_row: fn(i32) -> Vec<[MountOp; 2]>) {
+    let store = mount(
+        cx,
+        scroll_view(16.0, |row| {
+            let mut nodes = inside_row(row);
+            if row == 100 {
+                let size = [0.0, 0.0, 200.0, ROW_HEIGHT];
+                nodes.push(node(500, row, 1, "ScrollView", size, |op| {
+                    op.extension_props_json =
+                        r#"{"contentWidth":200,"contentHeight":2000,"scrollEventThrottle":16}"#
+                            .into();
+                }));
+                nodes.push(node(501, 500, 0, "View", [0.0, 0.0, 200.0, 2000.0], |_| {}));
+            }
+            nodes
+        }),
+    );
+    events(cx, &store);
+
+    for _ in 0..4 {
+        // The flick speed is read off the real clock.
+        std::thread::sleep(Duration::from_millis(15));
+        wheel(cx, &store, 20.0, 20.0, 40.0);
+        frame(cx, &store);
+    }
+    // Past the pause after which the flick is carried on.
+    for _ in 0..10 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        frame(cx, &store);
+    }
+
+    let scrolled: std::collections::BTreeSet<_> = events(cx, &store)
+        .into_iter()
+        .filter(|(_, name)| name == "topScroll" || name == "topMomentumScrollBegin")
+        .collect();
+    assert_eq!(
+        scrolled.into_iter().collect::<Vec<_>>(),
+        vec![
+            (500, "topMomentumScrollBegin".to_owned()),
+            (500, "topScroll".to_owned())
+        ]
+    );
+}
+
+#[gpui::test]
+fn a_flick_in_a_nested_list_leaves_the_scroll_view_around_it(cx: &mut TestAppContext) {
+    flick_a_nested_list(cx, |_| Vec::new());
+}
+
+#[gpui::test]
+fn a_flick_in_a_nested_list_leaves_a_manual_offset_view_around_it(cx: &mut TestAppContext) {
+    flick_a_nested_list(cx, faded_content);
+}
+
+/// The speed of a flick is read from when its events arrived, not from when
+/// the scroll view gets to them.
+#[gpui::test]
+fn a_flick_delivered_in_one_update_is_still_carried_on(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let window = store.read_with(cx, |store, _| store.window);
+    events(cx, &store);
+
+    cx.update_window(window, |_, window, cx| {
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(15));
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(20.0), px(20.0)),
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(-40.0))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(200));
+
+    let sent = events(cx, &store);
+    assert!(
+        sent.contains(&(2, "topMomentumScrollBegin".into())),
+        "{sent:?}"
+    );
+}
+
+/// A mouse-wheel tick is no part of a touchpad flick: what the touchpad moved
+/// before and after it does not add up to one.
+#[gpui::test]
+fn scrolls_parted_by_a_wheel_tick_are_not_carried_on_as_a_flick(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let window = store.read_with(cx, |store, _| store.window);
+    let tick = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(20.0), px(20.0)),
+                    delta: ScrollDelta::Lines(point(0.0, 0.0)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+    };
+    events(cx, &store);
+
+    for _ in 0..4 {
+        // The flick speed is read off the real clock.
+        std::thread::sleep(Duration::from_millis(15));
+        tick(cx);
+        wheel(cx, &store, 20.0, 20.0, 40.0);
+    }
+    cx.executor().advance_clock(Duration::from_millis(200));
+
+    let carried: Vec<_> = events(cx, &store)
+        .into_iter()
+        .filter(|(_, name)| name == "topMomentumScrollBegin")
+        .collect();
+    assert_eq!(carried, Vec::<(i32, String)>::new());
+}
