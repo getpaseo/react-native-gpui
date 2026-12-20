@@ -28,6 +28,20 @@ pub(super) struct RowSpan {
     pub height: f32,
 }
 
+/// The unrounded `(ascent, descent)` of `font` at `font_size`.
+pub(super) fn font_extent(
+    fonts: &gpui::TextSystem,
+    font: &gpui::Font,
+    font_size: f32,
+) -> (f32, f32) {
+    let id = fonts.resolve_font(font);
+    let size = px(font_size);
+    (
+        f32::from(fonts.ascent(id, size)),
+        f32::from(fonts.descent(id, size)).abs(),
+    )
+}
+
 /// The ascent and descent of the tallest font a shaped line uses, fallback
 /// fonts included and emoji left out, unrounded.
 pub(super) fn content_extent(
@@ -204,7 +218,11 @@ impl WrappedRows {
                     .min(line.len())
             })
             .collect();
-        let ascent = f32::from(line.ascent());
+        let (ascent, descent) = if line.runs().is_empty() {
+            self.extent
+        } else {
+            (f32::from(line.ascent()), f32::from(line.descent()))
+        };
         starts
             .iter()
             .enumerate()
@@ -223,7 +241,7 @@ impl WrappedRows {
                     },
                     height: self.line_height,
                     ascent,
-                    descent: f32::from(line.descent()),
+                    descent,
                 }
             })
             .collect()

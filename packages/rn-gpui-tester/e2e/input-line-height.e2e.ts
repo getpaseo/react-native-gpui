@@ -59,3 +59,23 @@ test('a multiline input takes the height of its text as soon as the text changes
   await input.press('backspace');
   expect(await height('line-multiline')).toBe(oneRow);
 });
+
+test('a multiline input without lineHeight grows by one full row on each enter', async () => {
+  const input = app.getByTestId('line-multiline-natural');
+  const [node] = await app.query('testID', 'line-multiline-natural', true);
+  const oneRow = await height('line-text-15');
+  const hEmpty = await height('line-multiline-natural');
+  await input.type('a');
+  const hOneChar = await height('line-multiline-natural');
+  await input.press('enter');
+  const hOneEnter = await height('line-multiline-natural');
+  await input.press('enter');
+  const hTwoEnters = await height('line-multiline-natural');
+  await app.typeText(node.tag, 't');
+  await app.waitForIdle();
+  const hAfterT = await height('line-multiline-natural');
+  expect(hOneChar).toBe(hEmpty);
+  expect(hOneEnter).toBe(oneRow * 2);
+  expect(hTwoEnters).toBe(oneRow * 3);
+  expect(hAfterT).toBe(oneRow * 3);
+});

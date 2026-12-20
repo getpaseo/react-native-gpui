@@ -8,7 +8,7 @@
 
 use super::{
     device_scale,
-    line::{browser_baseline, content_extent, natural_line_height, Row, RowSpan},
+    line::{browser_baseline, content_extent, font_extent, natural_line_height, Row, RowSpan},
     ROUNDING_SLACK,
 };
 use gpui::{point, px, Bounds, Pixels, ShapedLine, SharedString, TextAlign, TextRun};
@@ -293,10 +293,7 @@ impl Shaper<'_> {
         }
         if pieces.is_empty() {
             if let Some((run_box, font)) = blank {
-                let id = self.fonts.resolve_font(font);
-                let size = px(run_box.size);
-                ascent = f32::from(self.fonts.ascent(id, size));
-                descent = f32::from(self.fonts.descent(id, size)).abs();
+                (ascent, descent) = font_extent(self.fonts, font, run_box.size);
                 line_height = self.line_height_with(run_box.line_height, ascent, descent);
             }
         }

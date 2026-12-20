@@ -12,7 +12,7 @@ use gpui::{
     canvas, font, point, prelude::*, px, App, ContentMask, Font, FontStyle, FontWeight,
     SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle,
 };
-use line::{content_extent, natural_line_height, ParagraphLine, WrappedRows};
+use line::{content_extent, font_extent, natural_line_height, ParagraphLine, WrappedRows};
 use rn_gpui_sys::ffi::{LineFlat, MeasureResult, ParagraphFlat, TextFragmentFlat};
 use std::{
     borrow::Cow,
@@ -760,6 +760,20 @@ fn scaled(paragraph: &ParagraphFlat, scale: f32) -> ParagraphFlat {
     next
 }
 
+/// The paragraph's fallback font and size for empty lines or empty paragraphs.
+fn base_font_and_size(paragraph: &ParagraphFlat) -> (Font, f32) {
+    let base_fragment = paragraph
+        .fragments
+        .iter()
+        .find(|fragment| !fragment.text.is_empty())
+        .or_else(|| paragraph.fragments.first());
+    let font_size = base_fragment
+        .map(|fragment| font_size_of(fragment.font_size))
+        .unwrap_or(14.0);
+    let base_font = base_fragment.map(font_of).unwrap_or_default();
+    (base_font, font_size)
+}
+
 impl TextService {
     /// The largest scale, down to the paragraph's minimum, at which the text
     /// fits in `max_lines`; the paragraph at that scale, without the fit flag.
@@ -850,19 +864,8 @@ impl TextService {
         let measured_width = lines.iter().map(ParagraphLine::width).fold(0.0, f32::max);
         let mut measured_height: f32 = lines.iter().map(ParagraphLine::height).sum();
         if paragraph.measure_empty_line {
-            let base_fragment = paragraph
-                .fragments
-                .iter()
-                .find(|fragment| !fragment.text.is_empty())
-                .or_else(|| paragraph.fragments.first());
-            let font_size = base_fragment
-                .map(|fragment| font_size_of(fragment.font_size))
-                .unwrap_or(14.0);
-            let base_font = base_fragment.map(font_of).unwrap_or_default();
-            let font_id = self.text_system.resolve_font(&base_font);
-            let size = px(font_size);
-            let ascent = f32::from(self.text_system.ascent(font_id, size));
-            let descent = f32::from(self.text_system.descent(font_id, size)).abs();
+            let (base_font, font_size) = base_font_and_size(paragraph);
+            let (ascent, descent) = font_extent(&self.text_system, &base_font, font_size);
             measured_height =
                 explicit_line_height.unwrap_or_else(|| natural_line_height(ascent, descent));
         }
@@ -898,15 +901,7 @@ impl TextService {
         width: f32,
         explicit_line_height: Option<f32>,
     ) -> (Vec<ParagraphLine>, bool) {
-        let base_fragment = paragraph
-            .fragments
-            .iter()
-            .find(|fragment| !fragment.text.is_empty())
-            .or_else(|| paragraph.fragments.first());
-        let font_size = base_fragment
-            .map(|fragment| font_size_of(fragment.font_size))
-            .unwrap_or(14.0);
-        let base_font = base_fragment.map(font_of).unwrap_or_default();
+        let (base_font, font_size) = base_font_and_size(paragraph);
 
         let mut wrap_width = width;
         let mut fits = false;
@@ -970,13 +965,17 @@ impl TextService {
         let lines = shaped_lines
             .into_iter()
             .map(|line| {
-                let extent = content_extent(
-                    &self.text_system,
-                    line.ascent(),
-                    line.descent(),
-                    line.runs(),
-                    font_size,
-                );
+                let extent = if line.runs().is_empty() {
+                    font_extent(&self.text_system, &base_font, font_size)
+                } else {
+                    content_extent(
+                        &self.text_system,
+                        line.ascent(),
+                        line.descent(),
+                        line.runs(),
+                        font_size,
+                    )
+                };
                 let line_height =
                     explicit_line_height.unwrap_or_else(|| natural_line_height(extent.0, extent.1));
                 ParagraphLine::Wrapped(WrappedRows {
@@ -2043,5 +2042,70 @@ mod rich_text_tests {
         let extent = measure_rich_text(&paragraph, Some(240.0)).expect("text service installed");
         let _element =
             rich_text_element(&paragraph, extent.width, extent.height).into_any_element();
+    }
+}
+
+#[cfg(test)]
+mod empty_line_tests {
+    use super::{install_measure_handler, measure_text, TextGeometry, TextStyle};
+    use rn_gpui_sys::ffi::{ParagraphFlat, TextFragmentFlat};
+
+    fn shape_geometry(text: &str, family: &str, size: f32) -> TextGeometry {
+        let paragraph = ParagraphFlat {
+            fragments: vec![TextFragmentFlat {
+                text: text.to_string(),
+                font_family: family.to_string(),
+                font_size: size,
+                line_height: 0.0,
+                font_weight: 400,
+                color: 0xff00_0000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        TextGeometry::shape(&paragraph, 300.0, 0.0).expect("text service installed")
+    }
+
+    #[gpui::test]
+    fn empty_lines_without_line_height_keep_active_font_height(cx: &mut gpui::TestAppContext) {
+        cx.update(install_measure_handler);
+        for (family, size) in [("", 15.0), ("monospace", 24.0)] {
+            let style = TextStyle {
+                family: family.to_string(),
+                size,
+                line_height: 0.0,
+                ..Default::default()
+            };
+            let one_line = measure_text("a", &style, None)
+                .expect("text service installed")
+                .height;
+            assert!(one_line > 1.0, "{family} at {size}px gave {one_line}");
+
+            for (text, expected_lines) in [("", 1usize), ("a\n", 2), ("a\n\n\nb", 4)] {
+                let measured = measure_text(text, &style, None)
+                    .expect("text service installed")
+                    .height;
+                let expected = one_line * expected_lines as f32;
+                assert!(
+                    (measured - expected).abs() < 0.01,
+                    "measure_text({text:?}, family={family:?}, size={size}) was {measured}, expected {expected}"
+                );
+
+                let geometry = shape_geometry(text, family, size);
+                assert_eq!(geometry.rows().len(), expected_lines);
+                for (index, row) in geometry.rows().iter().enumerate() {
+                    assert!(
+                        (row.height - one_line).abs() < 0.01,
+                        "row {index} of {text:?} (family={family:?}, size={size}) was {}, expected {one_line}",
+                        row.height
+                    );
+                }
+                assert!(
+                    (geometry.height() - expected).abs() < 0.01,
+                    "geometry height of {text:?} (family={family:?}, size={size}) was {}, expected {expected}",
+                    geometry.height()
+                );
+            }
+        }
     }
 }

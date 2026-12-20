@@ -2,7 +2,8 @@
 //! mouse events and the input-method handler, read back through the events JS
 //! receives and the handler the OS reads.
 
-use super::input::input_line_height;
+use super::input::{content_height, input_line_height};
+use super::layout::InputLayout;
 use crate::node_view::RNNodeView;
 use crate::store::test_support::{
     activate, apply, create, draw, focus_node, insert, op, store_with_root,
@@ -43,13 +44,13 @@ struct Input {
     node: Entity<RNNodeView>,
 }
 
-fn paragraph(text: &str) -> ParagraphFlat {
+fn paragraph(text: &str, font_family: &str, font_size: f32, line_height: f32) -> ParagraphFlat {
     ParagraphFlat {
         fragments: vec![TextFragmentFlat {
             text: text.to_string(),
-            font_family: "monospace".into(),
-            font_size: 14.0,
-            line_height: 20.0,
+            font_family: font_family.into(),
+            font_size,
+            line_height,
             font_weight: 400,
             color: 0xff000000,
             ..Default::default()
@@ -58,7 +59,13 @@ fn paragraph(text: &str) -> ParagraphFlat {
     }
 }
 
-fn mount(cx: &mut TestAppContext, spec: Spec) -> Input {
+fn mount_with(
+    cx: &mut TestAppContext,
+    spec: Spec,
+    font_family: &str,
+    font_size: f32,
+    line_height: f32,
+) -> Input {
     cx.update(crate::text::install_measure_handler);
     let (store, _root) = store_with_root(cx);
     let window = cx.read_entity(&store, |store, _| store.window);
@@ -73,7 +80,7 @@ fn mount(cx: &mut TestAppContext, spec: Spec) -> Input {
     input.extension_props_json =
         serde_json::json!({"text": spec.text, "multiline": true, "eventCount": 0}).to_string();
     input.has_paragraph = true;
-    input.paragraph = paragraph(spec.text);
+    input.paragraph = paragraph(spec.text, font_family, font_size, line_height);
     apply(cx, &store, vec![input, insert(1, -1)]);
     draw(cx, window);
     focus_node(cx, &store, window, 1);
@@ -86,6 +93,10 @@ fn mount(cx: &mut TestAppContext, spec: Spec) -> Input {
     input.select(spec.text.len()..spec.text.len(), cx);
     input.take_events(cx);
     input
+}
+
+fn mount(cx: &mut TestAppContext, spec: Spec) -> Input {
+    mount_with(cx, spec, "monospace", 14.0, 20.0)
 }
 
 impl Input {
@@ -223,6 +234,18 @@ impl Input {
 
     fn scroll_y(&self, cx: &mut TestAppContext) -> f32 {
         cx.read_entity(&self.node, |node, _| node.input().scroll_y)
+    }
+
+    fn caret_rect(&self, cx: &mut TestAppContext) -> rn_gpui_sys::ffi::RectF {
+        cx.read_entity(&self.node, |node, _| {
+            InputLayout::of(node)
+                .expect("a text input has a layout")
+                .caret(node.input().caret_place())
+        })
+    }
+
+    fn content_height(&self, cx: &mut TestAppContext) -> f32 {
+        cx.read_entity(&self.node, |node, _| content_height(node))
     }
 
     /// React laying the input out at another height, as it does once the text
@@ -660,4 +683,53 @@ fn an_input_that_grows_to_fit_its_text_shows_the_first_row_again(cx: &mut TestAp
         0.0,
         "once the box fits both rows nothing is scrolled out of sight"
     );
+}
+
+#[gpui::test]
+fn multiline_input_without_line_height_keeps_caret_and_row_height_across_empty_lines(
+    cx: &mut TestAppContext,
+) {
+    let input = mount_with(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 120.0,
+        },
+        "",
+        15.0,
+        0.0,
+    );
+    let empty_caret = input.caret_rect(cx);
+    let empty_content = input.content_height(cx);
+    let empty_bounds = input.bounds_for_range(cx, 0..0);
+
+    input.type_text(cx, "a");
+    let one_row = input.content_height(cx);
+    assert!(one_row > 1.0, "expected natural line height, got {one_row}");
+    assert_eq!(input.caret_rect(cx).h, one_row);
+    assert_eq!(empty_caret.h, one_row, "empty input caret collapsed");
+    assert_eq!(
+        empty_content, one_row,
+        "empty input content_height collapsed"
+    );
+    assert_eq!(f32::from(empty_bounds.size.height), one_row);
+
+    input.press(cx, "enter");
+    assert_eq!(input.text(cx), "a\n");
+    assert_eq!(input.caret_rect(cx).h, one_row);
+    assert_eq!(input.caret_rect(cx).y, one_row);
+    assert_eq!(input.content_height(cx), one_row * 2.0);
+
+    input.press(cx, "enter");
+    assert_eq!(input.text(cx), "a\n\n");
+    assert_eq!(input.caret_rect(cx).h, one_row);
+    assert_eq!(input.caret_rect(cx).y, one_row * 2.0);
+    assert_eq!(input.content_height(cx), one_row * 3.0);
+
+    input.type_text(cx, "t");
+    assert_eq!(input.text(cx), "a\n\nt");
+    assert_eq!(input.caret_rect(cx).h, one_row);
+    assert_eq!(input.caret_rect(cx).y, one_row * 2.0);
+    assert_eq!(input.content_height(cx), one_row * 3.0);
 }
