@@ -488,7 +488,7 @@ mod tests {
         }
     }
 
-    const SCREENS: &[&str] = &["RNSScreen", "RNSScreenStack"];
+    const WATCHED: &[&str] = &["AcmeScreen", "AcmeStack"];
 
     fn record(components: Option<&'static [&'static str]>) -> Calls {
         let calls = Calls::default();
@@ -507,7 +507,7 @@ mod tests {
     #[test]
     fn a_filtered_observer_lets_batches_it_does_not_read_fold() {
         let _exclusive = exclusive_observers();
-        record(Some(SCREENS));
+        record(Some(WATCHED));
 
         let folded = coalesce(vec![drag_step(1.0), drag_step(2.0), drag_step(3.0)]);
 
@@ -519,7 +519,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let _exclusive = exclusive_observers();
-        let calls = record(Some(SCREENS));
+        let calls = record(Some(WATCHED));
         let store = store_with_root(cx);
         mount(&store, cx);
 
@@ -534,19 +534,19 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let _exclusive = exclusive_observers();
-        let calls = record(Some(SCREENS));
+        let calls = record(Some(WATCHED));
         let store = store_with_root(cx);
         mount(&store, cx);
-        let mut screen = op(MountKind::Create, 10, -1, "RNSScreen");
+        let mut screen = op(MountKind::Create, 10, -1, "AcmeScreen");
         screen.index = 8;
         crate::mount_harness::apply_ops(
             cx,
             &store,
-            vec![screen, op(MountKind::Insert, 10, 1, "RNSScreen")],
+            vec![screen, op(MountKind::Insert, 10, 1, "AcmeScreen")],
         );
         calls.lock().unwrap().clear();
         let mut moved = layout(10, 3.0, 50.0);
-        moved.component = "RNSScreen";
+        moved.component = "AcmeScreen";
 
         let folded = coalesce(vec![
             drag_step(1.0),
