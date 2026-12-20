@@ -701,7 +701,7 @@ impl ViewStore {
             Default::default();
         let handle = crate::extensions::StoreHandle::queued(store, commands.clone());
         let host_reports = self.host_reports.clone();
-        let observers = crate::extensions::store_observers();
+        let observers = crate::extensions::observers_reading(&batch);
         if !observers.is_empty() {
             let batch_view = crate::extensions::BatchView {
                 surface_id,

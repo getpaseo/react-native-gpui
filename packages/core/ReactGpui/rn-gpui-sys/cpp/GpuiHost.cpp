@@ -28,6 +28,7 @@
 #include <react/renderer/runtimescheduler/RuntimeSchedulerBinding.h>
 #include <react/renderer/runtimescheduler/RuntimeSchedulerCallInvoker.h>
 #include <react/renderer/scheduler/Scheduler.h>
+#include <react/renderer/uimanager/UIManagerBinding.h>
 #include <react/runtime/PlatformTimerRegistryImpl.h>
 #include <react/runtime/ReactHost.h>
 #if LOOM_RENDERER
@@ -499,14 +500,18 @@ GpuiHost::GpuiHost(
         return loomHost_->surfaceContentSize(surfaceId);
       });
 #else
-  mountingManager_ = std::make_shared<GpuiMountingManager>(
-      [this](SurfaceId surfaceId) {
-        reactHost_->runOnScheduler([surfaceId](Scheduler& scheduler) {
-          scheduler.reportMount(surfaceId);
-        });
-      },
-      [this](SurfaceId surfaceId) {
-        return reactHost_->surfaceContentSize(surfaceId);
+  mountingManager_ =
+      std::make_shared<GpuiMountingManager>([this](SurfaceId surfaceId) {
+        // A commit can mount while it still holds the shadow tree registry's
+        // shared lock, and `reportMount` takes that lock again. A surface
+        // starting on the main thread waits for it exclusively in between and
+        // both deadlock, so report from a later JavaScript task.
+        reactHost_->runOnRuntimeScheduler(
+            [surfaceId](facebook::jsi::Runtime& runtime) {
+              if (auto binding = UIManagerBinding::getBinding(runtime)) {
+                binding->getUIManager().reportMount(surfaceId);
+              }
+            });
       });
 #endif
 

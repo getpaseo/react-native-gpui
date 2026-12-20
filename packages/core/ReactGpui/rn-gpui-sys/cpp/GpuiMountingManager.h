@@ -66,9 +66,10 @@ class GpuiImageLoader final : public IImageLoader {
 
 class GpuiMountingManager : public IMountingManager {
  public:
-  /// `contentSize` returns the size a surface's root was laid out at, or
-  /// nothing when the surface is not running. It is asked once per mount batch,
-  /// which is what a `FitContent` surface reports back to GPUI.
+  /// A batch carries the size its surface's root was laid out at, which is what
+  /// a `FitContent` surface reports back to GPUI. `applyMutations` reads it
+  /// from the root's own update. `contentSize` is for a host that builds
+  /// batches without one (the Loom host), and is asked once per batch.
   explicit GpuiMountingManager(
       std::function<void(SurfaceId)>&& onAfterMount,
       std::function<std::optional<facebook::react::Size>(SurfaceId)>&&

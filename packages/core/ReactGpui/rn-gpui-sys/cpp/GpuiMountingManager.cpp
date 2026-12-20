@@ -296,16 +296,23 @@ void GpuiMountingManager::notifyDeleted(Tag tag) {
   }
 }
 
+namespace {
+/// A surface that laid out to nothing keeps the size it last reported.
+void setContentSize(MountBatch& batch, const Size& size) {
+  if (size.width > 0.f || size.height > 0.f) {
+    batch.content_width = size.width;
+    batch.content_height = size.height;
+    batch.has_content_size = true;
+  }
+}
+} // namespace
+
 MountBatch GpuiMountingManager::beginBatch(SurfaceId surfaceId) {
   MountBatch batch;
   batch.surface_id = surfaceId;
   if (contentSize_) {
     if (auto size = contentSize_(surfaceId)) {
-      if (size->width > 0.f || size->height > 0.f) {
-        batch.content_width = size->width;
-        batch.content_height = size->height;
-        batch.has_content_size = true;
-      }
+      setContentSize(batch, *size);
     }
   }
   return batch;
@@ -319,6 +326,14 @@ void GpuiMountingManager::applyMutations(
   for (const auto& mutation : mutations) {
     batch.ops.push_back(buildMountOp(mutation));
     observeMutation(surfaceId, mutation);
+    // A resized root is an update under the surface's own tag. Asking React for
+    // the size instead would lock its shadow tree registry, which the commit
+    // that is mounting can already hold.
+    if (mutation.type == ShadowViewMutation::Update &&
+        mutation.newChildShadowView.tag == surfaceId) {
+      setContentSize(
+          batch, mutation.newChildShadowView.layoutMetrics.frame.size);
+    }
   }
   submitBatch(surfaceId, std::move(batch));
 }
