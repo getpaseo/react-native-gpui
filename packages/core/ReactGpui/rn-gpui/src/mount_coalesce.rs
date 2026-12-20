@@ -17,12 +17,23 @@ use std::collections::HashMap;
 /// Folding a run drops every update that a later update to the same node
 /// overwrites. What the dropped ops carried is gone from the tree on both paths.
 pub(crate) fn coalesce(batches: Vec<MountBatch>) -> Vec<MountBatch> {
-    // A store observer is told about each op, with the node as it was before
-    // it, so it has to see every one.
-    if batches.len() < 2 || !crate::extensions::store_observers().is_empty() {
+    if batches.len() < 2 {
         return batches;
     }
-    fold(batches)
+    // A store observer is told about each op, with the node as it was before
+    // it, so a batch one reads is applied as it came and ends the run.
+    let mut coalesced = Vec::with_capacity(batches.len());
+    let mut unread = Vec::new();
+    for batch in batches {
+        if crate::extensions::observers_reading(&batch).is_empty() {
+            unread.push(batch);
+        } else {
+            coalesced.extend(fold(std::mem::take(&mut unread)));
+            coalesced.push(batch);
+        }
+    }
+    coalesced.extend(fold(unread));
+    coalesced
 }
 
 fn fold(batches: Vec<MountBatch>) -> Vec<MountBatch> {
@@ -118,6 +129,10 @@ fn release(op: MountOp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extensions::{
+        exclusive_observers, register_store_observer, BatchView, ComponentNode, StoreHandle,
+        StoreObserver, TreeView,
+    };
     use crate::mount_harness::{op, store_with_root};
     use crate::store::APP_SURFACE_ID;
     use rn_gpui_sys::ffi::{ParagraphFlat, RectF, TextFragmentFlat};
@@ -419,5 +434,141 @@ mod tests {
         apply(&folded_store, cx, folded);
 
         assert_eq!(held(&folded_store, cx), expected);
+    }
+
+    /// The hooks an observer was called through, in order.
+    type Calls = std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+    struct Recorder {
+        components: Option<&'static [&'static str]>,
+        calls: Calls,
+    }
+
+    impl Recorder {
+        fn called(&self, hook: &'static str) {
+            self.calls.lock().unwrap().push(hook);
+        }
+    }
+
+    impl StoreObserver for Recorder {
+        fn observed_components(&self) -> Option<&'static [&'static str]> {
+            self.components
+        }
+        fn on_mount(&self, _: &ComponentNode, _: &StoreHandle, _: &mut gpui::App) {
+            self.called("on_mount");
+        }
+        fn on_update(
+            &self,
+            _: &ComponentNode,
+            _: &ComponentNode,
+            _: &StoreHandle,
+            _: &mut gpui::App,
+        ) {
+            self.called("on_update");
+        }
+        fn on_remove(&self, _: i32, _: &StoreHandle, _: &mut gpui::App) {
+            self.called("on_remove");
+        }
+        fn before_batch(&self, _: &BatchView, _: &TreeView, _: &StoreHandle, _: &mut gpui::App) {
+            self.called("before_batch");
+        }
+        fn on_insert(
+            &self,
+            _: &ComponentNode,
+            _: i32,
+            _: &[i32],
+            _: &TreeView,
+            _: &StoreHandle,
+            _: &mut gpui::App,
+        ) {
+            self.called("on_insert");
+        }
+        fn after_batch(&self, _: &TreeView, _: &StoreHandle, _: &mut gpui::App) {
+            self.called("after_batch");
+        }
+    }
+
+    const WATCHED: &[&str] = &["AcmeScreen", "AcmeStack"];
+
+    fn record(components: Option<&'static [&'static str]>) -> Calls {
+        let calls = Calls::default();
+        register_store_observer(std::sync::Arc::new(Recorder {
+            components,
+            calls: calls.clone(),
+        }));
+        calls
+    }
+
+    /// What a drag queues up: the frames of a view and a paragraph.
+    fn drag_step(x: f32) -> MountBatch {
+        batch(vec![layout(2, x, 50.0), text(3, x, "words")])
+    }
+
+    #[test]
+    fn a_filtered_observer_lets_batches_it_does_not_read_fold() {
+        let _exclusive = exclusive_observers();
+        record(Some(WATCHED));
+
+        let folded = coalesce(vec![drag_step(1.0), drag_step(2.0), drag_step(3.0)]);
+
+        assert_eq!(folded.len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_filtered_observer_is_not_called_for_batches_it_does_not_read(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _exclusive = exclusive_observers();
+        let calls = record(Some(WATCHED));
+        let store = store_with_root(cx);
+        mount(&store, cx);
+
+        apply(&store, cx, coalesce(vec![drag_step(1.0), drag_step(2.0)]));
+
+        let seen = calls.lock().unwrap().clone();
+        assert_eq!(seen, Vec::<&str>::new());
+    }
+
+    #[gpui::test]
+    fn a_batch_a_filtered_observer_reads_is_kept_apart_and_delivered(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _exclusive = exclusive_observers();
+        let calls = record(Some(WATCHED));
+        let store = store_with_root(cx);
+        mount(&store, cx);
+        let mut screen = op(MountKind::Create, 10, -1, "AcmeScreen");
+        screen.index = 8;
+        crate::mount_harness::apply_ops(
+            cx,
+            &store,
+            vec![screen, op(MountKind::Insert, 10, 1, "AcmeScreen")],
+        );
+        calls.lock().unwrap().clear();
+        let mut moved = layout(10, 3.0, 50.0);
+        moved.component = "AcmeScreen";
+
+        let folded = coalesce(vec![
+            drag_step(1.0),
+            drag_step(2.0),
+            batch(vec![moved]),
+            drag_step(4.0),
+            drag_step(5.0),
+        ]);
+
+        assert_eq!(folded.len(), 3);
+        apply(&store, cx, folded);
+        let seen = calls.lock().unwrap().clone();
+        assert_eq!(seen, vec!["before_batch", "on_update", "after_batch"]);
+    }
+
+    #[test]
+    fn an_observer_that_reads_everything_keeps_every_batch() {
+        let _exclusive = exclusive_observers();
+        record(None);
+
+        let folded = coalesce(vec![drag_step(1.0), drag_step(2.0)]);
+
+        assert_eq!(folded.len(), 2);
     }
 }

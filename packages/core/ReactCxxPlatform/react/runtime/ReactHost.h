@@ -26,7 +26,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -100,8 +99,6 @@ class ReactHost {
   std::unordered_set<SurfaceId> getRunningSurfaces() const noexcept;
 
   void runOnScheduler(std::function<void(Scheduler &scheduler)> &&task) const;
-
-  std::optional<Size> surfaceContentSize(SurfaceId surfaceId) const;
 
   void runOnRuntimeScheduler(
       std::function<void(jsi::Runtime &runtime)> &&task,

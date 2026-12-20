@@ -183,6 +183,7 @@ impl StoreObserver for Watcher {
 
 #[gpui::test]
 fn scrolling_again_after_a_pause_keeps_the_scroll_layer(cx: &mut TestAppContext) {
+    let _exclusive = crate::extensions::exclusive_observers();
     register_store_observer(std::sync::Arc::new(Watcher));
     let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
     let window = store.read_with(cx, |store, _| store.window);

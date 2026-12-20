@@ -1,7 +1,7 @@
 pub mod input;
 
 use gpui::{AnyElement, App, Window};
-use rn_gpui_sys::ffi::RectF;
+use rn_gpui_sys::ffi::{MountBatch, RectF};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -921,6 +921,18 @@ pub trait StoreObserver: Send + Sync + 'static {
     /// A component was deleted.
     fn on_remove(&self, tag: i32, handle: &StoreHandle, cx: &mut App);
 
+    /// The component names this observer reads, or `None` for every one.
+    ///
+    /// A mount batch with no op on a named component reaches none of the hooks
+    /// for this observer. A batch with one reaches them all, for every op in it.
+    /// While a module animates a layout prop, core folds the batches no
+    /// observer reads, so name every component a hook looks for, including
+    /// those it only needs to see deleted. `on_transition_frame` belongs to no
+    /// batch and is not filtered.
+    fn observed_components(&self) -> Option<&'static [&'static str]> {
+        None
+    }
+
     /// The whole batch, before any of it is applied.
     fn before_batch(
         &self,
@@ -1126,6 +1138,17 @@ pub fn store_observers() -> Vec<Arc<dyn StoreObserver>> {
         .lock()
         .expect("store observer registry poisoned")
         .clone()
+}
+
+/// The observers a mount batch is delivered to, in registration order.
+pub(crate) fn observers_reading(batch: &MountBatch) -> Vec<Arc<dyn StoreObserver>> {
+    let mut observers = store_observers();
+    observers.retain(|observer| {
+        observer
+            .observed_components()
+            .is_none_or(|names| batch.ops.iter().any(|op| names.contains(&op.component)))
+    });
+    observers
 }
 
 #[cfg(test)]
