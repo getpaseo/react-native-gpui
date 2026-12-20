@@ -75,7 +75,9 @@ async function reveal(testID: string) {
     'tester-screen-core-components',
     true,
   );
-  for (let attempt = 0; attempt < 40; attempt += 1) {
+  // A scroll view inside the screen takes the wheel while it can still move,
+  // so not every scroll reaches the screen's own.
+  for (let attempt = 0; attempt < 200; attempt += 1) {
     const [match] = await app.query('testID', testID, true);
     // Clicks land on the middle of the node, so that has to be in the window,
     // not just the first row.
@@ -97,7 +99,12 @@ async function scrollToTop() {
     'tester-screen-core-components',
     true,
   );
-  await app.scroll(root.tag, 0, 5000);
+  // Again while a scroll view inside the screen takes the wheel instead.
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    await app.scroll(root.tag, 0, 5000);
+    const [first] = await app.query('testID', 'slop-area', true);
+    if (first?.visible && first.frame.y >= root.frame.y) return;
+  }
 }
 
 afterEach(async () => {
