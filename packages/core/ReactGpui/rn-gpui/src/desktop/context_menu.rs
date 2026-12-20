@@ -254,9 +254,13 @@ impl ContextMenuPresenter for GpuiContextMenu {
     }
 
     fn show(&self, cx: &mut App, request: ContextMenuRequest, responder: Responder) {
-        if let Err(error) = crate::desktop::gpui_menu::present(cx, request, responder.clone()) {
-            responder.reject(DesktopError::failed(error));
-        }
+        // Deferred: opening the menu window updates the parent window, which
+        // fails while the caller still holds it.
+        cx.defer(move |cx| {
+            if let Err(error) = crate::desktop::gpui_menu::present(cx, request, responder.clone()) {
+                responder.reject(DesktopError::failed(error));
+            }
+        });
     }
 }
 
@@ -280,6 +284,10 @@ fn native_show(request: &ContextMenuRequest, responder: &Responder) -> Result<()
     // would never see this selection. `with_context_menu` reserves the channel
     // for the duration of the menu instead, and `show` blocks until the menu
     // closes, so the id is already in hand when it returns.
+    //
+    // The `bool` the popup calls return says whether an item was picked. It is
+    // also `false` when the menu is dismissed, so it cannot report a menu that
+    // failed to open.
     let selection = crate::desktop::menu_events::with_context_menu(|| {
         #[cfg(target_os = "macos")]
         // SAFETY: `request.native_view` is the live `NSView` the request was made for, and this runs on the main thread.
@@ -561,6 +569,32 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(*shown.borrow(), vec![true]);
+    }
+
+    /// A press asks for a menu while GPUI holds the window it arrived in, so
+    /// the menu window is opened only once the caller has returned.
+    #[gpui::test]
+    fn the_gpui_menu_opens_once_the_caller_has_let_go_of_the_window(cx: &mut gpui::TestAppContext) {
+        let window = cx.open_window(gpui::size(gpui::px(100.0), gpui::px(100.0)), |_, _| Blank);
+        let open = |app: &App| {
+            app.try_global::<crate::desktop::gpui_menu::PendingMenuGlobal>()
+                .is_some_and(|pending| pending.0.borrow().is_some())
+        };
+        window
+            .update(cx, |_, window, app| {
+                let request = ContextMenuRequest {
+                    window: window.window_handle(),
+                    x: 1.0,
+                    y: 1.0,
+                    model: one_item(),
+                    native_view: 0,
+                };
+                GpuiContextMenu.show(app, request, Responder::callback(Box::new(|_| {})));
+                assert!(!open(app), "nothing opens inside the caller's update");
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|app| open(app)));
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

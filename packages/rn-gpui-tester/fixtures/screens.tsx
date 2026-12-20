@@ -40,6 +40,11 @@ export const renderScreen: Record<
       require('./components/TextInputLineHeightFixture').default,
       props,
     ),
+  'pointer-passthrough': props =>
+    React.createElement(
+      require('./components/PointerPassthroughFixture').default,
+      props,
+    ),
   'pan-responder': props =>
     React.createElement(
       require('./components/PanResponderFixture').default,

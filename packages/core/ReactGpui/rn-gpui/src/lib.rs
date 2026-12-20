@@ -34,6 +34,8 @@ pub mod native_view;
 pub(crate) mod native_view_probe;
 pub(crate) mod node_view;
 pub(crate) mod pointer_area;
+#[cfg(test)]
+mod press_tests;
 pub mod runtime;
 pub(crate) mod scroll_indicator;
 pub(crate) mod scroll_layers;

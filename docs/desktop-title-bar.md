@@ -33,7 +33,7 @@ A `'transparent'` or `'hidden'` title bar leaves the window's content behind the
 
 ## Drag regions
 
-A transparent or hidden title bar has no area that drags the window until the app provides one: without it the window cannot be moved. Use [`TitleBar`](titlebar), or mark the view that acts as the bar with `desktopDragRegion`. Pressing it drags the window, and double-clicking it zooms or maximizes the window. Children that handle presses themselves, such as buttons, keep working.
+A transparent or hidden title bar has no area that drags the window until the app provides one: without it the window cannot be moved. Use [`TitleBar`](titlebar), or mark the view that acts as the bar with `desktopDragRegion`. Pressing it drags the window, and double-clicking it zooms or maximizes the window. Children that handle presses themselves, such as buttons, keep working. `pointerEvents` applies here too: a view set to `none`, with everything in it, is no part of the region, and neither is the box of a `box-none` view, so a press on them reaches what is behind.
 
 ```tsx
 <View desktopDragRegion style={{ height: 40, flexDirection: 'row' }}>
