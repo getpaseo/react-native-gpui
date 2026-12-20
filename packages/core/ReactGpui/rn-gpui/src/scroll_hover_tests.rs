@@ -309,6 +309,28 @@ fn wheel_ticks_within_one_frame_send_one_scroll_event(cx: &mut TestAppContext) {
     assert!(later.contains(&(2, "topScroll".into())), "{later:?}");
 }
 
+/// A window that is hidden or offscreen may get no display frames.
+#[gpui::test]
+fn a_scroll_is_reported_to_its_end_in_a_window_that_gets_no_frames(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    for _ in 0..4 {
+        wheel(cx, &store, 20.0, 20.0, 5.0);
+        cx.run_until_parked();
+    }
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+
+    let offsets: Vec<f64> = cx
+        .read_entity(&store, |store, _| store.host.take_dispatched_events())
+        .into_iter()
+        .filter(|(tag, name, _)| *tag == 2 && name == "topScroll")
+        .filter_map(|(_, _, payload)| payload["contentOffset"]["y"].as_f64())
+        .collect();
+    assert_eq!(offsets, vec![5.0, 20.0]);
+}
+
 /// A faded row with content, which only an offset the node applies itself can
 /// scroll.
 fn faded_content(row: i32) -> Vec<[MountOp; 2]> {

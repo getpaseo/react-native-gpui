@@ -6747,9 +6747,10 @@ fn is_translucent(opacity: f32) -> bool {
 pub(crate) struct ScrollEmit {
     last: Cell<Option<std::time::Instant>>,
     waiting: Cell<bool>,
-    /// When an event went out in the display frame still under way, and
-    /// whether the offset has moved again since.
-    sent_this_frame: Cell<Option<std::time::Instant>>,
+    /// Which display frame an event last went out in, whether that frame is
+    /// still under way, and whether the offset has moved again since.
+    frame: Cell<u64>,
+    sent_this_frame: Cell<bool>,
     held: Cell<bool>,
 }
 
@@ -6757,27 +6758,40 @@ pub(crate) struct ScrollEmit {
 /// less asks for an event a frame.
 const FRAME: std::time::Duration = std::time::Duration::from_millis(17);
 
+/// How long to wait for a display frame before taking it that none will come,
+/// as in a hidden window.
+const NO_FRAME: std::time::Duration = std::time::Duration::from_millis(34);
+
 /// Calls `send` now, unless it was already called this display frame: the next
 /// frame then calls it once, however often the offset moved.
-fn send_once_a_frame(emit: &Rc<ScrollEmit>, send: Rc<dyn Fn()>, window: &mut Window) {
-    // A frame the platform never delivers must not hold events back for good.
-    if emit
-        .sent_this_frame
-        .get()
-        .is_some_and(|at| at.elapsed() < SCROLL_IDLE)
-    {
+fn send_once_a_frame(emit: &Rc<ScrollEmit>, send: Rc<dyn Fn()>, window: &mut Window, cx: &mut App) {
+    if emit.sent_this_frame.replace(true) {
         emit.held.set(true);
         return;
     }
     send();
-    emit.sent_this_frame.set(Some(std::time::Instant::now()));
-    let emit = emit.clone();
-    window.on_next_frame(move |window, _| {
-        emit.sent_this_frame.set(None);
-        if emit.held.replace(false) {
-            send_once_a_frame(&emit, send, window);
-        }
-    });
+    let frame = emit.frame.get() + 1;
+    emit.frame.set(frame);
+    // The frame and the timer both end it; the later one finds it over.
+    let end = {
+        let emit = emit.clone();
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            if emit.frame.get() != frame || !emit.sent_this_frame.replace(false) {
+                return;
+            }
+            if emit.held.replace(false) {
+                send_once_a_frame(&emit, send.clone(), window, cx);
+            }
+        })
+    };
+    let on_frame = end.clone();
+    window.on_next_frame(move |window, cx| on_frame(window, cx));
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(NO_FRAME).await;
+            let _ = cx.update(|window, cx| end(window, cx));
+        })
+        .detach();
 }
 
 /// How long without a wheel event before the scroll counts as over.
@@ -7142,7 +7156,9 @@ impl Scroller {
             let since = self.emit.last.get().map(|at| at.elapsed());
             match since {
                 _ if self.event_throttle.is_zero() => send(),
-                _ if self.event_throttle <= FRAME => send_once_a_frame(&self.emit, send, window),
+                _ if self.event_throttle <= FRAME => {
+                    send_once_a_frame(&self.emit, send, window, cx)
+                }
                 Some(since) if since < self.event_throttle => {
                     // Too soon: one event carrying the offset it has then
                     // goes out when the throttle has passed.
