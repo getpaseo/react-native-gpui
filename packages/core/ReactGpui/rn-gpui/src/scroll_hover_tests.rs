@@ -374,12 +374,15 @@ fn flick_a_nested_list(cx: &mut TestAppContext, inside_row: fn(i32) -> Vec<[Moun
         .into_iter()
         .filter(|(_, name)| name == "topScroll" || name == "topMomentumScrollBegin")
         .collect();
+    // On macOS the system sends the momentum of a flick.
+    let carried_on =
+        (!cfg!(target_os = "macos")).then(|| (500, "topMomentumScrollBegin".to_owned()));
     assert_eq!(
         scrolled.into_iter().collect::<Vec<_>>(),
-        vec![
-            (500, "topMomentumScrollBegin".to_owned()),
-            (500, "topScroll".to_owned())
-        ]
+        carried_on
+            .into_iter()
+            .chain([(500, "topScroll".to_owned())])
+            .collect::<Vec<_>>()
     );
 }
 
@@ -395,6 +398,7 @@ fn a_flick_in_a_nested_list_leaves_a_manual_offset_view_around_it(cx: &mut TestA
 
 /// The speed of a flick is read from when its events arrived, not from when
 /// the scroll view gets to them.
+#[cfg(not(target_os = "macos"))]
 #[gpui::test]
 fn a_flick_delivered_in_one_update_is_still_carried_on(cx: &mut TestAppContext) {
     let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
