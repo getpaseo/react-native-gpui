@@ -43,7 +43,8 @@ pub(super) fn font_extent(
 }
 
 /// The ascent and descent of the tallest font a shaped line uses, fallback
-/// fonts included and emoji left out, unrounded.
+/// fonts included and emoji left out, unrounded. Both are positive: a text
+/// system may report a line's descent below zero.
 pub(super) fn content_extent(
     fonts: &gpui::TextSystem,
     ascent: Pixels,
@@ -51,7 +52,7 @@ pub(super) fn content_extent(
     runs: &[ShapedRun],
     font_size: f32,
 ) -> (f32, f32) {
-    let (mut ascent, mut descent) = (f32::from(ascent), f32::from(descent));
+    let (mut ascent, mut descent) = (f32::from(ascent), f32::from(descent).abs());
     for run in runs {
         if run.glyphs.iter().all(|glyph| glyph.is_emoji) {
             continue;
@@ -221,7 +222,7 @@ impl WrappedRows {
         let (ascent, descent) = if line.runs().is_empty() {
             self.extent
         } else {
-            (f32::from(line.ascent()), f32::from(line.descent()))
+            (f32::from(line.ascent()), f32::from(line.descent()).abs())
         };
         starts
             .iter()

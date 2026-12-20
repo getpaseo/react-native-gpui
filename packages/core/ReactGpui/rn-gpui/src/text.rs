@@ -4,9 +4,13 @@
 //! `TextSystem` is an `Arc`-shared, synchronized service, so this module shapes
 //! there and keeps the paintable result in a bounded cache for the UI thread.
 
+mod cache;
 mod flow;
 mod line;
+#[cfg(test)]
+mod shaping_tests;
 
+use cache::{LineShaper, Lru};
 use flow::{is_mixed, RunBox, Shaper};
 use gpui::{
     canvas, font, point, prelude::*, px, App, ContentMask, Font, FontStyle, FontWeight,
@@ -19,7 +23,7 @@ use std::{
     collections::HashMap,
     hash::Hash,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock},
 };
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -59,11 +63,26 @@ impl From<&TextFragmentFlat> for FragmentKey {
     }
 }
 
+/// What a paragraph's lines are shaped from, whatever the width.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct ContentKey {
+    fragments: Vec<FragmentKey>,
+    max_lines: i32,
+}
+
+impl ContentKey {
+    fn text_len(&self) -> usize {
+        self.fragments
+            .iter()
+            .map(|fragment| fragment.text.len())
+            .sum()
+    }
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct ParagraphKey {
-    fragments: Vec<FragmentKey>,
+    content: ContentKey,
     width: u32,
-    max_lines: i32,
     text_align: u8,
     ellipsize: u8,
     fit: Option<u32>,
@@ -74,9 +93,11 @@ struct ParagraphKey {
 impl ParagraphKey {
     fn new(paragraph: &ParagraphFlat, width: f32) -> Self {
         Self {
-            fragments: paragraph.fragments.iter().map(FragmentKey::from).collect(),
+            content: ContentKey {
+                fragments: paragraph.fragments.iter().map(FragmentKey::from).collect(),
+                max_lines: paragraph.max_lines,
+            },
             width: width.to_bits(),
-            max_lines: paragraph.max_lines,
             text_align: resolve_alignment(paragraph.text_align),
             ellipsize: paragraph.ellipsize,
             fit: paragraph
@@ -98,87 +119,16 @@ struct ShapedParagraph {
 
 struct TextService {
     text_system: Arc<gpui::TextSystem>,
-    cache: Mutex<ParagraphCache>,
+    /// Shaped paragraphs, by the width they were shaped for.
+    paragraphs: RwLock<Lru<ParagraphKey, Arc<ShapedParagraph>>>,
+    /// The lines behind them, by their content alone.
+    shapers: Mutex<Lru<ContentKey, Arc<Mutex<LineShaper>>>>,
 }
 
 /// The box a text was measured into is rounded to the pixel grid, so it can be
 /// a hair narrower than the text it was measured for. Text that fits within that
 /// hair is not truncated, and keeps its line.
 const ROUNDING_SLACK: f32 = 0.5;
-
-const MAX_CACHED_PARAGRAPHS: usize = 12_288;
-const MAX_CACHED_BYTES: usize = 48 << 20;
-
-struct CacheEntry {
-    shaped: Arc<ShapedParagraph>,
-    used: u64,
-    bytes: usize,
-}
-
-/// Shaped paragraphs bounded by count and by approximate size. Past either
-/// bound the least recently used quarter goes, so a screenful of text that was
-/// shaped off the main thread is still there when it is painted.
-#[derive(Default)]
-struct ParagraphCache {
-    entries: HashMap<ParagraphKey, CacheEntry>,
-    bytes: usize,
-    clock: u64,
-}
-
-impl ParagraphCache {
-    fn get(&mut self, key: &ParagraphKey) -> Option<Arc<ShapedParagraph>> {
-        self.clock += 1;
-        let clock = self.clock;
-        self.entries.get_mut(key).map(|entry| {
-            entry.used = clock;
-            entry.shaped.clone()
-        })
-    }
-
-    fn insert(&mut self, key: ParagraphKey, shaped: Arc<ShapedParagraph>) {
-        self.clock += 1;
-        let bytes = key
-            .fragments
-            .iter()
-            .map(|fragment| fragment.text.len())
-            .sum::<usize>()
-            * 48
-            + shaped
-                .lines
-                .iter()
-                .map(ParagraphLine::approx_bytes)
-                .sum::<usize>()
-            + 512;
-        if let Some(previous) = self.entries.insert(
-            key,
-            CacheEntry {
-                shaped,
-                used: self.clock,
-                bytes,
-            },
-        ) {
-            self.bytes -= previous.bytes;
-        }
-        self.bytes += bytes;
-        if self.entries.len() > MAX_CACHED_PARAGRAPHS || self.bytes > MAX_CACHED_BYTES {
-            self.evict();
-        }
-    }
-
-    fn evict(&mut self) {
-        let mut stamps: Vec<u64> = self.entries.values().map(|entry| entry.used).collect();
-        let cut = stamps.len() / 4;
-        let (_, threshold, _) = stamps.select_nth_unstable(cut);
-        let threshold = *threshold;
-        self.entries.retain(|_, entry| entry.used > threshold);
-        self.bytes = self.entries.values().map(|entry| entry.bytes).sum();
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.bytes = 0;
-    }
-}
 
 /// A paragraph shaped off the main thread, kept with the node that paints it.
 /// `width` is the content width it was shaped for.
@@ -383,11 +333,7 @@ fn install_custom_font(text_system: &gpui::TextSystem, alias: &str, bytes: &[u8]
     remember_font(alias, None, bytes);
     log::info!("registered runtime font {alias}");
     if let Some(service) = TEXT_SERVICE.get() {
-        service
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        service.forget();
     }
     true
 }
@@ -775,6 +721,47 @@ fn base_font_and_size(paragraph: &ParagraphFlat) -> (Font, f32) {
 }
 
 impl TextService {
+    fn new(text_system: Arc<gpui::TextSystem>) -> Self {
+        Self {
+            text_system,
+            paragraphs: RwLock::default(),
+            shapers: Mutex::default(),
+        }
+    }
+
+    /// Drops everything shaped, for when the fonts change.
+    fn forget(&self) {
+        self.paragraphs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.shapers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    fn keep(&self, key: ParagraphKey, shaped: Arc<ShapedParagraph>) {
+        let lines: usize = shaped.lines.iter().map(ParagraphLine::approx_bytes).sum();
+        let bytes = key.content.text_len() * 48 + lines + 512;
+        self.paragraphs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, shaped, bytes);
+    }
+
+    /// The shaper that holds the lines of `content`, made on first use.
+    fn shaper(&self, content: &ContentKey) -> Arc<Mutex<LineShaper>> {
+        let mut shapers = self.shapers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shaper) = shapers.get(content) {
+            return shaper;
+        }
+        let shaper = Arc::new(Mutex::new(LineShaper::new(self.text_system.clone())));
+        let bytes = content.text_len() * 96 + 4096;
+        shapers.insert(content.clone(), shaper.clone(), bytes);
+        shaper
+    }
+
     /// The largest scale, down to the paragraph's minimum, at which the text
     /// fits in `max_lines`; the paragraph at that scale, without the fit flag.
     fn fit_paragraph(&self, paragraph: &ParagraphFlat, width: f32) -> ParagraphFlat {
@@ -807,9 +794,9 @@ impl TextService {
         };
         let key = ParagraphKey::new(paragraph, width);
         if let Some(shaped) = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .paragraphs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
         {
             return shaped;
@@ -818,23 +805,22 @@ impl TextService {
         if paragraph.adjusts_to_fit && paragraph.max_lines > 0 && width < f32::MAX {
             let fitted = self.fit_paragraph(paragraph, width);
             let shaped = self.shape(&fitted, width);
-            self.cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, shaped.clone());
+            self.keep(key, shaped.clone());
             return shaped;
         }
 
         let (text, runs, boxes) = make_runs(paragraph);
-        let window_text_system = gpui::WindowTextSystem::new(self.text_system.clone());
         let explicit_line_height = paragraph
             .fragments
             .iter()
             .map(|fragment| fragment.line_height)
             .find(|height| height.is_finite() && *height > 0.0);
+        let line_shaper = self.shaper(&key.content);
+        let mut line_shaper = line_shaper.lock().unwrap_or_else(PoisonError::into_inner);
+        line_shaper.start_layout();
         let (lines, was_truncated) = if is_mixed(&boxes) {
             let shaper = Shaper {
-                window_text: &window_text_system,
+                window_text: line_shaper.lines(),
                 fonts: &self.text_system,
                 inherited_line_height: explicit_line_height,
             };
@@ -853,7 +839,7 @@ impl TextService {
         } else {
             self.wrapped_lines(
                 paragraph,
-                &window_text_system,
+                &mut line_shaper,
                 text,
                 runs,
                 width,
@@ -882,11 +868,7 @@ impl TextService {
             visual_lines,
             text_align: text_align(resolve_alignment(paragraph.text_align)),
         });
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(key, shaped.clone());
+        self.keep(key, shaped.clone());
         shaped
     }
 
@@ -895,72 +877,63 @@ impl TextService {
     fn wrapped_lines(
         &self,
         paragraph: &ParagraphFlat,
-        window_text_system: &gpui::WindowTextSystem,
-        mut text: String,
-        mut runs: Vec<TextRun>,
+        shaper: &mut LineShaper,
+        text: String,
+        runs: Vec<TextRun>,
         width: f32,
         explicit_line_height: Option<f32>,
     ) -> (Vec<ParagraphLine>, bool) {
         let (base_font, font_size) = base_font_and_size(paragraph);
+        let max_lines = paragraph.max_lines.max(0) as usize;
+        let wrap_width = (width < f32::MAX).then_some(width);
+        let text = SharedString::from(text);
+        let shape = |window: &gpui::WindowTextSystem,
+                     text: SharedString,
+                     runs: &[TextRun],
+                     width: Option<f32>,
+                     clamp: Option<usize>| {
+            window
+                .shape_text(text, px(font_size), runs, width.map(px), clamp)
+                .unwrap_or_default()
+        };
 
-        let mut wrap_width = width;
-        let mut fits = false;
-        let mut was_truncated = false;
-        if paragraph.max_lines > 0 && !text.is_empty() && width < f32::MAX {
-            let probe = window_text_system
-                .shape_text(
-                    SharedString::from(text.clone()),
-                    px(font_size),
-                    &runs,
-                    Some(px(width + ROUNDING_SLACK)),
-                    None,
-                )
-                .unwrap_or_default();
-            let lines: usize = probe
-                .iter()
-                .map(|line| line.wrap_boundaries.len() + 1)
-                .sum();
-            fits = lines <= paragraph.max_lines as usize;
-            if fits {
-                wrap_width = width + ROUNDING_SLACK;
+        let limited = wrap_width.filter(|_| max_lines > 0 && !text.is_empty());
+        let (shaped_lines, was_truncated) = match limited {
+            None => (shape(shaper.lines(), text, &runs, wrap_width, None), false),
+            Some(width) => {
+                let roomy = width + ROUNDING_SLACK;
+                let whole = shape(shaper.lines(), text.clone(), &runs, Some(roomy), None);
+                let rows: usize = whole
+                    .iter()
+                    .map(|line| line.wrap_boundaries.len() + 1)
+                    .sum();
+                if rows <= max_lines {
+                    (whole, false)
+                } else {
+                    // `clip` shows no ellipsis; the line limit drops what is left over.
+                    let affix = if paragraph.ellipsize == 3 { "" } else { "…" };
+                    let from = match paragraph.ellipsize {
+                        1 => gpui::TruncateFrom::Start,
+                        2 => gpui::TruncateFrom::Middle,
+                        _ => gpui::TruncateFrom::End,
+                    };
+                    let mut wrapper = self
+                        .text_system
+                        .line_wrapper(base_font.clone(), px(font_size));
+                    let (cut, cut_runs) = wrapper.truncate_wrapped_line(
+                        text,
+                        px(width),
+                        max_lines,
+                        affix,
+                        &runs,
+                        from,
+                    );
+                    let window = shaper.cut_lines(&cut);
+                    let lines = shape(window, cut, &cut_runs, Some(width), Some(max_lines));
+                    (lines, true)
+                }
             }
-        }
-
-        if !fits && paragraph.max_lines > 0 && !text.is_empty() && width < f32::MAX {
-            let mut wrapper = self
-                .text_system
-                .line_wrapper(base_font.clone(), px(font_size));
-            let truncation = match paragraph.ellipsize {
-                1 => Some(gpui::TruncateFrom::Start),
-                2 => Some(gpui::TruncateFrom::Middle),
-                3 => Some(gpui::TruncateFrom::End), // clipped below to the same line limit
-                _ => Some(gpui::TruncateFrom::End),
-            };
-            if let Some(direction) = truncation {
-                let affix = if paragraph.ellipsize == 3 { "" } else { "…" };
-                let (truncated, truncated_runs) = wrapper.truncate_wrapped_line(
-                    SharedString::from(text),
-                    px(width),
-                    paragraph.max_lines as usize,
-                    affix,
-                    &runs,
-                    direction,
-                );
-                text = truncated.to_string();
-                runs = truncated_runs.into_owned();
-                was_truncated = true;
-            }
-        }
-
-        let shaped_lines = window_text_system
-            .shape_text(
-                SharedString::from(text),
-                px(font_size),
-                &runs,
-                (width < f32::MAX).then_some(px(wrap_width)),
-                (paragraph.max_lines > 0).then_some(paragraph.max_lines as usize),
-            )
-            .unwrap_or_default();
+        };
 
         let lines = shaped_lines
             .into_iter()
@@ -990,10 +963,7 @@ impl TextService {
 }
 
 pub fn install_measure_handler(cx: &mut App) {
-    let service = Arc::new(TextService {
-        text_system: cx.text_system().clone(),
-        cache: Mutex::new(ParagraphCache::default()),
-    });
+    let service = Arc::new(TextService::new(cx.text_system().clone()));
     let _ = TEXT_SERVICE.set(service.clone());
     let lines_service = service.clone();
     let _ = rn_gpui_sys::LINES_HANDLER.set(Box::new(move |paragraph, width| {
@@ -1981,10 +1951,7 @@ mod rich_text_tests {
     fn painted_runs_sit_on_one_baseline_each_at_its_own_size(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
         cx.enable_rendering(gpui_platform::cpu_test_rendering());
-        let service = cx.update(|cx| super::TextService {
-            text_system: cx.text_system().clone(),
-            cache: Default::default(),
-        });
+        let service = cx.update(|cx| super::TextService::new(cx.text_system().clone()));
         let mixed = paragraph(vec![
             RichTextRun {
                 color: 0xFF00_0000,
