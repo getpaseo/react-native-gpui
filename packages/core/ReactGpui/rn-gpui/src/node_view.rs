@@ -244,9 +244,6 @@ fn dispatch_right_press(
     let Some(entity) = node.upgrade() else {
         return;
     };
-    if right_press_seen(event) {
-        return;
-    }
     let (owner, target) = {
         let this = entity.read(cx);
         (
@@ -254,6 +251,13 @@ fn dispatch_right_press(
             crate::events::target(cx, this),
         )
     };
+    // `pointerEvents` leaves the press to what is behind this node.
+    if owner.is_none() && target.is_none() {
+        return;
+    }
+    if right_press_seen(event) {
+        return;
+    }
     if let Some(target) = target.as_ref() {
         crate::events::send_pointer(
             window,
@@ -283,29 +287,15 @@ fn dispatch_right_press(
             return;
         }
         if let Some(owner) = owner {
-            // A component that asked for context menus owns the press and renders
-            // its own; a `View` with the prop dispatches to JS. The hook has to be
-            // preferred, or a `ContextMenuView` would both open natively and tell
-            // JS about a press it already handled.
-            if !run_component_context_menu(
-                &owner,
+            open_context_menu(
+                owner,
                 &entity,
                 event.position,
-                false,
+                crate::events::Button::Right,
                 modifiers,
                 window,
                 cx,
-            ) {
-                dispatch_context_menu(
-                    owner.tag,
-                    event.position,
-                    crate::events::Button::Right,
-                    modifiers,
-                    "mouse",
-                    window,
-                    cx,
-                );
-            }
+            );
         }
     }
     if !claimed && inside_extension_component(&entity, cx) {
@@ -350,27 +340,53 @@ fn inside_extension_component(entity: &gpui::Entity<RNNodeView>, cx: &gpui::App)
     false
 }
 
-/// Runs a component's `on_context_menu` hook, if the owner is a component.
+/// Opens the menu a press on `hit` asks for, starting at `owner`, the nearest
+/// node that asked for one.
 ///
-/// Returns whether the hook handled the press. `false` means the owner is a plain
-/// `View` with `onContextMenu`, which the caller dispatches to JS instead.
-fn run_component_context_menu(
-    owner: &crate::events::ContextMenuOwner,
+/// A component that asked owns the press and renders its own menu; a `View` with
+/// the prop dispatches to JS. The hook has to be preferred, or a
+/// `ContextMenuView` would both open natively and tell JS about a press it
+/// already handled. A hook that returns `Continue` passes the menu on: to the
+/// node's own `onContextMenu`, or else to the next owner outwards.
+fn open_context_menu(
+    owner: crate::events::ContextMenuOwner,
     hit: &gpui::Entity<RNNodeView>,
     position: gpui::Point<gpui::Pixels>,
-    is_keyboard: bool,
+    button: crate::events::Button,
+    modifiers: crate::events::ModifierState,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    let mut next = Some(owner);
+    while let Some(owner) = next {
+        // The owner is the hit node itself when it carries no entity of its own.
+        let node = match owner.entity {
+            Some(owner) => owner.upgrade(),
+            None => Some(hit.clone()),
+        };
+        let Some(node) = node else {
+            return;
+        };
+        if component_takes_context_menu(&node, position, modifiers, window, cx) {
+            return;
+        }
+        if node.read(cx).view.on_context_menu {
+            dispatch_context_menu(owner.tag, position, button, modifiers, "mouse", window, cx);
+            return;
+        }
+        next = crate::events::context_menu_owner_above(cx, node.read(cx));
+    }
+}
+
+/// Runs the node's `on_context_menu` hook if it is a component that asked for
+/// context menus, and returns whether the hook stopped the press there.
+fn component_takes_context_menu(
+    node: &gpui::Entity<RNNodeView>,
+    position: gpui::Point<gpui::Pixels>,
     modifiers: crate::events::ModifierState,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) -> bool {
-    // The owner is the hit node itself when it carries no entity of its own.
-    let node = match owner.entity.as_ref() {
-        Some(owner) => owner.upgrade(),
-        None => Some(hit.clone()),
-    };
-    let Some(node) = node else {
-        return false;
-    };
     let component = node.read(cx).component.clone();
     let Some(renderer) = crate::extensions::component_renderer(&component) else {
         return false;
@@ -379,18 +395,10 @@ fn run_component_context_menu(
     if !renderer.input(&component_node).context_menu {
         return false;
     }
-    let local = gpui::point(
-        position.x - gpui::px(component_node.frame.x),
-        position.y - gpui::px(component_node.frame.y),
-    );
     let trigger = crate::extensions::input::ContextMenuTrigger {
-        source: if is_keyboard {
-            crate::events::ContextMenuTriggerSource::Keyboard
-        } else {
-            crate::events::ContextMenuTriggerSource::Mouse
-        },
+        source: crate::events::ContextMenuTriggerSource::Mouse,
         position,
-        local,
+        local: node.read(cx).window_to_local(position, cx),
         button: crate::events::Button::Right,
         modifiers,
     };
@@ -400,11 +408,8 @@ fn run_component_context_menu(
         cx,
         captured: false,
     };
-    let propagation = renderer.on_context_menu(&component_node, &trigger, &mut context);
-    if propagation == crate::extensions::input::Propagation::Stop {
-        context.cx.stop_propagation();
-    }
-    true
+    renderer.on_context_menu(&component_node, &trigger, &mut context)
+        == crate::extensions::input::Propagation::Stop
 }
 
 /// Sends the DOM pointer events for one non-primary button press.
@@ -443,25 +448,15 @@ fn ctrl_click_context_menu(
     let Some(owner) = owner else {
         return false;
     };
-    if !run_component_context_menu(
-        &owner,
+    open_context_menu(
+        owner,
         &entity,
         event.position,
-        false,
+        crate::events::Button::Left,
         modifiers,
         window,
         cx,
-    ) {
-        dispatch_context_menu(
-            owner.tag,
-            event.position,
-            crate::events::Button::Left,
-            modifiers,
-            "mouse",
-            window,
-            cx,
-        );
-    }
+    );
     cx.stop_propagation();
     true
 }
@@ -2240,6 +2235,7 @@ impl RNNodeView {
             other_modal_child: false,
             focusable_or_accessible: self.focusable || self.view.accessible,
             window_control: self.window_control_role(),
+            ignores_pointer: self.view.pointer_events == crate::events::POINTER_EVENTS_NONE,
         }
     }
 
@@ -2793,6 +2789,8 @@ pub(crate) struct Inherited {
     /// The window-control area a passive node falls inside, from its nearest
     /// ancestor that either claims one or takes the press itself.
     pub(crate) window_control_area: Option<gpui::WindowControlArea>,
+    /// The node or an ancestor is `pointerEvents: 'none'`.
+    pub(crate) ignores_pointer: bool,
     pub(crate) window_top_inset: f32,
     pub(crate) hides_subtree_self: bool,
     pub(crate) parent_scale: (f32, f32),
@@ -2810,6 +2808,7 @@ impl Default for Inherited {
     fn default() -> Self {
         Self {
             window_control_area: None,
+            ignores_pointer: false,
             window_top_inset: 0.0,
             parent_scale: (1.0, 1.0),
             scale: (1.0, 1.0),
@@ -2841,6 +2840,7 @@ impl Inherited {
 
     pub(crate) fn same_render_affecting(&self, other: &Inherited) -> bool {
         self.window_control_area == other.window_control_area
+            && self.ignores_pointer == other.ignores_pointer
             && self.parent_scale == other.parent_scale
             && self.scale == other.scale
             && self.accessible_ancestor == other.accessible_ancestor
@@ -2864,6 +2864,7 @@ pub(crate) struct InheritInput {
     pub(crate) other_modal_child: bool,
     pub(crate) focusable_or_accessible: bool,
     pub(crate) window_control: WindowControlRole,
+    pub(crate) ignores_pointer: bool,
 }
 
 pub(crate) fn inherit(
@@ -2872,6 +2873,8 @@ pub(crate) fn inherit(
 ) -> Inherited {
     let mut inherited = Inherited {
         parent_scale: parent.map_or((1.0, 1.0), |(parent, _)| parent.scale),
+        ignores_pointer: own.ignores_pointer
+            || parent.is_some_and(|(parent, _)| parent.ignores_pointer),
         ..Inherited::default()
     };
     match parent {
@@ -3023,6 +3026,7 @@ mod inherited_tests {
             other_modal_child: false,
             focusable_or_accessible: false,
             window_control: WindowControlRole::Passive,
+            ignores_pointer: false,
         }
     }
 
@@ -6491,7 +6495,15 @@ impl RNNodeView {
     /// from the hit-test. A node that does take the press (a `Pressable`, a text
     /// input, a scroll view) stays client, so a button inside a title bar is
     /// still a button, and so is everything inside it.
-    fn window_control_area(&self, _cx: &gpui::App) -> Option<gpui::WindowControlArea> {
+    ///
+    /// A node the pointer passes through has no area of its own: nothing in a
+    /// `none` subtree does, nor the box of a `box-none` view.
+    pub(crate) fn window_control_area(&self, _cx: &gpui::App) -> Option<gpui::WindowControlArea> {
+        if self.inherited.ignores_pointer
+            || self.view.pointer_events == crate::events::POINTER_EVENTS_BOX_NONE
+        {
+            return None;
+        }
         match self.window_control_role() {
             WindowControlRole::Claims(area) => Some(area),
             WindowControlRole::TakesPress => None,

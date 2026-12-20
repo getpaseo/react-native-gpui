@@ -408,6 +408,12 @@ export const screens = [
     fixture: 'TextInputLineHeightFixture',
   },
   {
+    id: 'pointer-passthrough',
+    title: 'Pointer passthrough',
+    group: 'Input',
+    fixture: 'PointerPassthroughFixture',
+  },
+  {
     id: 'pan-responder',
     title: 'PanResponder',
     group: 'Input',

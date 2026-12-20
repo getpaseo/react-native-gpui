@@ -275,6 +275,17 @@ pub fn context_menu_owner(cx: &App, hit_node: &RNNodeView) -> Option<ContextMenu
     }
 }
 
+/// The next owner outwards from `node`, for a component that passed the menu on.
+pub fn context_menu_owner_above(cx: &App, node: &RNNodeView) -> Option<ContextMenuOwner> {
+    if node.view.pointer_events == POINTER_EVENTS_BOX_ONLY {
+        return None;
+    }
+    let parent = node.parent.as_ref()?.upgrade()?;
+    let mut owner = context_menu_owner(cx, parent.read(cx))?;
+    owner.entity.get_or_insert_with(|| parent.downgrade());
+    Some(owner)
+}
+
 /// Whether this node wants a context menu: the View prop, or an extension
 /// component whose `InputSpec` asks for one.
 fn node_wants_context_menu(cx: &App, node: &RNNodeView) -> bool {
