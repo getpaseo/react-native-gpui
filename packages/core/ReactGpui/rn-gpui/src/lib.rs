@@ -37,6 +37,8 @@ pub(crate) mod pointer_area;
 #[cfg(test)]
 mod press_tests;
 pub mod runtime;
+#[cfg(test)]
+mod scroll_hover_tests;
 pub(crate) mod scroll_indicator;
 pub(crate) mod scroll_layers;
 pub(crate) mod scroll_momentum;

@@ -292,8 +292,9 @@ mod tests {
         wheel_down(cx, window, 20.0, ROW_HEIGHT);
         cx.run_until_parked();
         draw(cx, window);
-        cx.update_window(window, |_, window, cx| window.simulate_next_frame(cx))
-            .unwrap();
+        // Hover is worked out once the scroll has settled.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
         cx.run_until_parked();
 
         assert_eq!(

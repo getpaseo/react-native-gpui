@@ -25,6 +25,8 @@ pub struct Host {
     inner: Arc<Mutex<cxx::UniquePtr<ffi::GpuiHost>>>,
     #[cfg(test)]
     dispatched_events: Arc<Mutex<Vec<(i32, String, serde_json::Value)>>>,
+    #[cfg(test)]
+    frames: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Host {
@@ -68,7 +70,14 @@ impl Host {
         Self {
             inner: Arc::new(Mutex::new(cxx::UniquePtr::null())),
             dispatched_events: Arc::new(Mutex::new(Vec::new())),
+            frames: Arc::default(),
         }
+    }
+
+    /// How many animation frames JavaScript has been asked to run.
+    #[cfg(test)]
+    pub(crate) fn frames_run(&self) -> usize {
+        self.frames.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -280,7 +289,11 @@ impl Host {
 
     pub fn on_frame(&self, timestamp: f64) {
         #[cfg(test)]
-        let _ = timestamp;
+        {
+            let _ = timestamp;
+            self.frames
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         #[cfg(not(test))]
         if let Err(error) = self.lock().on_frame(timestamp) {
             log::error!("[animation-frame] {error}");

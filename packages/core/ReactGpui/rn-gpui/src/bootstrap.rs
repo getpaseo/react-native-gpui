@@ -2579,7 +2579,7 @@ pub fn run_with(mut config: DesktopAppConfig) {
                             let surface_id = batch.surface_id;
                             let ops = batch.ops.len();
                             let started = std::time::Instant::now();
-                            store.update(cx, |store, cx| store.apply_batch(batch, cx));
+                            cx.update(|cx| crate::store::apply_mount_batch(&store, batch, cx));
                             let elapsed = started.elapsed().as_secs_f32() * 1000.0;
                             cx.update(|cx| crate::desktop::perf_monitor::record_mount(cx, elapsed));
                             if surface_id == APP_SURFACE_ID && mount_trace_enabled() {

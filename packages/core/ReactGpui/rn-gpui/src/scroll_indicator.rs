@@ -4,7 +4,7 @@
 
 use gpui::{
     canvas, div, prelude::*, px, App, Context, DragMoveEvent, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, ScrollHandle, Size, Task, Window,
+    MouseUpEvent, Pixels, Point, ScrollHandle, Task, Window,
 };
 use serde_json::Value;
 use std::cell::Cell;
@@ -13,10 +13,6 @@ use std::time::{Duration, Instant};
 
 /// Moves the scroll view to an offset, in the handle's own units, and reports it.
 pub(crate) type ApplyOffset = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
-
-/// The viewport and the furthest offset, for a scroll view whose handle is not
-/// tracked by an element and so never measures them.
-pub(crate) type Extents = (Size<Pixels>, Point<Pixels>);
 
 /// Sends a scrollbar event to React with the scroll view's current offset.
 pub(crate) type EmitEvent = Rc<dyn Fn(&str, &App)>;
@@ -149,7 +145,6 @@ pub(crate) struct ScrollIndicator {
     drag: Option<DragStart>,
     apply: Option<ApplyOffset>,
     emit: Option<EmitEvent>,
-    extents: Option<Extents>,
     /// The overlay's window position, recorded while painting.
     origin: Rc<Cell<Point<Pixels>>>,
     hide_task: Task<()>,
@@ -176,7 +171,6 @@ impl ScrollIndicator {
             drag: None,
             apply: None,
             emit: None,
-            extents: None,
             origin: Rc::default(),
             hide_task: Task::ready(()),
         }
@@ -186,17 +180,10 @@ impl ScrollIndicator {
         self.horizontal
     }
 
-    pub(crate) fn configure(
-        &mut self,
-        spec: ScrollbarSpec,
-        apply: ApplyOffset,
-        emit: EmitEvent,
-        extents: Option<Extents>,
-    ) {
+    pub(crate) fn configure(&mut self, spec: ScrollbarSpec, apply: ApplyOffset, emit: EmitEvent) {
         self.spec = spec;
         self.apply = Some(apply);
         self.emit = Some(emit);
-        self.extents = extents;
     }
 
     fn spec(&self) -> ScrollbarSpec {
@@ -253,9 +240,7 @@ impl ScrollIndicator {
     }
 
     fn main_extents(&self) -> (f32, f32) {
-        let (viewport, max_offset) = self
-            .extents
-            .unwrap_or_else(|| (self.handle.bounds().size, self.handle.max_offset()));
+        let (viewport, max_offset) = (self.handle.bounds().size, self.handle.max_offset());
         if self.horizontal {
             (f32::from(viewport.width), f32::from(max_offset.x))
         } else {

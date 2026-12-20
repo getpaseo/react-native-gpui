@@ -306,6 +306,12 @@ export const screens = [
     fixture: 'HoverRowsFixture',
   },
   {
+    id: 'hover-stability',
+    title: 'Hover under a pointerEvents none overlay',
+    group: 'Views',
+    fixture: 'HoverStabilityFixture',
+  },
+  {
     id: 'wheel',
     title: 'Wheel events',
     group: 'Input',

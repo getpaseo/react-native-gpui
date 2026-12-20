@@ -376,6 +376,11 @@ export const renderScreen: Record<
       require('./components/HoverRowsFixture').default,
       props,
     ),
+  'hover-stability': props =>
+    React.createElement(
+      require('./components/HoverStabilityFixture').default,
+      props,
+    ),
   wheel: props =>
     React.createElement(require('./components/WheelFixture').default, props),
   'outline-radius': props =>

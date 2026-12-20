@@ -5,7 +5,7 @@ use crate::pointer_area::{Node, PointerArea, PointerHandlers};
 use crate::style;
 use crate::view_props::ViewProps;
 use gpui::{
-    div, point, prelude::*, px, size, AnyElement, App, Context, Display, Entity, Fill, FocusHandle,
+    div, point, prelude::*, px, AnyElement, App, Context, Display, Entity, Fill, FocusHandle,
     IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Position, Refineable, Role, Subscription, Task, WeakEntity,
     WeakFocusHandle, Window,
@@ -1915,7 +1915,7 @@ impl RNNodeView {
     /// translucent view with children, a blur or drop shadow, a blend mode or
     /// isolation. A translucent leaf fades each primitive it paints instead.
     fn props_form_effect_group(&self) -> bool {
-        (self.view.opacity < 1.0 && !self.children.is_empty())
+        (is_translucent(self.view.opacity) && !self.children.is_empty())
             || self.view.mix_blend_mode != 0
             || self.view.isolate
             || self.mask_children
@@ -4384,9 +4384,10 @@ impl Render for RNNodeView {
             style.size.width = Some(px(frame.w * scale_x).into());
             style.size.height = Some(px(frame.h * scale_y).into());
             // Content under a translucent node fades as one picture, not
-            // primitive by primitive.
-            if !self.children.is_empty() {
-                group_opacity = style.opacity.take().filter(|opacity| *opacity < 1.0);
+            // primitive by primitive. An invisible one needs no picture: its
+            // opacity reaches every primitive as nothing.
+            if !self.children.is_empty() && style.opacity.is_some_and(is_translucent) {
+                group_opacity = style.opacity.take();
             }
             // A blend mode combines the node's picture with what is beneath
             // it; isolation keeps its content's blend modes to itself.
@@ -4571,18 +4572,8 @@ impl Render for RNNodeView {
                 self.subtree_renders_native_surface() || self.subtree_forms_effect_group(),
             );
             let mut thumb_apply: Option<crate::scroll_indicator::ApplyOffset> = None;
-            // A manual-offset container's handle is not tracked by an element, so
-            // its viewport and furthest offset come from the layout instead.
+            let mut wheel = None;
             let manual = matches!(strategy, crate::scroll_layers::ScrollStrategy::ManualOffset);
-            let manual_extents = manual.then(|| {
-                (
-                    size(px(frame.w * scale_x), px(frame.h * scale_y)),
-                    point(
-                        px((content_width - frame.w).max(0.0) * scale_x),
-                        px((content_height - frame.h).max(0.0) * scale_y),
-                    ),
-                )
-            });
             if scroll.enabled {
                 let scroller = Rc::new(Scroller {
                     tag: self.tag,
@@ -4602,101 +4593,79 @@ impl Render for RNNodeView {
                     snap: scroll.snap.clone(),
                     gesture: self.parts_mut().gesture.clone(),
                     deceleration: scroll.deceleration,
-                    max_offset: manual_extents.map(|(_, max)| max),
+                    redraws: manual.then(|| cx.entity().downgrade()),
                 });
-                // A manual-offset container only follows its node's own render.
-                let view = cx.entity();
                 let dragged = scroller.clone();
                 thumb_apply = Some(Rc::new(move |offset, window, cx| {
                     dragged.handle.set_offset(offset);
                     dragged.sync(window, cx);
-                    if manual {
-                        let _ = view.update(cx, |_, cx| cx.notify());
-                    }
                 }));
-                content = content.on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
-                    scroller.on_wheel(event, window, cx);
-                    let scroller = scroller.clone();
-                    window.defer(cx, move |window, cx| scroller.sync(window, cx));
-                });
+                let mut handlers = PointerHandlers::<Rc<Scroller>>::default();
+                handlers.wheel.push(Rc::new(
+                    |scroller: &Rc<Scroller>, event: &gpui::ScrollEvent, window, cx| {
+                        // Heard before the scroll container has taken the event.
+                        let (at, before) = (std::time::Instant::now(), scroller.handle.offset());
+                        scroller.on_wheel(event, window, cx);
+                        let (scroller, event) = (scroller.clone(), event.clone());
+                        window.defer(cx, move |window, cx| {
+                            scroller.sample_flick(&event, at, before);
+                            scroller.sync(window, cx);
+                        });
+                    },
+                ));
+                wheel = Some((scroller, Rc::new(handlers)));
             }
+            // Not a listener on the content `div`: gpui records whether a `div`
+            // with one is hovered as part of what it painted, so the layer
+            // would count every change of that as new content.
+            let listening = |content: gpui::Div| match wheel {
+                Some((scroller, handlers)) => {
+                    PointerArea::new(content, scroller, handlers, [0.0; 4], None).into_any_element()
+                }
+                None => content.into_any_element(),
+            };
             // The scrolling container is a child filling this node, not the
             // node's own element: whatever sits inside a scrolling container
             // moves with its content, and the indicator must not.
             let mut scroller = div().id("scroller").absolute().top_0().left_0().size_full();
-            match strategy {
+            scroller = if !scroll.enabled {
+                scroller.overflow_hidden()
+            } else if scroll.horizontal {
+                scroller.overflow_x_scroll().overflow_y_hidden()
+            } else {
+                scroller.overflow_y_scroll().overflow_x_hidden()
+            };
+            let scroller = scroller
+                .restrict_scroll_to_axis()
+                .track_scroll(&self.parts_mut().handle);
+            element = element.overflow_hidden().overflow_clips_corners();
+            element = match strategy {
                 crate::scroll_layers::ScrollStrategy::GpuiLayer => {
-                    scroller = if !scroll.enabled {
-                        scroller.overflow_hidden()
-                    } else if scroll.horizontal {
-                        scroller.overflow_x_scroll().overflow_y_hidden()
-                    } else {
-                        scroller.overflow_y_scroll().overflow_x_hidden()
-                    };
-                    scroller = scroller.restrict_scroll_to_axis();
-                    element = element.overflow_hidden().overflow_clips_corners().child(
-                        scroller
-                            .track_scroll(&self.parts_mut().handle)
-                            .child(content),
-                    );
+                    element.child(scroller.child(listening(content)))
                 }
+                // The content is placed by hand, over a scrolling container that
+                // holds only its size: the wheel then reaches the one scroll view
+                // that can take it, as it does for any other.
                 crate::scroll_layers::ScrollStrategy::ManualOffset => {
-                    let (offset_x, offset_y) = (self.scroll_offset().x, self.scroll_offset().y);
-                    let moved = div()
-                        .relative()
+                    let offset = self.scroll_offset();
+                    let extent = div()
                         .flex_none()
-                        .left(px(-offset_x * scale_x))
-                        .top(px(-offset_y * scale_y))
-                        .w(px(scroll.content_size.0.max(frame.w)))
-                        .h(px(scroll.content_size.1.max(frame.h)))
-                        .children(Self::child_elements(&ordered_children, has_native, cx));
-                    if scroll.enabled {
-                        let horizontal = scroll.horizontal;
-                        let max = (
-                            (scroll.content_size.0 - frame.w).max(0.0),
-                            (scroll.content_size.1 - frame.h).max(0.0),
-                        );
-                        let tag = self.tag;
-                        let position = self.parts_mut().position.clone();
-                        let handle = self.parts_mut().handle.clone();
-                        let scale = (scale_x, scale_y);
-                        let view = cx.entity();
-                        scroller =
-                            scroller.on_scroll(move |event: &gpui::ScrollEvent, _window, cx| {
-                                let delta = event.delta.pixel_delta(px(20.));
-                                let (dx, dy) = if horizontal {
-                                    let swapped =
-                                        f32::from(delta.x) == 0.0 && event.modifiers.shift;
-                                    (f32::from(if swapped { delta.y } else { delta.x }), 0.0)
-                                } else {
-                                    (0.0, f32::from(delta.y))
-                                };
-                                let current = position.get();
-                                let next = point(
-                                    (current.x - dx / scale.0.max(f32::EPSILON)).clamp(0.0, max.0),
-                                    (current.y - dy / scale.1.max(f32::EPSILON)).clamp(0.0, max.1),
-                                );
-                                if (next.x - current.x).abs() < 0.01
-                                    && (next.y - current.y).abs() < 0.01
-                                {
-                                    return;
-                                }
-                                position.set(next);
-                                follow_user_scroll(tag, next, cx);
-                                handle.set_offset(point(
-                                    px(-next.x * scale.0),
-                                    px(-next.y * scale.1),
-                                ));
-                                let _ = view.update(cx, |_, cx| cx.notify());
-                            });
-                    }
-                    scroller = scroller.overflow_hidden().child(moved);
-                    element = element
-                        .overflow_hidden()
-                        .overflow_clips_corners()
-                        .child(scroller);
+                        .w(px(content_width.max(frame.w) * scale_x))
+                        .h(px(content_height.max(frame.h) * scale_y));
+                    let content = content
+                        .left(px(-offset.x * scale_x))
+                        .top(px(-offset.y * scale_y));
+                    element.child(scroller.child(extent)).child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(listening(content)),
+                    )
                 }
-            }
+            };
             if scroll.indicator && scroll.enabled {
                 let horizontal = scroll.horizontal;
                 if self
@@ -4737,9 +4706,7 @@ impl Render for RNNodeView {
                         }
                     });
                     let spec = parts.scrollbar.clone();
-                    indicator.update(cx, |indicator, _| {
-                        indicator.configure(spec, apply, emit, manual_extents)
-                    });
+                    indicator.update(cx, |indicator, _| indicator.configure(spec, apply, emit));
                 }
                 element = element.children(self.parts_mut().indicator.clone());
             } else {
@@ -5652,6 +5619,12 @@ impl RNNodeView {
         os_owns_press: bool,
         cx: &mut Context<Self>,
     ) -> Rc<PointerHandlers> {
+        // Under `pointerEvents="none"` there is no pointer to hear. A listener
+        // here would still be asked about a move meant for what is behind it,
+        // and would report that nothing is hovered.
+        if self.inherited.ignores_pointer {
+            return Rc::default();
+        }
         let cacheable = crate::extensions::component_renderer(&self.component).is_none();
         let key = PointerHandlersKey {
             role: self.window_control_role(),
@@ -6483,6 +6456,35 @@ impl RNNodeView {
         self.extension_props_hash == json_hash(json)
     }
 
+    /// Whether this is a scroll view that already is as `op` describes it. An
+    /// update's scroll offset is not read: the node's own is the newer one.
+    pub(crate) fn is_scroll_echo(&self, op: &MountOp) -> bool {
+        let without_offset = |props: &serde_json::Value| {
+            let mut props = props.clone();
+            if let Some(props) = props.as_object_mut() {
+                props.remove("offsetX");
+                props.remove("offsetY");
+            }
+            props
+        };
+        self.scroll.is_some()
+            && !op.has_paragraph
+            && !op.layout_changed
+            && op.layout_patch == 0
+            && op.host_changed == 0
+            && op.host_changed_more.iter().all(|word| *word == 0)
+            // A handle has to be claimed, or what it points to leaks.
+            && op.host_props_handle == 0
+            && op.host_emitter_handle == 0
+            && self.frame == op.frame
+            // Compared as text so that a prop added later is compared too.
+            && format!("{:?}", self.view) == format!("{:?}", ViewProps::from(&op.view))
+            && without_offset(&self.extension_props)
+                == without_offset(&crate::extensions::parse_extension_props(
+                    &op.extension_props_json,
+                ))
+    }
+
     /// The window-control area a press on this node lands in, if any.
     ///
     /// The node's own area when it claims one. Otherwise, a node that does not
@@ -6735,15 +6737,62 @@ pub(crate) struct ScrollGesture {
     samples: Vec<(std::time::Instant, f32)>,
 }
 
+/// Whether something this opaque shows what is under it and is itself seen.
+fn is_translucent(opacity: f32) -> bool {
+    opacity > 0.0 && opacity < 1.0
+}
+
 /// What `scrollEventThrottle` needs to remember between scroll events.
 #[derive(Default)]
 pub(crate) struct ScrollEmit {
     last: Cell<Option<std::time::Instant>>,
     waiting: Cell<bool>,
+    /// Which display frame an event last went out in, whether that frame is
+    /// still under way, and whether the offset has moved again since.
+    frame: Cell<u64>,
+    sent_this_frame: Cell<bool>,
+    held: Cell<bool>,
 }
 
-/// More than a frame between events is a throttle; a frame or less is not.
+/// A `scrollEventThrottle` longer than a frame is timed; one of a frame or
+/// less asks for an event a frame.
 const FRAME: std::time::Duration = std::time::Duration::from_millis(17);
+
+/// How long to wait for a display frame before taking it that none will come,
+/// as in a hidden window.
+const NO_FRAME: std::time::Duration = std::time::Duration::from_millis(34);
+
+/// Calls `send` now, unless it was already called this display frame: the next
+/// frame then calls it once, however often the offset moved.
+fn send_once_a_frame(emit: &Rc<ScrollEmit>, send: Rc<dyn Fn()>, window: &mut Window, cx: &mut App) {
+    if emit.sent_this_frame.replace(true) {
+        emit.held.set(true);
+        return;
+    }
+    send();
+    let frame = emit.frame.get() + 1;
+    emit.frame.set(frame);
+    // The frame and the timer both end it; the later one finds it over.
+    let end = {
+        let emit = emit.clone();
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            if emit.frame.get() != frame || !emit.sent_this_frame.replace(false) {
+                return;
+            }
+            if emit.held.replace(false) {
+                send_once_a_frame(&emit, send.clone(), window, cx);
+            }
+        })
+    };
+    let on_frame = end.clone();
+    window.on_next_frame(move |window, cx| on_frame(window, cx));
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(NO_FRAME).await;
+            let _ = cx.update(|window, cx| end(window, cx));
+        })
+        .detach();
+}
 
 /// How long without a wheel event before the scroll counts as over.
 const SCROLL_IDLE: std::time::Duration = std::time::Duration::from_millis(120);
@@ -6754,7 +6803,7 @@ const FLICK_IDLE: std::time::Duration = std::time::Duration::from_millis(40);
 
 /// The user scrolled scroll view `tag` to `offset`. Measurements see it at once
 /// instead of when Fabric catches up, and a pointer left where it was hovers
-/// what moved under it.
+/// what moved under it once the scrolling stops.
 fn follow_user_scroll(tag: i32, offset: Point<f32>, cx: &mut App) {
     let Some(store) = crate::store::store_from(cx) else {
         return;
@@ -6763,7 +6812,7 @@ fn follow_user_scroll(tag: i32, offset: Point<f32>, cx: &mut App) {
     if store.read(cx).nodes.contains_key(&tag) {
         crate::live_scroll::publish(tag, offset.x, offset.y);
     }
-    store.update(cx, |store, cx| store.schedule_hover_retarget(cx));
+    crate::events::retarget_hover_after_scroll(cx);
 }
 
 struct Scroller {
@@ -6782,8 +6831,9 @@ struct Scroller {
     snap: Option<crate::scroll_snap::SnapSpec>,
     gesture: Rc<std::cell::RefCell<ScrollGesture>>,
     deceleration: f32,
-    /// Set when no element tracks `handle`, whose own maximum is then unmeasured.
-    max_offset: Option<Point<Pixels>>,
+    /// The view that places the content by hand, and so has to be drawn again
+    /// when the offset moves.
+    redraws: Option<gpui::WeakEntity<RNNodeView>>,
 }
 
 impl Scroller {
@@ -6831,10 +6881,29 @@ impl Scroller {
         }
     }
 
+    /// Adds a wheel event to the flick in progress. Only what moved this scroll
+    /// view is part of one: every scroll view under the pointer hears an event,
+    /// and a nested one that takes it moves alone.
+    fn sample_flick(
+        &self,
+        event: &gpui::ScrollEvent,
+        at: std::time::Instant,
+        before: Point<Pixels>,
+    ) {
+        let mut gesture = self.gesture.borrow_mut();
+        if !gesture.wheel || event.touch_phase != gpui::TouchPhase::Moved {
+            return;
+        }
+        if matches!(event.delta, gpui::ScrollDelta::Pixels(_)) && self.handle.offset() != before {
+            crate::scroll_momentum::push_sample(&mut gesture.samples, at, self.wheel_along(event));
+        } else {
+            gesture.samples.clear();
+        }
+    }
+
     /// Reports the drag and momentum a wheel event is part of, and snaps once
     /// the scroll has come to rest.
     fn on_wheel(self: &Rc<Self>, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut App) {
-        let along = self.wheel_along(event);
         if self.horizontal && event.modifiers.shift {
             let delta = event.delta.pixel_delta(px(20.));
             if f32::from(delta.x) == 0.0 && f32::from(delta.y) != 0.0 {
@@ -6868,13 +6937,6 @@ impl Scroller {
                         }
                     } else {
                         gesture.wheel = true;
-                        if matches!(event.delta, gpui::ScrollDelta::Pixels(_)) {
-                            crate::scroll_momentum::push_sample(
-                                &mut gesture.samples,
-                                std::time::Instant::now(),
-                                along,
-                            );
-                        }
                     }
                 }
                 _ => {
@@ -7055,7 +7117,7 @@ impl Scroller {
     fn sync(&self, window: &mut Window, cx: &mut App) {
         // The handle only clamps while painting, so a wheel event past the end
         // leaves an offset beyond the content until the next frame.
-        let max = self.max_offset.unwrap_or_else(|| self.handle.max_offset());
+        let max = self.handle.max_offset();
         let scrolled = self.handle.offset();
         let scrolled = point(
             scrolled.x.clamp(-max.x, px(0.0)),
@@ -7070,6 +7132,9 @@ impl Scroller {
             return;
         }
         self.position.set(offset);
+        if let Some(view) = &self.redraws {
+            let _ = view.update(cx, |_, cx| cx.notify());
+        }
         follow_user_scroll(self.tag, offset, cx);
         let Some(store) = cx.try_global::<crate::store::StoreGlobal>() else {
             return;
@@ -7078,27 +7143,27 @@ impl Scroller {
             let store = store.0.read(cx);
             (store.host.clone(), store.frame_hook.clone())
         };
-        let payload = serde_json::json!({
-            "contentOffset": {"x": offset.x, "y": offset.y},
-            "contentSize": {"width": self.content_size.0, "height": self.content_size.1},
-            "layoutMeasurement": {"width": self.viewport.0, "height": self.viewport.1},
-            "zoomScale": 1
-        });
         if let Some(event) = &self.event {
+            let send: Rc<dyn Fn()> = {
+                let (position, host, event, tag) =
+                    (self.position.clone(), host.clone(), event.clone(), self.tag);
+                let (content, viewport) = (self.content_size, self.viewport);
+                Rc::new(move || {
+                    let payload = scroll_payload(position.get(), content, viewport);
+                    host.dispatch_event(tag, &event, &payload);
+                })
+            };
             let since = self.emit.last.get().map(|at| at.elapsed());
             match since {
-                Some(since) if self.event_throttle > FRAME && since < self.event_throttle => {
+                _ if self.event_throttle.is_zero() => send(),
+                _ if self.event_throttle <= FRAME => {
+                    send_once_a_frame(&self.emit, send, window, cx)
+                }
+                Some(since) if since < self.event_throttle => {
                     // Too soon: one event carrying the offset it has then
                     // goes out when the throttle has passed.
                     if !self.emit.waiting.replace(true) {
-                        let (emit, position, host, event, tag) = (
-                            self.emit.clone(),
-                            self.position.clone(),
-                            host.clone(),
-                            event.clone(),
-                            self.tag,
-                        );
-                        let (content, viewport) = (self.content_size, self.viewport);
+                        let emit = self.emit.clone();
                         let wait = self.event_throttle - since;
                         let sent_before = self.emit.last.get();
                         cx.spawn(async move |cx| {
@@ -7111,24 +7176,14 @@ impl Scroller {
                                 return;
                             }
                             emit.last.set(Some(std::time::Instant::now()));
-                            let offset = position.get();
-                            host.dispatch_event(
-                                tag,
-                                &event,
-                                &serde_json::json!({
-                                    "contentOffset": {"x": offset.x, "y": offset.y},
-                                    "contentSize": {"width": content.0, "height": content.1},
-                                    "layoutMeasurement": {"width": viewport.0, "height": viewport.1},
-                                    "zoomScale": 1
-                                }),
-                            );
+                            send();
                         })
                         .detach();
                     }
                 }
                 _ => {
                     self.emit.last.set(Some(std::time::Instant::now()));
-                    host.dispatch_event(self.tag, event, &payload);
+                    send();
                 }
             }
         }
