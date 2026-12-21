@@ -1030,12 +1030,30 @@ void GpuiHost::set_app_state(rust::Str state) {
     reactHost_->emitDeviceEvent(
         folly::dynamic::array("appStateFocusChange", next == "active"));
   }
+  if (next == "background" && previous != "background") {
+    notify_engine_memory_pressure(/*critical=*/false);
+  }
 }
 
 void GpuiHost::emit_memory_warning() const {
   if (scriptLoaded_) {
     reactHost_->emitDeviceEvent(folly::dynamic::array("memoryWarning"));
+    notify_engine_memory_pressure(/*critical=*/true);
   }
+}
+
+void GpuiHost::notify_engine_memory_pressure(bool critical) const {
+  if (!scriptLoaded_ || !reactHost_ || reactHost_->isReloading()) {
+    return;
+  }
+  const auto& hook = rngpui::activeJsEngine().onMemoryPressure;
+  if (!hook) {
+    return;
+  }
+  reactHost_->runOnRuntimeScheduler(
+      [hook, critical](facebook::jsi::Runtime& runtime) {
+        hook(runtime, critical);
+      });
 }
 
 void GpuiHost::emit_accessibility_setting_event(
@@ -1147,6 +1165,7 @@ void GpuiHost::stop_surface(int32_t id) {
   // Fabric emits no Delete mutations for a surface that is torn down, so the
   // store has to drop it explicitly.
   rn_gpui_on_surface_stopped(id);
+  notify_engine_memory_pressure(/*critical=*/false);
 }
 
 void GpuiHost::request_reload() {

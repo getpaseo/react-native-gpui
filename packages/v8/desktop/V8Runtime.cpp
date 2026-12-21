@@ -8,10 +8,13 @@
 #include <v8.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -29,30 +32,75 @@ constexpr v8::ExternalPointerTypeTag kExternalTag = 1;
 // Marks an object made from the host-object template.
 int kHostObjectMarker;
 
-struct ForegroundTaskHookRegistry {
-  std::mutex mutex;
-  std::unordered_map<v8::Isolate*, std::function<void()>> hooks;
+// Desktop default old-generation limit (512 MiB) so V8 compacts rather than
+// growing committed heap toward its 4 GiB default on large-RAM machines.
+constexpr size_t kDefaultMaxOldGenerationBytes = 512ULL * 1024 * 1024;
 
-  void set(v8::Isolate* isolate, std::function<void()> hook) {
+bool hasExplicitHeapLimitFlag(const char* flags) {
+  if (!flags) {
+    return false;
+  }
+  const std::string_view sv(flags);
+  return sv.find("--max-old-space-size") != std::string_view::npos ||
+      sv.find("--max_old_space_size") != std::string_view::npos ||
+      sv.find("--max-heap-size") != std::string_view::npos ||
+      sv.find("--max_heap_size") != std::string_view::npos;
+}
+
+int64_t steadyNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+struct ForegroundTaskHookRegistry {
+  struct Entry {
+    std::function<void()> inspectorHook;
+    std::function<void()> runtimeHook;
+  };
+
+  std::mutex mutex;
+  std::unordered_map<v8::Isolate*, Entry> hooks;
+
+  void setInspector(v8::Isolate* isolate, std::function<void()> hook) {
     std::lock_guard<std::mutex> lock(mutex);
-    if (hook) {
-      hooks[isolate] = std::move(hook);
-    } else {
+    auto& entry = hooks[isolate];
+    entry.inspectorHook = std::move(hook);
+    if (!entry.inspectorHook && !entry.runtimeHook) {
       hooks.erase(isolate);
     }
   }
 
+  void setRuntime(v8::Isolate* isolate, std::function<void()> hook) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& entry = hooks[isolate];
+    entry.runtimeHook = std::move(hook);
+    if (!entry.inspectorHook && !entry.runtimeHook) {
+      hooks.erase(isolate);
+    }
+  }
+
+  void clear(v8::Isolate* isolate) {
+    std::lock_guard<std::mutex> lock(mutex);
+    hooks.erase(isolate);
+  }
+
   void notify(v8::Isolate* isolate) {
-    std::function<void()> cb;
+    std::function<void()> inspectorCb;
+    std::function<void()> runtimeCb;
     {
       std::lock_guard<std::mutex> lock(mutex);
       auto it = hooks.find(isolate);
       if (it != hooks.end()) {
-        cb = it->second;
+        inspectorCb = it->second.inspectorHook;
+        runtimeCb = it->second.runtimeHook;
       }
     }
-    if (cb) {
-      cb();
+    if (inspectorCb) {
+      inspectorCb();
+    }
+    if (runtimeCb) {
+      runtimeCb();
     }
   }
 };
@@ -441,6 +489,12 @@ class V8Runtime final : public jsi::Runtime {
     allocator_.reset(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
     v8::Isolate::CreateParams params;
     params.array_buffer_allocator = allocator_.get();
+    if (!hasExplicitHeapLimitFlag(std::getenv("RN_GPUI_V8_FLAGS"))) {
+      params.constraints.ConfigureDefaultsFromHeapSize(
+          0, kDefaultMaxOldGenerationBytes);
+      params.constraints.set_max_old_generation_size_in_bytes(
+          kDefaultMaxOldGenerationBytes);
+    }
     isolate_ = v8::Isolate::New(params);
     isolate_->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
     v8::Locker locker(isolate_);
@@ -470,6 +524,7 @@ class V8Runtime final : public jsi::Runtime {
   }
 
   ~V8Runtime() override {
+    stopIdleCompaction();
     {
       v8::Locker locker(isolate_);
       v8::Isolate::Scope isolateScope(isolate_);
@@ -505,7 +560,7 @@ class V8Runtime final : public jsi::Runtime {
       for (V8PointerValue* value : leftoverPending)
         delete value;
     }
-    foregroundHookRegistry().set(isolate_, nullptr);
+    foregroundHookRegistry().clear(isolate_);
     v8::platform::NotifyIsolateShutdown(platform_, isolate_);
     isolate_->Dispose();
   }
@@ -522,11 +577,111 @@ class V8Runtime final : public jsi::Runtime {
   }
 
   void setForegroundTaskHook(std::function<void()> hook) {
-    foregroundHookRegistry().set(isolate_, std::move(hook));
+    foregroundHookRegistry().setInspector(isolate_, std::move(hook));
   }
 
   bool isLockedByCurrentThread() const {
     return v8::Locker::IsLocked(isolate_);
+  }
+
+  void pumpForegroundTasks() {
+    Scope scope(*this);
+    freeReleasedValues();
+    for (int i = 0;
+         i < 16 && v8::platform::PumpMessageLoop(platform_, isolate_);
+         i++) {
+    }
+  }
+
+  void notifyMemoryPressure(bool critical) {
+    Scope scope(*this);
+    freeReleasedValues();
+    isolate_->MemoryPressureNotification(
+        critical ? v8::MemoryPressureLevel::kCritical
+                 : v8::MemoryPressureLevel::kModerate);
+    for (int i = 0;
+         i < 16 && v8::platform::PumpMessageLoop(platform_, isolate_);
+         i++) {
+    }
+  }
+
+  void enableIdleCompaction(
+      std::function<void(std::function<void()>)> dispatch,
+      int64_t idleDelayMs) {
+    stopIdleCompaction();
+    if (!dispatch || idleDelayMs <= 0) {
+      return;
+    }
+    auto state = std::make_shared<IdleCompactionState>();
+    state->runtime = this;
+    state->dispatch = std::move(dispatch);
+    state->idleDelayMs = idleDelayMs;
+    idleState_ = state;
+    std::weak_ptr<IdleCompactionState> weak = state;
+    foregroundHookRegistry().setRuntime(isolate_, [weak] {
+      auto locked = weak.lock();
+      if (!locked ||
+          locked->pumpScheduled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+      }
+      std::function<void(std::function<void()>)> dispatchFn;
+      {
+        std::lock_guard<std::mutex> lock(locked->mutex);
+        if (!locked->alive) {
+          locked->pumpScheduled.store(false, std::memory_order_release);
+          return;
+        }
+        dispatchFn = locked->dispatch;
+      }
+      if (!dispatchFn) {
+        locked->pumpScheduled.store(false, std::memory_order_release);
+        return;
+      }
+      dispatchFn([weak] {
+        auto s = weak.lock();
+        if (!s) {
+          return;
+        }
+        s->pumpScheduled.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> runLock(s->callbackMutex);
+        if (s->runtime == nullptr) {
+          return;
+        }
+        s->runtime->pumpForegroundTasks();
+      });
+    });
+    idleThread_ = std::thread([state] { idleWatchdogLoop(state); });
+  }
+
+  void stopIdleCompaction() {
+    foregroundHookRegistry().setRuntime(isolate_, nullptr);
+    std::shared_ptr<IdleCompactionState> state = std::move(idleState_);
+    if (state) {
+      {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->alive = false;
+      }
+      state->cv.notify_all();
+    }
+    if (idleThread_.joinable()) {
+      idleThread_.join();
+    }
+    if (state) {
+      std::lock_guard<std::mutex> runLock(state->callbackMutex);
+      state->runtime = nullptr;
+    }
+  }
+
+  void markJsActivity() {
+    const auto& state = idleState_;
+    if (!state) {
+      return;
+    }
+    state->lastActivityMs.store(steadyNowMs(), std::memory_order_relaxed);
+    if (!state->dirty.exchange(true, std::memory_order_acq_rel)) {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->cv.notify_one();
+    }
   }
 
   v8::Local<v8::Context> context() const {
@@ -871,6 +1026,7 @@ class V8Runtime final : public jsi::Runtime {
         }
       }
     }
+    markJsActivity();
     return toJsi(result);
   }
 
@@ -891,6 +1047,12 @@ class V8Runtime final : public jsi::Runtime {
           v8::String::NewExternalOneByte(
               isolate_, new BufferStringResource(buffer)),
           tc);
+    }
+    if (!ascii && size > (1 << 20)) {
+      std::fprintf(
+          stderr,
+          "[v8] large script (%zu bytes) contains non-ASCII bytes; falling back to copied UTF-16 source string\n",
+          size);
     }
     return check(
         v8::String::NewFromUtf8(
@@ -930,6 +1092,7 @@ class V8Runtime final : public jsi::Runtime {
          i++) {
     }
     isolate_->PerformMicrotaskCheckpoint();
+    markJsActivity();
     return true;
   }
 
@@ -1519,6 +1682,69 @@ class V8Runtime final : public jsi::Runtime {
   void setExternalMemoryPressure(const jsi::Object&, size_t) override {}
 
  private:
+  struct IdleCompactionState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool alive = true;
+    std::function<void(std::function<void()>)> dispatch;
+    int64_t idleDelayMs = 15000;
+    std::atomic<bool> dirty{false};
+    std::atomic<bool> pumpScheduled{false};
+    std::atomic<int64_t> lastActivityMs{0};
+    // Serializes runtime callbacks against ~V8Runtime() teardown without ever
+    // holding `mutex` across V8 calls.
+    std::mutex callbackMutex;
+    V8Runtime* runtime = nullptr;
+  };
+
+  static void idleWatchdogLoop(
+      const std::shared_ptr<IdleCompactionState>& state) {
+    for (;;) {
+      std::function<void(std::function<void()>)> dispatch;
+      {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        state->cv.wait(lock, [&] {
+          return !state->alive || state->dirty.load(std::memory_order_acquire);
+        });
+        if (!state->alive) {
+          return;
+        }
+        while (state->alive && state->dirty.load(std::memory_order_acquire)) {
+          const int64_t last =
+              state->lastActivityMs.load(std::memory_order_relaxed);
+          const int64_t now = steadyNowMs();
+          const int64_t remaining = (last + state->idleDelayMs) - now;
+          if (remaining <= 0) {
+            break;
+          }
+          const auto timeout = std::chrono::milliseconds(remaining);
+          state->cv.wait_for(lock, timeout, [&] { return !state->alive; });
+        }
+        if (!state->alive) {
+          return;
+        }
+        state->dirty.store(false, std::memory_order_release);
+        dispatch = state->dispatch;
+      }
+      if (!dispatch) {
+        return;
+      }
+      std::weak_ptr<IdleCompactionState> weak = state;
+      dispatch([weak] {
+        auto locked = weak.lock();
+        if (!locked) {
+          return;
+        }
+        std::lock_guard<std::mutex> runLock(locked->callbackMutex);
+        if (locked->runtime == nullptr ||
+            locked->dirty.load(std::memory_order_acquire)) {
+          return;
+        }
+        locked->runtime->notifyMemoryPressure(/*critical=*/false);
+      });
+    }
+  }
+
   v8::Platform* platform_;
   std::unique_ptr<v8::ArrayBuffer::Allocator> allocator_;
   v8::Isolate* isolate_;
@@ -1531,6 +1757,8 @@ class V8Runtime final : public jsi::Runtime {
   v8::Global<v8::ObjectTemplate> hostObjectTemplate_;
   FinalizedNode* finalizedHead_ = nullptr;
   std::function<void(v8::Isolate*, v8::Local<v8::Context>)> beforeDisposeHook_;
+  std::shared_ptr<IdleCompactionState> idleState_;
+  std::thread idleThread_;
 };
 
 } // namespace
@@ -1565,6 +1793,18 @@ void setForegroundTaskHook(jsi::Runtime& runtime, std::function<void()> hook) {
 
 bool isV8LockedByCurrentThread(jsi::Runtime& runtime) {
   return static_cast<V8Runtime&>(runtime).isLockedByCurrentThread();
+}
+
+void notifyMemoryPressure(jsi::Runtime& runtime, bool critical) {
+  static_cast<V8Runtime&>(runtime).notifyMemoryPressure(critical);
+}
+
+void enableIdleCompaction(
+    jsi::Runtime& runtime,
+    std::function<void(std::function<void()>)> dispatch,
+    int64_t idleDelayMs) {
+  static_cast<V8Runtime&>(runtime).enableIdleCompaction(
+      std::move(dispatch), idleDelayMs);
 }
 
 } // namespace rngpui::v8engine

@@ -105,6 +105,11 @@ struct GpuiJsEngine {
   std::function<std::unique_ptr<
       facebook::react::ReactNativeFeatureFlagsOverridesOSSStable>()>
       makeFeatureFlagsOverrides;
+
+  // Optional. Hints the JS engine to compact and reclaim slack memory. Always
+  // invoked on the JS thread when the app backgrounds, a surface stops, or OS
+  // memory pressure fires.
+  std::function<void(facebook::jsi::Runtime&, bool critical)> onMemoryPressure;
 };
 
 // Called by engine packages from their registration function. Throws

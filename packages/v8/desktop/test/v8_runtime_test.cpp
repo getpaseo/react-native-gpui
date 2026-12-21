@@ -1,9 +1,14 @@
 // Smoke test for the V8 JSI runtime: build with scripts/test-runtime.sh.
 #include "V8Runtime.h"
+#include "V8RuntimeInternal.h"
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -187,6 +192,95 @@ int main() {
     x.setNativeState(r, std::make_shared<State>(i));
   }
   eval(r, "let a = []; for (let i = 0; i < 200000; i++) a.push({i}); a.length");
+  // Default desktop isolate bounds old generation instead of using the 4 GB
+  // default, unless overridden via RN_GPUI_V8_FLAGS.
+  {
+    v8::HeapStatistics stats{};
+    rngpui::v8engine::withV8Scope(
+        r, [&](v8::Isolate* isolate, v8::Local<v8::Context>) {
+          isolate->GetHeapStatistics(&stats);
+        });
+    std::fprintf(
+        stderr,
+        "[v8-test] heap_size_limit=%zu MiB, total_heap_size=%zu KiB\n",
+        stats.heap_size_limit() / (1024 * 1024),
+        stats.total_heap_size() / 1024);
+    const char* flags = std::getenv("RN_GPUI_V8_FLAGS");
+    const bool hasOverride = flags &&
+        (std::strstr(flags, "--max-old-space-size") ||
+         std::strstr(flags, "--max_old_space_size"));
+    if (!hasOverride) {
+      EXPECT(stats.heap_size_limit() <= 640ULL * 1024 * 1024);
+    } else {
+      EXPECT(stats.heap_size_limit() > 640ULL * 1024 * 1024);
+    }
+  }
+  // MemoryPressureNotification compacts garbage and idle compaction dispatches
+  // cleanly onto the caller's queue without racing teardown.
+  {
+    std::mutex queueMutex;
+    std::vector<std::function<void()>> queue;
+    std::atomic<int> dispatched{0};
+    rngpui::v8engine::enableIdleCompaction(
+        r,
+        [&](std::function<void()> task) {
+          dispatched.fetch_add(1, std::memory_order_relaxed);
+          std::lock_guard<std::mutex> lock(queueMutex);
+          queue.push_back(std::move(task));
+        },
+        30);
+
+    auto drainQueue = [&] {
+      std::vector<std::function<void()>> tasks;
+      {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        tasks.swap(queue);
+      }
+      for (auto& task : tasks) {
+        task();
+      }
+    };
+
+    eval(
+        r,
+        "globalThis._junk = []; for (let i = 0; i < 40000; i++) _junk.push('x'.repeat(256) + i); globalThis._junk = null;");
+    v8::HeapStatistics before{};
+    rngpui::v8engine::withV8Scope(
+        r, [&](v8::Isolate* isolate, v8::Local<v8::Context>) {
+          isolate->GetHeapStatistics(&before);
+        });
+    rngpui::v8engine::notifyMemoryPressure(r, false);
+    // Allow V8's background concurrent marking worker to post its foreground
+    // finalization task, then drain it on this thread like MessageQueueThread.
+    v8::HeapStatistics after{};
+    for (int i = 0; i < 50; i++) {
+      drainQueue();
+      rngpui::v8engine::withV8Scope(
+          r, [&](v8::Isolate* isolate, v8::Local<v8::Context>) {
+            isolate->GetHeapStatistics(&after);
+          });
+      if (after.used_heap_size() < before.used_heap_size()) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::fprintf(
+        stderr,
+        "[v8-test] used_heap_size before=%zu KiB after=%zu KiB\n",
+        before.used_heap_size() / 1024,
+        after.used_heap_size() / 1024);
+    EXPECT(after.used_heap_size() < before.used_heap_size());
+
+    const int beforeIdle = dispatched.load(std::memory_order_relaxed);
+    eval(r, "1 + 1");
+    for (int i = 0;
+         i < 40 && dispatched.load(std::memory_order_relaxed) == beforeIdle;
+         i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    drainQueue();
+    EXPECT(dispatched.load(std::memory_order_relaxed) > beforeIdle);
+  }
   std::printf("%s: %s\n", r.description().c_str(), failures ? "FAILED" : "ok");
   return failures ? 1 : 0;
 }

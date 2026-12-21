@@ -1,5 +1,6 @@
 #include "GpuiJsEngine.h"
 #include "V8Runtime.h"
+#include "V8RuntimeInternal.h"
 #include "V8RuntimeTargetDelegate.h"
 
 #include <cxxreact/MessageQueueThread.h>
@@ -45,8 +46,18 @@ class V8RuntimeFactory final : public facebook::react::JSRuntimeFactory {
     // initializes inspector state on the right thread.
     std::unique_ptr<facebook::jsi::Runtime> runtime;
     std::unique_ptr<rngpui::v8engine::V8RuntimeTargetDelegate> targetDelegate;
+    std::weak_ptr<facebook::react::MessageQueueThread> weakQueue =
+        msgQueueThread;
     msgQueueThread->runOnQueueSync([&] {
       runtime = rngpui::v8engine::makeV8Runtime();
+      rngpui::v8engine::enableIdleCompaction(
+          *runtime,
+          [weakQueue](std::function<void()> task) {
+            if (auto queue = weakQueue.lock()) {
+              queue->runOnQueue(std::move(task));
+            }
+          },
+          15000);
       targetDelegate =
           std::make_unique<rngpui::v8engine::V8RuntimeTargetDelegate>(*runtime);
     });
@@ -63,6 +74,10 @@ extern "C" void rn_gpui_register_js_engine_v8() {
   rngpui::GpuiJsEngine engine{
       .info = {.name = "v8", .version = rngpui::v8engine::v8Version()},
       .makeRuntimeFactory = [] { return std::make_shared<V8RuntimeFactory>(); },
+      .onMemoryPressure =
+          [](facebook::jsi::Runtime& runtime, bool critical) {
+            rngpui::v8engine::notifyMemoryPressure(runtime, critical);
+          },
   };
   rngpui::registerJsEngine(std::move(engine));
 }

@@ -5,6 +5,10 @@ use crate::extensions::{register_component_renderer, ComponentNode, ComponentRen
 
 mod processed;
 
+pub(crate) fn clear_processed_cache() {
+    processed::clear_cache();
+}
+
 struct ImageRenderer;
 
 impl ComponentRenderer for ImageRenderer {

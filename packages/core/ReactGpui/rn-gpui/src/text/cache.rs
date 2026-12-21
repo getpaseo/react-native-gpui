@@ -1,141 +1,428 @@
-//! What text shaping keeps between calls.
+//! Bounded text caches shared across layout and paint.
 //!
-//! A shaped paragraph is kept for the width it was asked for. A drag asks for a
-//! new width on every pixel, so each paragraph also keeps the `LineShaper` that
-//! made it: GPUI wraps the lines a shaper already holds to another width
-//! without shaping them again.
+//! Shaped paragraphs stay in a byte-accurate LRU cache, while a small pool of
+//! shared `gpui::WindowTextSystem` instances keeps recent unwrapped lines alive
+//! across resize drags without allocating one text system per paragraph.
 
-use gpui::SharedString;
 use std::{
-    collections::HashMap,
-    hash::Hash,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
 };
 
-const MAX_ENTRIES: usize = 12_288;
-const MAX_BYTES: usize = 48 << 20;
+pub(super) const MAX_PARAGRAPH_ENTRIES: usize = 2_048;
+pub(super) const MAX_PARAGRAPH_BYTES: usize = 12 << 20;
 
-struct Entry<V> {
+pub(super) const MAX_UNCLAMPED_SHAPER_BYTES: usize = 3 << 20;
+pub(super) const MAX_CLAMPED_SHAPER_BYTES: usize = 1 << 20;
+pub(super) const MAX_CLAMPED_SHAPERS: usize = 4;
+
+/// Baseline memory footprint of a `gpui::WindowTextSystem` and its internal
+/// layout/shaping maps before adding cached lines.
+const WINDOW_TEXT_SYSTEM_OVERHEAD_BYTES: usize = 8 * 1024;
+/// Approximate overhead of one cached wrapped layout entry inside GPUI's
+/// `LineLayoutCache::wrapped_lines` (`Arc<CacheKey>` + `WrappedLineLayout`).
+const WRAP_ENTRY_OVERHEAD_BYTES: usize = 192;
+
+struct Entry<K, V> {
+    key: K,
     value: V,
     used: AtomicU64,
     bytes: usize,
 }
 
-/// A cache bounded by count and by approximate size. Past either bound the
-/// least recently used quarter goes, so a screenful of text that was shaped off
-/// the main thread is still there when it is painted. Reading needs only a
-/// shared borrow, so readers behind a `RwLock` do not wait on each other.
+/// A hash-bucketed LRU bounded by entry count and byte budget.
+///
+/// Lookups take a precomputed hash and predicate, so cache hits do not allocate
+/// or clone keys. Reads require only a shared borrow so concurrent readers
+/// behind an `RwLock` do not serialize on each other.
 pub(super) struct Lru<K, V> {
-    entries: HashMap<K, Entry<V>>,
+    buckets: HashMap<u64, Vec<Entry<K, V>>>,
+    len: usize,
     bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
     clock: AtomicU64,
 }
 
 impl<K, V> Default for Lru<K, V> {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
+            buckets: HashMap::new(),
+            len: 0,
             bytes: 0,
+            max_entries: MAX_PARAGRAPH_ENTRIES,
+            max_bytes: MAX_PARAGRAPH_BYTES,
             clock: AtomicU64::new(0),
         }
     }
 }
 
-impl<K: Eq + Hash, V: Clone> Lru<K, V> {
+impl<K, V: Clone> Lru<K, V> {
     fn tick(&self) -> u64 {
         self.clock.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    pub(super) fn get(&self, key: &K) -> Option<V> {
-        let entry = self.entries.get(key)?;
+    pub(super) fn get_by(&self, hash: u64, mut matches: impl FnMut(&K) -> bool) -> Option<V> {
+        let bucket = self.buckets.get(&hash)?;
+        let entry = bucket.iter().find(|entry| matches(&entry.key))?;
         entry.used.store(self.tick(), Ordering::Relaxed);
         Some(entry.value.clone())
     }
 
-    pub(super) fn insert(&mut self, key: K, value: V, bytes: usize) {
-        let used = AtomicU64::new(self.tick());
-        let entry = Entry { value, used, bytes };
-        if let Some(previous) = self.entries.insert(key, entry) {
-            self.bytes -= previous.bytes;
+    pub(super) fn insert(&mut self, hash: u64, key: K, value: V, bytes: usize)
+    where
+        K: PartialEq,
+    {
+        if bytes > self.max_bytes || self.max_entries == 0 {
+            return;
         }
-        self.bytes += bytes;
-        if self.entries.len() > MAX_ENTRIES || self.bytes > MAX_BYTES {
-            self.evict();
+        let stamp = self.tick();
+        let bucket = self.buckets.entry(hash).or_default();
+        if let Some(existing) = bucket.iter_mut().find(|entry| entry.key == key) {
+            self.bytes -= existing.bytes;
+            existing.value = value;
+            existing.bytes = bytes;
+            *existing.used.get_mut() = stamp;
+            self.bytes += bytes;
+        } else {
+            bucket.push(Entry {
+                key,
+                value,
+                used: AtomicU64::new(stamp),
+                bytes,
+            });
+            self.len += 1;
+            self.bytes += bytes;
+        }
+        if self.len > self.max_entries || self.bytes > self.max_bytes {
+            let target_entries = (self.max_entries * 3 / 4).max(1);
+            let target_bytes = (self.max_bytes * 3 / 4).max(bytes).min(self.max_bytes);
+            self.evict_to(target_entries, target_bytes, Some(stamp));
         }
     }
 
-    fn evict(&mut self) {
-        let mut stamps: Vec<u64> = self
-            .entries
-            .values_mut()
-            .map(|entry| *entry.used.get_mut())
-            .collect();
-        let cut = stamps.len() / 4;
-        let (_, threshold, _) = stamps.select_nth_unstable(cut);
-        let threshold = *threshold;
-        self.entries
-            .retain(|_, entry| *entry.used.get_mut() > threshold);
-        self.bytes = self.entries.values().map(|entry| entry.bytes).sum();
+    pub(super) fn trim_to_budget(&mut self, max_bytes: usize) {
+        if self.bytes > max_bytes {
+            self.evict_to(self.max_entries, max_bytes, None);
+        }
+        self.buckets.shrink_to_fit();
+    }
+
+    fn evict_to(&mut self, target_entries: usize, target_bytes: usize, protect_stamp: Option<u64>) {
+        if self.len <= target_entries && self.bytes <= target_bytes {
+            return;
+        }
+        let mut order: Vec<(u64, u64, usize)> = Vec::with_capacity(self.len);
+        for (&hash, bucket) in &mut self.buckets {
+            for (index, entry) in bucket.iter_mut().enumerate() {
+                order.push((*entry.used.get_mut(), hash, index));
+            }
+        }
+        order.sort_unstable_by_key(|&(used, _, _)| used);
+
+        let mut remaining_len = self.len;
+        let mut remaining_bytes = self.bytes;
+        let mut cutoff = None;
+        for &(used, hash, index) in &order {
+            if remaining_len <= target_entries && remaining_bytes <= target_bytes {
+                break;
+            }
+            if protect_stamp == Some(used) {
+                continue;
+            }
+            let entry_bytes = self.buckets[&hash][index].bytes;
+            remaining_len -= 1;
+            remaining_bytes -= entry_bytes;
+            cutoff = Some(used);
+        }
+
+        let Some(cutoff) = cutoff else {
+            return;
+        };
+
+        self.buckets.retain(|_, bucket| {
+            bucket.retain(|entry| {
+                let used = entry.used.load(Ordering::Relaxed);
+                used > cutoff || protect_stamp == Some(used)
+            });
+            !bucket.is_empty()
+        });
+        self.len = self.buckets.values().map(Vec::len).sum();
+        self.bytes = self
+            .buckets
+            .values()
+            .flat_map(|bucket| bucket.iter())
+            .map(|entry| entry.bytes)
+            .sum();
     }
 
     pub(super) fn clear(&mut self) {
-        self.entries.clear();
+        self.buckets.clear();
+        self.buckets.shrink_to_fit();
+        self.len = 0;
         self.bytes = 0;
     }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
 }
 
-/// How many layouts a shaper makes before it starts over. GPUI drops lines from
-/// its cache when a window finishes a frame. No window owns a shaper's, so
-/// every width it wraps to stays until the shaper is replaced.
-const MAX_LAYOUTS: usize = 128;
+struct SharedShaper {
+    window: gpui::WindowTextSystem,
+    shaped_hashes: HashSet<u64>,
+    bytes: usize,
+}
 
-/// The GPUI line caches of one paragraph.
-pub(super) struct LineShaper {
+impl SharedShaper {
+    fn new(text_system: Arc<gpui::TextSystem>) -> Self {
+        Self {
+            window: gpui::WindowTextSystem::new(text_system),
+            shaped_hashes: HashSet::new(),
+            bytes: WINDOW_TEXT_SYSTEM_OVERHEAD_BYTES,
+        }
+    }
+
+    fn record(&mut self, hash: u64, shaped_bytes: usize, wrap_boundaries: usize) {
+        if self.shaped_hashes.insert(hash) {
+            self.bytes = self.bytes.saturating_add(shaped_bytes).saturating_add(64);
+        } else {
+            let wrap_bytes = WRAP_ENTRY_OVERHEAD_BYTES
+                + wrap_boundaries * std::mem::size_of::<gpui::WrapBoundary>();
+            self.bytes = self.bytes.saturating_add(wrap_bytes);
+        }
+    }
+}
+
+/// Two-generation wrapper around `gpui::WindowTextSystem`.
+///
+/// Rotating `current` into `previous` when a generation fills avoids a cold
+/// miss cliff mid-resize while keeping memory strictly bounded.
+struct TwoGenShaper {
+    current: Option<SharedShaper>,
+    previous: Option<SharedShaper>,
+    max_bytes: usize,
+}
+
+impl TwoGenShaper {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            current: None,
+            previous: None,
+            max_bytes,
+        }
+    }
+
+    fn generation_limit(&self) -> usize {
+        (self.max_bytes / 2).max(WINDOW_TEXT_SYSTEM_OVERHEAD_BYTES * 2)
+    }
+
+    fn bytes(&self) -> usize {
+        self.current.as_ref().map_or(0, |s| s.bytes) + self.previous.as_ref().map_or(0, |s| s.bytes)
+    }
+
+    #[cfg(test)]
+    fn shaper_count(&self) -> usize {
+        usize::from(self.current.is_some()) + usize::from(self.previous.is_some())
+    }
+
+    fn drop_previous(&mut self) -> bool {
+        self.previous.take().is_some()
+    }
+
+    fn clear(&mut self) {
+        self.current = None;
+        self.previous = None;
+    }
+
+    fn run<R>(
+        &mut self,
+        text_system: &Arc<gpui::TextSystem>,
+        hash: u64,
+        f: impl FnOnce(&gpui::WindowTextSystem) -> (R, usize, usize),
+    ) -> R {
+        let in_current = self
+            .current
+            .as_ref()
+            .is_some_and(|shaper| shaper.shaped_hashes.contains(&hash));
+        let in_previous = !in_current
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|shaper| shaper.shaped_hashes.contains(&hash));
+
+        let result = if in_previous {
+            let previous = self.previous.as_mut().expect("previous checked above");
+            let (result, shaped_bytes, wrap_boundaries) = f(&previous.window);
+            previous.record(hash, shaped_bytes, wrap_boundaries);
+            result
+        } else {
+            let current = self
+                .current
+                .get_or_insert_with(|| SharedShaper::new(text_system.clone()));
+            let (result, shaped_bytes, wrap_boundaries) = f(&current.window);
+            current.record(hash, shaped_bytes, wrap_boundaries);
+            result
+        };
+
+        let gen_limit = self.generation_limit();
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|shaper| shaper.bytes >= gen_limit)
+        {
+            self.previous = self.current.take();
+        }
+        if self.bytes() > self.max_bytes {
+            self.previous = None;
+        }
+        if self.bytes() > self.max_bytes {
+            self.current = None;
+        }
+        result
+    }
+}
+
+struct ClampedBucket {
+    max_lines: usize,
+    used: u64,
+    shaper: TwoGenShaper,
+}
+
+/// Small bounded pool of shared `gpui::WindowTextSystem` instances.
+///
+/// Unclamped layouts share one two-generation text system so resizing wraps
+/// previously shaped lines without re-invoking the platform shaper.
+/// Line-clamped cuts are kept in separate buckets keyed by `max_lines` because
+/// GPUI's `LineLayoutCache` does not include the line limit in its cache key.
+pub(super) struct ShaperPool {
     text_system: Arc<gpui::TextSystem>,
-    lines: gpui::WindowTextSystem,
-    /// The text last cut to fit, and its lines.
-    cut: Option<(SharedString, gpui::WindowTextSystem)>,
-    layouts: usize,
+    unclamped: TwoGenShaper,
+    clamped: Vec<ClampedBucket>,
+    clock: u64,
 }
 
-impl LineShaper {
+impl ShaperPool {
     pub(super) fn new(text_system: Arc<gpui::TextSystem>) -> Self {
         Self {
-            lines: gpui::WindowTextSystem::new(text_system.clone()),
-            cut: None,
-            layouts: 0,
             text_system,
+            unclamped: TwoGenShaper::new(MAX_UNCLAMPED_SHAPER_BYTES),
+            clamped: Vec::new(),
+            clock: 0,
         }
     }
 
-    /// Call once for each layout of the paragraph.
-    pub(super) fn start_layout(&mut self) {
-        if self.layouts == MAX_LAYOUTS {
-            *self = Self::new(self.text_system.clone());
-        }
-        self.layouts += 1;
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
     }
 
-    /// Shapes the paragraph's own text. Never give it a line limit.
-    pub(super) fn lines(&self) -> &gpui::WindowTextSystem {
-        &self.lines
+    /// Runs `f` with the shared unclamped `WindowTextSystem`, then accounts the
+    /// shaped bytes and rotates generations when crossing its byte budget.
+    pub(super) fn with_unclamped<R>(
+        &mut self,
+        content_hash: u64,
+        f: impl FnOnce(&gpui::WindowTextSystem) -> (R, usize, usize),
+    ) -> R {
+        self.unclamped.run(&self.text_system, content_hash, f)
     }
 
-    /// Shapes `cut`, text already cut to fit, under its line limit. GPUI does
-    /// not tell cached lines apart by their limit, so these stay out of `lines`.
-    /// Only the latest cut is kept: neighbouring widths cut the same way, and a
-    /// long drag makes many cuts that are not seen again.
-    pub(super) fn cut_lines(&mut self, cut: &SharedString) -> &gpui::WindowTextSystem {
-        let text_system = &self.text_system;
-        let fresh = || gpui::WindowTextSystem::new(text_system.clone());
-        let (last, lines) = self.cut.get_or_insert_with(|| (cut.clone(), fresh()));
-        if last != cut {
-            *last = cut.clone();
-            *lines = fresh();
+    /// Runs `f` with the shared `WindowTextSystem` for `max_lines`, evicting
+    /// old buckets or generations when the clamped pool crosses its budget.
+    pub(super) fn with_clamped<R>(
+        &mut self,
+        max_lines: usize,
+        cut_hash: u64,
+        f: impl FnOnce(&gpui::WindowTextSystem) -> (R, usize, usize),
+    ) -> R {
+        let stamp = self.tick();
+        let index = if let Some(pos) = self.clamped.iter().position(|b| b.max_lines == max_lines) {
+            self.clamped[pos].used = stamp;
+            pos
+        } else {
+            if self.clamped.len() >= MAX_CLAMPED_SHAPERS {
+                if let Some((oldest, _)) = self
+                    .clamped
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, bucket)| bucket.used)
+                {
+                    self.clamped.swap_remove(oldest);
+                }
+            }
+            self.clamped.push(ClampedBucket {
+                max_lines,
+                used: stamp,
+                shaper: TwoGenShaper::new(MAX_CLAMPED_SHAPER_BYTES),
+            });
+            self.clamped.len() - 1
+        };
+
+        let result = self.clamped[index]
+            .shaper
+            .run(&self.text_system, cut_hash, f);
+
+        while self.clamped_bytes() > MAX_CLAMPED_SHAPER_BYTES {
+            let victim = self
+                .clamped
+                .iter()
+                .enumerate()
+                .filter(|(_, bucket)| bucket.max_lines != max_lines)
+                .min_by_key(|(_, bucket)| bucket.used)
+                .map(|(i, _)| i);
+            if let Some(victim) = victim {
+                if !self.clamped[victim].shaper.drop_previous() {
+                    self.clamped.swap_remove(victim);
+                }
+            } else if let Some(pos) = self
+                .clamped
+                .iter()
+                .position(|bucket| bucket.max_lines == max_lines)
+            {
+                if !self.clamped[pos].shaper.drop_previous() {
+                    self.clamped.swap_remove(pos);
+                }
+            } else {
+                break;
+            }
         }
-        lines
+        result
+    }
+
+    fn clamped_bytes(&self) -> usize {
+        self.clamped
+            .iter()
+            .map(|bucket| bucket.shaper.bytes())
+            .sum()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.unclamped.clear();
+        self.clamped.clear();
+        self.clamped.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(super) fn shaper_count(&self) -> usize {
+        self.unclamped.shaper_count()
+            + self
+                .clamped
+                .iter()
+                .map(|bucket| bucket.shaper.shaper_count())
+                .sum::<usize>()
+    }
+
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.unclamped.bytes() + self.clamped_bytes()
     }
 }

@@ -479,8 +479,28 @@ impl FlowLine {
         self.width
     }
 
-    pub(super) fn piece_count(&self) -> usize {
-        self.rows.iter().map(|row| row.pieces.len().max(1)).sum()
+    pub(super) fn approx_bytes(&self) -> usize {
+        let rows_bytes: usize = self
+            .rows
+            .iter()
+            .map(|row| {
+                let pieces_bytes: usize = row
+                    .pieces
+                    .iter()
+                    .map(|piece| {
+                        let glyphs: usize =
+                            piece.line.runs.iter().map(|run| run.glyphs.len()).sum();
+                        std::mem::size_of::<Piece>()
+                            + piece.line.text.len()
+                            + std::mem::size_of::<gpui::LineLayout>()
+                            + piece.line.runs.len() * std::mem::size_of::<gpui::ShapedRun>()
+                            + glyphs * std::mem::size_of::<gpui::ShapedGlyph>()
+                    })
+                    .sum();
+                std::mem::size_of::<FlowRow>() + pieces_bytes
+            })
+            .sum();
+        std::mem::size_of::<Self>() + self.text.len() + rows_bytes
     }
 
     pub(super) fn rows(&self) -> Vec<Row> {
