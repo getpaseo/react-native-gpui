@@ -1717,10 +1717,8 @@ class V8Runtime final : public jsi::Runtime {
           if (remaining <= 0) {
             break;
           }
-          state->cv.wait_for(
-              lock, std::chrono::milliseconds(remaining), [&] {
-                return !state->alive;
-              });
+          const auto timeout = std::chrono::milliseconds(remaining);
+          state->cv.wait_for(lock, timeout, [&] { return !state->alive; });
         }
         if (!state->alive) {
           return;
