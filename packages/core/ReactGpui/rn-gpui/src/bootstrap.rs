@@ -569,6 +569,12 @@ pub(crate) enum MainEvent {
     },
     AccessibilityFocus(i32),
     TextInputClear(i32),
+    TextInputSetTextAndSelection {
+        tag: i32,
+        most_recent_event_count: i32,
+        value: Option<String>,
+        selection: Option<std::ops::Range<usize>>,
+    },
     WheelDone {
         id: u64,
         prevented: bool,
@@ -1320,6 +1326,21 @@ pub fn run_with(mut config: DesktopAppConfig) {
     let _ = rn_gpui_sys::TEXT_INPUT_CLEAR_HANDLER.set(Box::new(move |tag| {
         let _ = text_input_clear_tx.send_blocking(MainEvent::TextInputClear(tag));
     }));
+    let text_input_set_tx = tx.clone();
+    let _ = rn_gpui_sys::TEXT_INPUT_SET_HANDLER.set(Box::new(
+        move |tag, most_recent_event_count, value, start, end| {
+            // A negative start leaves the selection; a negative end is a caret.
+            let selection = usize::try_from(start)
+                .ok()
+                .map(|start| start..usize::try_from(end).unwrap_or(start));
+            let _ = text_input_set_tx.send_blocking(MainEvent::TextInputSetTextAndSelection {
+                tag,
+                most_recent_event_count,
+                value: value.map(str::to_owned),
+                selection,
+            });
+        },
+    ));
     let _ = rn_gpui_sys::SCROLLER_LEGACY_HANDLER.set(Box::new(crate::scroller_style::legacy));
     let _ = rn_gpui_sys::HOST_MEASURE_HANDLER.set(Box::new(
         |index, props, [min_w, min_h, max_w, max_h]| {
@@ -2834,6 +2855,34 @@ pub fn run_with(mut config: DesktopAppConfig) {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
                                 node.update(cx, |node, cx| {
                                     crate::builtins::textinput::input::clear_text_input(node, window, cx);
+                                });
+                            });
+                        }
+                    }
+                    MainEvent::TextInputSetTextAndSelection {
+                        tag,
+                        most_recent_event_count,
+                        value,
+                        selection,
+                    } => {
+                        let target = {
+                            let mut target = None;
+                            store.update(cx, |store, _cx| {
+                                target = store.nodes.get(&tag).cloned().map(|node| (store.window, node));
+                            });
+                            target
+                        };
+                        if let Some((window_handle, node)) = target {
+                            let _ = cx.update_window(window_handle, move |_root, window, cx| {
+                                node.update(cx, |node, cx| {
+                                    crate::builtins::textinput::input::set_text_and_selection(
+                                        node,
+                                        most_recent_event_count,
+                                        value.as_deref(),
+                                        selection,
+                                        window,
+                                        cx,
+                                    );
                                 });
                             });
                         }

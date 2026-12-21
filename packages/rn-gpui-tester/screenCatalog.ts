@@ -282,6 +282,12 @@ export const screens = [
     fixture: 'TextInputEnterModifiersFixture',
   },
   {
+    id: 'textinput-programmatic-writes',
+    title: 'TextInput programmatic text and selection',
+    group: 'Input',
+    fixture: 'TextInputProgrammaticWritesFixture',
+  },
+  {
     id: 'scroll-reserve',
     title: 'Scroller width reserved in the layout',
     group: 'Views',

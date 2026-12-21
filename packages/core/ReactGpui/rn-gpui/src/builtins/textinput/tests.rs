@@ -2,7 +2,7 @@
 //! mouse events and the input-method handler, read back through the events JS
 //! receives and the handler the OS reads.
 
-use super::input::{content_height, input_line_height};
+use super::input::{content_height, input_line_height, set_text_and_selection};
 use super::layout::InputLayout;
 use crate::node_view::RNNodeView;
 use crate::store::test_support::{
@@ -732,4 +732,145 @@ fn multiline_input_without_line_height_keeps_caret_and_row_height_across_empty_l
     assert_eq!(input.caret_rect(cx).h, one_row);
     assert_eq!(input.caret_rect(cx).y, one_row * 2.0);
     assert_eq!(input.content_height(cx), one_row * 3.0);
+}
+
+impl Input {
+    fn write(
+        &self,
+        cx: &mut TestAppContext,
+        most_recent_event_count: i32,
+        value: Option<&str>,
+        selection: Option<Range<usize>>,
+    ) {
+        cx.update_window(self.window, |_, window, app| {
+            self.node.update(app, |node, cx| {
+                set_text_and_selection(node, most_recent_event_count, value, selection, window, cx);
+            });
+        })
+        .unwrap();
+        draw(cx, self.window);
+    }
+
+    /// React committing the input again with these props.
+    fn commit(&self, cx: &mut TestAppContext, props: serde_json::Value) {
+        let mut update = op(MountKind::Update);
+        update.tag = 1;
+        update.component = "TextInput".into();
+        update.frame = cx.read_entity(&self.node, |node, _| node.frame);
+        update.extension_props_json = props.to_string();
+        apply(cx, &self.store, vec![update]);
+        draw(cx, self.window);
+    }
+
+    fn event_count(&self, cx: &mut TestAppContext) -> i32 {
+        cx.read_entity(&self.node, |node, _| node.input().event_count)
+    }
+}
+
+fn empty(cx: &mut TestAppContext) -> Input {
+    mount(
+        cx,
+        Spec {
+            text: "",
+            width: 400.0,
+            height: 80.0,
+        },
+    )
+}
+
+#[gpui::test]
+fn a_written_selection_moves_the_caret_once(cx: &mut TestAppContext) {
+    let input = empty(cx);
+    input.type_text(cx, "hello ");
+    let count = input.event_count(cx);
+    input.write(cx, count, None, Some(2..2));
+    input.type_text(cx, "X");
+    // What React commits after a keystroke while it still holds that selection.
+    let count = input.event_count(cx);
+    input.commit(
+        cx,
+        serde_json::json!({
+            "text": "heXllo ", "multiline": true, "eventCount": count,
+            "selectionSet": true, "selectionStart": 2, "selectionEnd": 2,
+        }),
+    );
+    input.type_text(cx, "Y");
+
+    assert_eq!(input.text(cx), "heXYllo ");
+}
+
+#[gpui::test]
+fn a_written_value_replaces_text_that_was_typed_and_composed(cx: &mut TestAppContext) {
+    let input = empty(cx);
+    input.type_text(cx, "check @f");
+    input.compose(cx, "e");
+    assert!(input.marked_range(cx).is_some());
+
+    let count = input.event_count(cx);
+    input.write(cx, count, Some("check @src/app.ts "), Some(18..18));
+    assert_eq!(input.marked_range(cx), None);
+    input.type_text(cx, "now");
+
+    assert_eq!(input.text(cx), "check @src/app.ts now");
+}
+
+#[gpui::test]
+fn a_write_older_than_the_last_native_edit_is_dropped(cx: &mut TestAppContext) {
+    let input = empty(cx);
+    input.type_text(cx, "a");
+    let seen = input.event_count(cx);
+    input.type_text(cx, "b");
+
+    input.write(cx, seen, Some("stale"), Some(0..0));
+    input.write(cx, -1, Some("unset"), Some(0..0));
+
+    assert_eq!(input.text(cx), "ab");
+    assert_eq!(input.caret(cx), 2);
+}
+
+#[gpui::test]
+fn written_offsets_are_utf16_and_stay_between_characters(cx: &mut TestAppContext) {
+    let input = empty(cx);
+    input.type_text(cx, "a😀b");
+    let count = input.event_count(cx);
+
+    // Between the two halves of the surrogate pair.
+    input.write(cx, count, None, Some(2..2));
+    assert_eq!(input.caret(cx), 1);
+    input.write(cx, count, None, Some(1..3));
+    assert_eq!(input.selected_text(cx), "😀");
+    input.write(cx, count, None, Some(99..99));
+    assert_eq!(input.caret(cx), 4);
+}
+
+#[gpui::test]
+fn a_written_value_keeps_the_caret_as_far_from_the_end(cx: &mut TestAppContext) {
+    let input = empty(cx);
+    input.type_text(cx, "abc");
+    let count = input.event_count(cx);
+
+    input.write(cx, count, Some("replaced"), None);
+    assert_eq!(input.caret(cx), 8);
+    input.write(cx, count, None, Some(6..6));
+    input.write(cx, count, Some("is 😀ed"), None);
+    assert_eq!(input.caret(cx), 5);
+}
+
+#[gpui::test]
+fn a_commit_applies_a_text_only_when_it_changes(cx: &mut TestAppContext) {
+    let input = empty(cx);
+    input.type_text(cx, "a");
+    let count = input.event_count(cx);
+    let props =
+        |text: &str| serde_json::json!({"text": text, "multiline": true, "eventCount": count});
+    input.commit(cx, props("a"));
+    input.write(cx, count, Some("written"), None);
+
+    // The same `text` again, as after a style change.
+    input.commit(cx, props("a"));
+    assert_eq!(input.text(cx), "written");
+
+    input.commit(cx, props("next"));
+    assert_eq!(input.text(cx), "next");
+    assert_eq!(input.caret(cx), 4);
 }

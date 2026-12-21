@@ -356,6 +356,11 @@ export const renderScreen: Record<
       require('./components/TextInputEnterModifiersFixture').default,
       props,
     ),
+  'textinput-programmatic-writes': props =>
+    React.createElement(
+      require('./components/TextInputProgrammaticWritesFixture').default,
+      props,
+    ),
   'scroll-reserve': props =>
     React.createElement(
       require('./components/ScrollReserveFixture').default,

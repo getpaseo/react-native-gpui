@@ -533,19 +533,13 @@ fn byte_range(text: &str, range: Range<usize>) -> Range<usize> {
     start..end.max(start)
 }
 
-pub(crate) fn reconcile_selection(
-    text: &str,
-    current: Range<usize>,
-    explicit_utf16: Option<Range<usize>>,
-    initialize: bool,
-) -> Range<usize> {
-    if let Some(selection) = explicit_utf16 {
-        byte_range(text, selection)
-    } else if initialize {
-        text.len()..text.len()
-    } else {
-        current.start.min(text.len())..current.end.min(text.len())
-    }
+/// The selection a new input starts with: the `selection` prop, or else the
+/// caret at the end of the text.
+pub(crate) fn initial_selection(text: &str, prop_utf16: Option<Range<usize>>) -> Range<usize> {
+    prop_utf16.map_or_else(
+        || text.len()..text.len(),
+        |selection| byte_range(text, selection),
+    )
 }
 
 pub(crate) fn should_apply_text_update(native_event_count: i32, props_event_count: i32) -> bool {
@@ -1021,7 +1015,7 @@ impl EntityInputHandler for RNNodeView {
 #[cfg(test)]
 mod tests {
     use super::{
-        byte_at_utf16, clear_text_state, input_scroll_offset, reconcile_selection,
+        byte_at_utf16, clear_text_state, initial_selection, input_scroll_offset,
         replace_marked_text, replace_plain_text, should_apply_text_update, utf16_at_byte,
     };
 
@@ -1110,15 +1104,9 @@ mod tests {
     }
 
     #[test]
-    fn prop_updates_preserve_internal_selection_unless_rn_sets_one() {
-        let middle = 1..1;
-        assert_eq!(
-            reconcile_selection("hello", middle.clone(), None, false),
-            middle
-        );
-        assert_eq!(reconcile_selection("hello", 4..4, Some(1..3), false), 1..3);
-        assert_eq!(reconcile_selection("hello", 0..0, None, true), 5..5);
-        assert_eq!(reconcile_selection("hi", 4..4, None, false), 2..2);
+    fn a_new_input_takes_the_selection_prop_or_puts_the_caret_at_the_end() {
+        assert_eq!(initial_selection("hello", Some(1..3)), 1..3);
+        assert_eq!(initial_selection("hello", None), 5..5);
     }
 
     #[test]
@@ -1209,10 +1197,37 @@ pub(crate) struct TextInputState {
     pub(crate) dragging: bool,
     pub(crate) marked: Option<std::ops::Range<usize>>,
     pub(crate) event_count: i32,
+    /// The `text` prop React last committed.
+    pub(crate) prop_text: String,
     pub(crate) caret_visible: bool,
 }
 
 impl TextInputState {
+    /// Replaces the whole text on JavaScript's behalf. The caret keeps its
+    /// distance from the end, so one at the end stays there.
+    fn replace_text(&mut self, text: &str) {
+        if text == self.text {
+            return;
+        }
+        let from_end = utf16_at_byte(&self.text, self.text.len())
+            - utf16_at_byte(&self.text, self.focus().min(self.text.len()));
+        let caret = byte_at_utf16(
+            text,
+            utf16_at_byte(text, text.len()).saturating_sub(from_end),
+        );
+        self.text = text.to_owned();
+        self.marked = None;
+        self.place_selection(caret..caret);
+    }
+
+    /// A selection JavaScript chose: it has no direction or column of its own.
+    fn place_selection(&mut self, selection: Range<usize>) {
+        self.selection = selection;
+        self.selection_anchor = None;
+        self.caret_upstream = false;
+        self.goal_x = None;
+    }
+
     /// The selection runs from `anchor` to `focus`; the focus is the end the
     /// caret is at, and the end that moves when the selection is extended.
     pub(crate) fn select_between(&mut self, anchor: usize, focus: CaretPlace) {
@@ -1278,6 +1293,7 @@ impl TextInputState {
         dragging: false,
         marked: None,
         event_count: 0,
+        prop_text: String::new(),
         caret_visible: false,
     };
 }
@@ -1365,11 +1381,14 @@ pub(crate) fn placeholder_color(requested: u32) -> u32 {
 
 pub(crate) fn apply_update(this: &mut RNNodeView, op: &rn_gpui_sys::ffi::MountOp) {
     let next = TextInputProps::from_json(&op.extension_props_json);
-    if should_apply_text_update(this.input().event_count, next.event_count)
-        && next.text != this.input().text
-    {
-        this.input_mut().text.clone_from(&next.text);
-        this.input_mut().marked = None;
+    // Only a new `text` is applied: an unrelated update must not undo what
+    // `setTextAndSelection` wrote since. `selection` is read on creation only;
+    // later values arrive through that command.
+    if next.text != this.input().prop_text {
+        if should_apply_text_update(this.input().event_count, next.event_count) {
+            this.input_mut().replace_text(&next.text);
+        }
+        this.input_mut().prop_text = next.text;
     }
     this.input_mut().placeholder = next.placeholder;
     this.input_mut().selection_color = next.selection_color;
@@ -1381,17 +1400,47 @@ pub(crate) fn apply_update(this: &mut RNNodeView, op: &rn_gpui_sys::ffi::MountOp
     this.input_mut().submit_behavior = next.submit_behavior;
     this.input_mut().max_length = next.max_length;
     this.input_mut().context_menu_hidden = next.context_menu_hidden;
-    let previous = this.input().selection.clone();
-    let selection =
-        reconcile_selection(&this.input().text, previous.clone(), next.selection, false);
-    let input = this.input_mut();
-    if selection != previous {
-        // React moved the selection: it has no direction or column of its own.
-        input.selection_anchor = None;
-        input.caret_upstream = false;
-        input.goal_x = None;
+}
+
+/// The `setTextAndSelection` view command: a one-time write of the text, the
+/// selection (UTF-16 offsets) or both. It is dropped when JavaScript had not yet
+/// seen the newest native edit.
+pub(crate) fn set_text_and_selection(
+    this: &mut RNNodeView,
+    most_recent_event_count: i32,
+    value: Option<&str>,
+    selection: Option<Range<usize>>,
+    window: &mut Window,
+    cx: &mut Context<RNNodeView>,
+) {
+    if this.component != "TextInput"
+        || !should_apply_text_update(this.input().event_count, most_recent_event_count)
+    {
+        return;
     }
-    input.selection = selection;
+    let scrolled_from = this.input().scroll_y;
+    let input = this.input_mut();
+    if let Some(value) = value {
+        input.replace_text(value);
+    }
+    if let Some(selection) = selection {
+        let selection = byte_range(&input.text, selection);
+        input.place_selection(selection);
+    }
+    this.sync_input_paragraph();
+    keep_caret_visible(this);
+    if let Some(store) = store_from(cx) {
+        if this.input().scroll_y != scrolled_from {
+            store
+                .read(cx)
+                .host
+                .dispatch_event(this.tag, "topScroll", &scroll_payload(this));
+        }
+        store.read(cx).frame_hook.arm(window);
+    }
+    emit_content_size(this, cx);
+    this.reset_text_input_caret(cx);
+    cx.notify();
 }
 
 /// `core-private:` the node stores these as its own fields, so the module both

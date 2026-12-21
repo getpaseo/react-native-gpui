@@ -1427,6 +1427,7 @@ impl RNNodeView {
             text_input: (op.component == "TextInput").then(|| {
                 Box::new(crate::builtins::textinput::input::TextInputState {
                     text: text_input.text.clone(),
+                    prop_text: text_input.text.clone(),
                     placeholder: text_input.placeholder.clone(),
                     placeholder_mode: text_input.text.is_empty(),
                     selection_color: text_input.selection_color,
@@ -1474,11 +1475,9 @@ impl RNNodeView {
             extension_props: shared_extension_props(extension_props),
         };
         if view.component == "TextInput" {
-            view.input_mut().selection = crate::builtins::textinput::input::reconcile_selection(
+            view.input_mut().selection = crate::builtins::textinput::input::initial_selection(
                 &view.input().text,
-                0..0,
                 text_input.selection,
-                true,
             );
             view.sync_input_paragraph();
         }

@@ -335,6 +335,16 @@ pub mod ffi {
         fn rn_gpui_on_text_input_command(tag: i32, focus: bool);
         fn rn_gpui_request_accessibility_focus(tag: i32);
         fn rn_gpui_on_text_input_clear(tag: i32);
+        /// The `setTextAndSelection` command. `value` is read only with
+        /// `has_value`; a negative `start` or `end` is not set.
+        fn rn_gpui_on_text_input_set_text_and_selection(
+            tag: i32,
+            most_recent_event_count: i32,
+            has_value: bool,
+            value: &str,
+            start: i32,
+            end: i32,
+        );
         /// A wheel event's JS handlers have run: `prevented` is whether one called
         /// `preventDefault` or `stopPropagation`. Called on the JS thread.
         fn rn_gpui_on_wheel_done(id: u64, prevented: bool);
@@ -735,6 +745,8 @@ pub type AnimatedPropsHandler = Box<dyn Fn(ffi::AnimatedPropsFlat) + Send + Sync
 pub type AnimatedActiveHandler = Box<dyn Fn(bool) + Send + Sync>;
 pub type TextInputCommandHandler = Box<dyn Fn(i32, bool) + Send + Sync>;
 pub type TextInputClearHandler = Box<dyn Fn(i32) + Send + Sync>;
+/// The tag, `mostRecentEventCount`, value, start and end.
+pub type TextInputSetHandler = Box<dyn Fn(i32, i32, Option<&str>, i32, i32) + Send + Sync>;
 pub type WheelDoneHandler = Box<dyn Fn(u64, bool) + Send + Sync>;
 pub type ScrollerLegacyHandler = Box<dyn Fn() -> bool + Send + Sync>;
 pub type LayoutDirectionHandler = Box<dyn Fn() -> (bool, bool) + Send + Sync>;
@@ -758,6 +770,7 @@ pub static ANIMATED_PROPS_HANDLER: OnceLock<AnimatedPropsHandler> = OnceLock::ne
 pub static ANIMATED_ACTIVE_HANDLER: OnceLock<AnimatedActiveHandler> = OnceLock::new();
 pub static TEXT_INPUT_COMMAND_HANDLER: OnceLock<TextInputCommandHandler> = OnceLock::new();
 pub static TEXT_INPUT_CLEAR_HANDLER: OnceLock<TextInputClearHandler> = OnceLock::new();
+pub static TEXT_INPUT_SET_HANDLER: OnceLock<TextInputSetHandler> = OnceLock::new();
 pub static WHEEL_DONE_HANDLER: OnceLock<WheelDoneHandler> = OnceLock::new();
 pub static SCROLLER_LEGACY_HANDLER: OnceLock<ScrollerLegacyHandler> = OnceLock::new();
 pub type NativeRootOpsHandler = Box<dyn Fn(u32, &str) + Send + Sync>;
@@ -897,6 +910,25 @@ fn rn_gpui_on_text_input_command(tag: i32, focus: bool) {
 fn rn_gpui_on_text_input_clear(tag: i32) {
     if let Some(handler) = TEXT_INPUT_CLEAR_HANDLER.get() {
         handler(tag);
+    }
+}
+
+fn rn_gpui_on_text_input_set_text_and_selection(
+    tag: i32,
+    most_recent_event_count: i32,
+    has_value: bool,
+    value: &str,
+    start: i32,
+    end: i32,
+) {
+    if let Some(handler) = TEXT_INPUT_SET_HANDLER.get() {
+        handler(
+            tag,
+            most_recent_event_count,
+            has_value.then_some(value),
+            start,
+            end,
+        );
     }
 }
 
