@@ -669,6 +669,15 @@ pub trait ComponentRenderer: Send + Sync + 'static {
         false
     }
 
+    /// Whether what is drawn changes only with the node handed in, or with
+    /// something the renderer notifies that node about. Otherwise, as by
+    /// default, core writes the node after every commit, so that state
+    /// `decorate` recorded about other nodes is redrawn. A written node
+    /// rebuilds the scroll layer that holds it.
+    fn draws_from_node_alone(&self) -> bool {
+        false
+    }
+
     /// Which input this component wants.
     ///
     /// Read when the node is built, so core only installs listeners a component

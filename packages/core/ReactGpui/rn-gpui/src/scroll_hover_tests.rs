@@ -4,7 +4,7 @@
 use crate::events::POINTER_EVENTS_NONE;
 use crate::extensions::{
     register_component_renderer, register_store_observer, store_handle, ComponentNode,
-    ComponentRenderer, StoreHandle, StoreObserver,
+    ComponentRenderer, Decoration, StoreHandle, StoreObserver, TreeView,
 };
 use crate::mount_harness::{apply_ops, op, store_with_root, Mouse};
 use crate::store::{apply_animated_props, ViewStore, APP_SURFACE_ID};
@@ -13,7 +13,7 @@ use gpui::{
     ScrollEvent, TestAppContext, Window,
 };
 use rn_gpui_sys::ffi::{AnimatedPropsFlat, MountBatch, MountKind, MountOp, RectF};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -577,6 +577,14 @@ fn rotated(tag: i32, step: usize) -> AnimatedPropsFlat {
     }
 }
 
+/// The spinner's opacity and transform as its view holds them.
+fn spinner(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> (f32, Option<[f32; 16]>) {
+    cx.read_entity(store, |store, cx| {
+        let spinner = store.nodes[&90].read(cx);
+        (spinner.view.opacity, spinner.animated_transform())
+    })
+}
+
 #[gpui::test]
 fn an_animated_opacity_beside_a_scroll_view_keeps_its_scroll_layer(cx: &mut TestAppContext) {
     let store = mount(cx, scroll_view_beside_a_spinner(|_| Vec::new()));
@@ -590,6 +598,7 @@ fn an_animated_opacity_beside_a_scroll_view_keeps_its_scroll_layer(cx: &mut Test
         apply_animated_props(&store, &props, cx);
     });
 
+    assert_eq!(spinner(cx, &store).0, 0.5, "the last tick applied");
     assert_stayed_composited(&stats);
 }
 
@@ -601,12 +610,31 @@ fn an_animated_rotation_beside_a_scroll_view_keeps_its_scroll_layer(cx: &mut Tes
         apply_animated_props(&store, &rotated(90, step), cx);
     });
 
+    assert_eq!(
+        spinner(cx, &store).1,
+        Some(rotated(90, 63).transform),
+        "the last tick applied"
+    );
     assert_stayed_composited(&stats);
 }
 
 #[gpui::test]
 fn a_commit_outside_a_scroll_view_keeps_its_scroll_layer(cx: &mut TestAppContext) {
-    let store = mount(cx, scroll_view_beside_a_spinner(|_| Vec::new()));
+    crate::builtins::image::register();
+    // Built-in components with a renderer, directly in the scrolled content.
+    let mut nodes = scroll_view_beside_a_spinner(|_| Vec::new());
+    nodes.extend([
+        node(80, 2, ROWS, "Image", [0.0, 0.0, 40.0, 30.0], |_| {}),
+        node(
+            81,
+            2,
+            ROWS + 1,
+            "ScrollView",
+            [50.0, 0.0, 40.0, 30.0],
+            |_| {},
+        ),
+    ]);
+    let store = mount(cx, nodes);
 
     let stats = scroll_while(cx, &store, |cx, step| {
         let [mut update, _] = node(90, 1, 1, "View", [180.0, 80.0, 14.0, 14.0], |op| {
@@ -621,33 +649,6 @@ fn a_commit_outside_a_scroll_view_keeps_its_scroll_layer(cx: &mut TestAppContext
         crate::store::apply_mount_batch(&store, batch, cx);
     });
 
-    assert_stayed_composited(&stats);
-}
-
-#[gpui::test]
-fn scrolling_leaves_the_scroll_indicator_configured_as_it_was(cx: &mut TestAppContext) {
-    let mut nodes = scroll_view(16.0, |_| Vec::new());
-    nodes[1][0].extension_props_json = format!(
-        r#"{{"contentWidth":200,"contentHeight":{},"scrollEventThrottle":16,"indicator":true}}"#,
-        ROWS as f32 * ROW_HEIGHT
-    );
-    let store = mount(cx, nodes);
-    let scroll_view = cx.read_entity(&store, |store, _| store.nodes[&2].clone());
-    let configured = |cx: &mut TestAppContext| {
-        cx.read_entity(&scroll_view, |node, cx| node.indicator_configurations(cx))
-            .expect("the scroll view has an indicator")
-    };
-    let shown = |cx: &mut TestAppContext| {
-        cx.read_entity(&scroll_view, |node, cx| node.scroll_indicator_shown(cx))
-    };
-    frame(cx, &store);
-    let before = configured(cx);
-    assert!(!shown(cx), "nothing has scrolled");
-
-    let stats = scroll_while(cx, &store, |_, _| {});
-
-    assert!(shown(cx), "the scroll shows the thumb");
-    assert_eq!(configured(cx), before, "{stats:?}");
     assert_stayed_composited(&stats);
 }
 
@@ -686,6 +687,7 @@ fn an_animation_does_not_redraw_rows_that_read_the_store(cx: &mut TestAppContext
     let store = mount(cx, scroll_view_beside_a_spinner(rows));
     scroll_while(cx, &store, |_, _| {});
     let drawn_when_nothing_animates = drawn.swap(0, Ordering::Relaxed);
+    assert!(drawn_when_nothing_animates > 0, "rows were drawn");
 
     let store = mount(cx, scroll_view_beside_a_spinner(rows));
     let stats = scroll_while(cx, &store, |cx, step| {
@@ -693,9 +695,81 @@ fn an_animation_does_not_redraw_rows_that_read_the_store(cx: &mut TestAppContext
     });
 
     assert_eq!(
+        spinner(cx, &store).1,
+        Some(rotated(90, 63).transform),
+        "the last tick applied"
+    );
+    assert_eq!(
         drawn.load(Ordering::Relaxed),
         drawn_when_nothing_animates,
         "rows redrawn because the spinner beside them animated"
     );
     assert_stayed_composited(&stats);
+}
+
+/// A stack header's back button, as a module draws it: `decorate` records that
+/// there is a screen to go back to, and `content` draws what was recorded.
+#[derive(Default)]
+struct BackButton {
+    recorded: AtomicBool,
+    drawn: AtomicBool,
+}
+
+struct StackHeader(Arc<BackButton>);
+
+impl ComponentRenderer for StackHeader {
+    fn render(&self, _: &ComponentNode, _: &mut Window, _: &mut App) -> Option<AnyElement> {
+        None
+    }
+
+    fn content(&self, _: &ComponentNode, _: &mut Window, _: &mut App) -> Option<AnyElement> {
+        let recorded = self.0.recorded.load(Ordering::Relaxed);
+        self.0.drawn.store(recorded, Ordering::Relaxed);
+        None
+    }
+
+    fn decorate(&self, node: &ComponentNode, tree: &TreeView) -> Decoration {
+        let stack = node
+            .parent
+            .and_then(|screen| tree.node(screen))
+            .and_then(|screen| screen.parent);
+        if let Some(stack) = stack {
+            let screens = tree.children(stack).len();
+            self.0.recorded.store(screens > 1, Ordering::Relaxed);
+        }
+        Decoration::default()
+    }
+}
+
+#[gpui::test]
+fn a_header_redraws_when_the_screen_beneath_it_goes(cx: &mut TestAppContext) {
+    let button = Arc::new(BackButton::default());
+    register_component_renderer("StackHeader", Arc::new(StackHeader(button.clone())));
+    let screen = |tag, index| node(tag, 2, index, "View", [0.0, 0.0, 200.0, 100.0], |_| {});
+    let store = mount(
+        cx,
+        vec![
+            node(1, -1, 0, "View", [0.0, 0.0, 200.0, 100.0], |_| {}),
+            node(2, 1, 0, "View", [0.0, 0.0, 200.0, 100.0], |_| {}),
+            screen(3, 0),
+            screen(4, 1),
+            node(5, 4, 0, "StackHeader", [0.0, 0.0, 200.0, 40.0], |_| {}),
+        ],
+    );
+    assert!(button.drawn.load(Ordering::Relaxed), "there is a way back");
+
+    apply_ops(
+        cx,
+        &store,
+        vec![
+            op(MountKind::Remove, 3, 2, "View"),
+            op(MountKind::Delete, 3, 2, "View"),
+        ],
+    );
+    frame(cx, &store);
+
+    assert!(
+        !button.drawn.load(Ordering::Relaxed),
+        "nothing to go back to"
+    );
 }

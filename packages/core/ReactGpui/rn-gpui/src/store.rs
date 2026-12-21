@@ -1360,6 +1360,7 @@ struct InheritedUpdate {
     changed: bool,
     render_affecting: bool,
     renderer_changed: bool,
+    drawn_from_elsewhere: bool,
 }
 
 fn refresh_inherited_tree(
@@ -1384,11 +1385,17 @@ fn refresh_inherited_tree(
             .map(|(_, child)| child.clone())
             .collect();
         let modal_children = modal_children(node.read(cx), cx);
+        let renderer = crate::extensions::component_renderer(&node.read(cx).component);
+        let drawn_from_elsewhere = renderer
+            .as_ref()
+            .is_some_and(|r| !r.draws_from_node_alone());
         let (renderer_frame, renderer_decoration, changed, render_affecting, renderer_changed) = {
             let view = node.read(cx);
-            let frame = crate::extensions::component_renderer(&view.component)
+            let frame = renderer
+                .as_ref()
                 .and_then(|r| r.layout_frame(&view.component_node_shallow(), tree));
-            let decoration = crate::extensions::component_renderer(&view.component)
+            let decoration = renderer
+                .as_ref()
                 .map(|r| r.decorate(&view.component_node_shallow(), tree));
             let renderer_changed =
                 view.renderer_frame != frame || view.renderer_decoration != decoration;
@@ -1413,13 +1420,19 @@ fn refresh_inherited_tree(
             changed,
             render_affecting,
             renderer_changed,
+            drawn_from_elsewhere,
         });
     }
 
     // Updating a node rebuilds the scroll layer that holds it, even with no
-    // notify, so an unchanged node is left alone.
+    // notify, so an unchanged node is left alone unless its renderer draws
+    // state from elsewhere.
     for update in updates {
-        if !(update.changed || update.render_affecting || update.renderer_changed) {
+        if !(update.changed
+            || update.render_affecting
+            || update.renderer_changed
+            || update.drawn_from_elsewhere)
+        {
             continue;
         }
         update.node.update(cx, |view, cx| {

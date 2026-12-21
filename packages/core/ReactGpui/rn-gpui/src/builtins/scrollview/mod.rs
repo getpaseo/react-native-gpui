@@ -10,6 +10,10 @@ const SCROLL_EVENT: &str = "topScroll";
 struct ScrollViewRenderer;
 
 impl ComponentRenderer for ScrollViewRenderer {
+    fn draws_from_node_alone(&self) -> bool {
+        true
+    }
+
     fn render(
         &self,
         _node: &ComponentNode,
