@@ -1,7 +1,7 @@
 //! `ActivityIndicator`: spokes on macOS, a sweeping arc on Windows and Linux.
 //!
-//! Frames are requested only while it animates, so a stopped indicator costs
-//! nothing.
+//! Core requests frames only while it animates and is not fully transparent, so
+//! a stopped or hidden indicator costs nothing.
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
@@ -13,6 +13,8 @@ use serde_json::Value;
 use crate::extensions::{register_component_renderer, ComponentNode, ComponentRenderer};
 use crate::style::color;
 
+pub(crate) const COMPONENT: &str = "ActivityIndicatorView";
+
 const SPOKES: usize = 12;
 const SPOKE_PERIOD_SECONDS: f32 = 1.0;
 const ARC_PERIOD_SECONDS: f32 = 1.2;
@@ -22,6 +24,11 @@ fn animating(props: &Value) -> bool {
         .get("animating")
         .and_then(Value::as_bool)
         .unwrap_or(true)
+}
+
+/// Whether the indicator moves, and so needs a frame after every one it draws.
+pub(crate) fn spins(props: &Value, cx: &App) -> bool {
+    animating(props) && !cx.reduce_motion()
 }
 
 fn hides_when_stopped(props: &Value) -> bool {
@@ -73,19 +80,14 @@ impl ComponentRenderer for ActivityIndicatorRenderer {
     fn content(
         &self,
         node: &ComponentNode,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let running = animating(&node.props);
-        if !running && hides_when_stopped(&node.props) {
+        if !animating(&node.props) && hides_when_stopped(&node.props) {
             return None;
         }
-        let animated = running && !cx.reduce_motion();
-        if animated {
-            window.request_animation_frame();
-        }
         let tint = tint(&node.props);
-        let seconds = if animated { clock() } else { 0.0 };
+        let seconds = if spins(&node.props, cx) { clock() } else { 0.0 };
         Some(
             canvas(
                 |_, _, _| (),
@@ -149,12 +151,79 @@ fn paint(bounds: Bounds<gpui::Pixels>, tint: Hsla, seconds: f32, window: &mut Wi
 }
 
 pub fn register() {
-    register_component_renderer("ActivityIndicatorView", Arc::new(ActivityIndicatorRenderer));
+    register_component_renderer(COMPONENT, Arc::new(ActivityIndicatorRenderer));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mount_harness::{apply_ops, op, store_with_root};
+    use crate::store::{apply_animated_props, ViewStore};
+    use gpui::{Entity, TestAppContext};
+    use rn_gpui_sys::ffi::{AnimatedPropsFlat, MountKind, MountOp};
+
+    /// An indicator two views down, under a view at `opacity`.
+    fn indicator_under(opacity: f32) -> Vec<MountOp> {
+        let mut outer = op(MountKind::Create, 1, -1, "View");
+        outer.view.opacity = opacity;
+        vec![
+            outer,
+            op(MountKind::Insert, 1, -1, "View"),
+            op(MountKind::Create, 2, -1, "View"),
+            op(MountKind::Insert, 2, 1, "View"),
+            op(MountKind::Create, 3, -1, "ActivityIndicatorView"),
+            op(MountKind::Insert, 3, 2, "ActivityIndicatorView"),
+        ]
+    }
+
+    /// How often the indicator is drawn over four frames, once the window has
+    /// settled. A spinning one asks for every frame.
+    fn redraws(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> u64 {
+        let window = store.read_with(cx, |store, _| store.window);
+        let indicator = store.read_with(cx, |store, _| store.nodes[&3].clone());
+        let frames = |cx: &mut TestAppContext| {
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update_window(window, |_, window, cx| window.simulate_next_frame(cx))
+                    .unwrap();
+            }
+            cx.run_until_parked();
+            indicator.read_with(cx, |node, _| node.test_render_count())
+        };
+        let settled = frames(cx);
+        frames(cx) - settled
+    }
+
+    fn fade(cx: &mut TestAppContext, store: &Entity<ViewStore>, opacity: f32) {
+        let props = AnimatedPropsFlat {
+            tag: 1,
+            opacity,
+            has_opacity: true,
+            transform: [0.0; 16],
+            has_transform: false,
+            reset_transform: false,
+            background_color: 0,
+            has_background_color: false,
+            text_color: 0,
+            has_text_color: false,
+        };
+        cx.update(|cx| apply_animated_props(store, &props, cx));
+    }
+
+    #[gpui::test]
+    fn a_transparent_indicator_is_not_redrawn(cx: &mut TestAppContext) {
+        register();
+        let store = store_with_root(cx);
+        apply_ops(cx, &store, indicator_under(0.0));
+        assert_eq!(redraws(cx, &store), 0, "mounted transparent");
+
+        fade(cx, &store, 1.0);
+        assert!(redraws(cx, &store) > 0, "faded in");
+        fade(cx, &store, 0.0);
+        assert_eq!(redraws(cx, &store), 0, "faded out");
+        fade(cx, &store, 0.5);
+        assert!(redraws(cx, &store) > 0, "faded in again");
+    }
 
     #[test]
     fn the_leading_spoke_is_brightest_and_the_trail_fades() {

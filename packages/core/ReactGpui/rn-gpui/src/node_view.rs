@@ -870,6 +870,24 @@ impl RNNodeView {
         self.animated_transform = transform.map(Box::new);
     }
 
+    /// Whether writing `props` would change anything this node holds.
+    pub(crate) fn animated_props_differ(
+        &self,
+        props: &rn_gpui_sys::ffi::AnimatedPropsFlat,
+    ) -> bool {
+        let opacity = props.has_opacity
+            && (!self.animated_opacity || self.view.opacity != props.opacity.clamp(0.0, 1.0));
+        let transform = if props.has_transform {
+            self.animated_transform.as_deref() != Some(&props.transform)
+        } else {
+            props.reset_transform && self.animated_transform.is_some()
+        };
+        let background = props.has_background_color
+            && self.animated_background_color != Some(props.background_color);
+        let text = props.has_text_color && self.animated_text_color != Some(props.text_color);
+        opacity || transform || background || text
+    }
+
     pub fn set_animated_background_color(&mut self, color: u32) {
         self.animated_background_color = Some(color);
     }
@@ -2071,6 +2089,32 @@ impl RNNodeView {
         // GPUI draws the node's subtree under its matrix, so layout, borders,
         // text and scroll offsets below it stay in unscaled units.
         (1.0, 1.0, 0.0, 0.0)
+    }
+
+    /// Whether this node or an ancestor is fully transparent. A view that is not
+    /// displayed draws no children, so nothing below one has to ask.
+    fn in_transparent_subtree(&self, cx: &App) -> bool {
+        if self.is_transparent() {
+            return true;
+        }
+        let mut parent = self.parent.clone();
+        while let Some(entity) = parent.and_then(|parent| parent.upgrade()) {
+            let node = entity.read(cx);
+            if node.is_transparent() {
+                return true;
+            }
+            parent = node.parent.clone();
+        }
+        false
+    }
+
+    fn is_transparent(&self) -> bool {
+        // A running opacity animation wins over a state style, as in `render`.
+        let state_opacity = self
+            .resolved_state()
+            .and_then(|state| state.opacity())
+            .filter(|_| !self.animated_opacity);
+        state_opacity.unwrap_or(self.view.opacity) <= 0.0
     }
 
     /// `backfaceVisibility: 'hidden'` while the node is turned to face away.
@@ -4747,6 +4791,14 @@ impl Render for RNNodeView {
             let content = renderer
                 .as_ref()
                 .and_then(|(renderer, node)| renderer.content(node, window, cx));
+            // A transparent spinner asks for no frames. Reading its ancestors
+            // draws this view again when one of them changes.
+            if self.component == crate::builtins::activity_indicator::COMPONENT
+                && crate::builtins::activity_indicator::spins(&self.extension_props, cx)
+                && !self.in_transparent_subtree(cx)
+            {
+                window.request_animation_frame();
+            }
             let painted: Vec<AnyElement> = content
                 .into_iter()
                 .chain(Self::child_elements(&ordered_children, has_native, cx))

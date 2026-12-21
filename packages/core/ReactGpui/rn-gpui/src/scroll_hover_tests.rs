@@ -637,16 +637,203 @@ fn a_commit_outside_a_scroll_view_keeps_its_scroll_layer(cx: &mut TestAppContext
     let store = mount(cx, nodes);
 
     let stats = scroll_while(cx, &store, |cx, step| {
-        let [mut update, _] = node(90, 1, 1, "View", [180.0, 80.0, 14.0, 14.0], |op| {
-            op.view.background_color = 0xff00_0000 + step as u32
+        commit_beside_the_scroll_view(cx, &store, step)
+    });
+
+    assert_stayed_composited(&stats);
+}
+
+/// A React commit that changes only the view beside the scroll view.
+fn commit_beside_the_scroll_view(cx: &mut App, store: &Entity<ViewStore>, step: usize) {
+    let [mut update, _] = node(90, 1, 1, "View", [180.0, 80.0, 14.0, 14.0], |op| {
+        op.view.background_color = 0xff00_0000 + step as u32
+    });
+    update.kind = MountKind::Update;
+    let batch = MountBatch {
+        surface_id: APP_SURFACE_ID,
+        ops: vec![update],
+        ..Default::default()
+    };
+    crate::store::apply_mount_batch(store, batch, cx);
+}
+
+/// A module's component that draws from its own node. Counts how often it is
+/// drawn.
+struct DrawsItsNode(Arc<AtomicUsize>);
+
+impl ComponentRenderer for DrawsItsNode {
+    fn render(&self, _: &ComponentNode, _: &mut Window, _: &mut App) -> Option<AnyElement> {
+        None
+    }
+
+    fn content(&self, _: &ComponentNode, _: &mut Window, _: &mut App) -> Option<AnyElement> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
+#[gpui::test]
+fn a_commit_elsewhere_does_not_redraw_module_components_in_a_scroll_view(cx: &mut TestAppContext) {
+    let drawn = Arc::new(AtomicUsize::new(0));
+    register_component_renderer("DrawsItsNode", Arc::new(DrawsItsNode(drawn.clone())));
+    // Under a view in each row, as an icon or a message body sits.
+    let rows = |row| {
+        vec![
+            node(row + 1, row, 0, "View", [0.0, 0.0, 40.0, 30.0], |_| {}),
+            node(row + 2, row + 1, 0, "DrawsItsNode", [0.0; 4], |_| {}),
+        ]
+    };
+    // What scrolling alone draws again, once the scroll layer is made.
+    let drawn_while_scrolling = |cx: &mut TestAppContext, committing: bool| {
+        let store = mount(cx, scroll_view_beside_a_spinner(rows));
+        assert!(
+            drawn.load(Ordering::Relaxed) > 0,
+            "the components were drawn"
+        );
+        let stats = scroll_while(cx, &store, |cx, step| {
+            if step == 4 {
+                drawn.store(0, Ordering::Relaxed);
+            }
+            if committing {
+                commit_beside_the_scroll_view(cx, &store, step);
+            }
         });
-        update.kind = MountKind::Update;
-        let batch = MountBatch {
-            surface_id: APP_SURFACE_ID,
-            ops: vec![update],
-            ..Default::default()
-        };
-        crate::store::apply_mount_batch(&store, batch, cx);
+        assert_stayed_composited(&stats);
+        drawn.swap(0, Ordering::Relaxed)
+    };
+
+    let without_commits = drawn_while_scrolling(cx, false);
+
+    assert_eq!(drawn_while_scrolling(cx, true), without_commits);
+}
+
+/// A module's component that draws its descendants itself. Records the width of
+/// the shape two levels down.
+struct DrawsItsShapes(Arc<AtomicUsize>);
+
+impl ComponentRenderer for DrawsItsShapes {
+    fn reads_children(&self) -> bool {
+        true
+    }
+
+    fn render(&self, _: &ComponentNode, _: &mut Window, _: &mut App) -> Option<AnyElement> {
+        None
+    }
+
+    fn content(&self, node: &ComponentNode, _: &mut Window, _: &mut App) -> Option<AnyElement> {
+        let shape = node
+            .children
+            .first()
+            .and_then(|group| group.children.first());
+        if let Some(shape) = shape {
+            self.0.store(shape.frame.w as usize, Ordering::Relaxed);
+        }
+        None
+    }
+}
+
+#[gpui::test]
+fn a_component_redraws_when_a_shape_under_it_changes(cx: &mut TestAppContext) {
+    let width = Arc::new(AtomicUsize::new(0));
+    register_component_renderer("DrawsItsShapes", Arc::new(DrawsItsShapes(width.clone())));
+    let shape = |width| node(102, 101, 0, "View", [0.0, 0.0, width, 10.0], |_| {});
+    let rows = |row| {
+        if row != 100 {
+            return Vec::new();
+        }
+        vec![
+            node(
+                1000,
+                row,
+                0,
+                "DrawsItsShapes",
+                [0.0, 0.0, 40.0, 30.0],
+                |_| {},
+            ),
+            node(101, 1000, 0, "View", [0.0, 0.0, 40.0, 30.0], |_| {}),
+            shape(10.0),
+        ]
+    };
+    let store = mount(cx, scroll_view(16.0, rows));
+    assert_eq!(width.load(Ordering::Relaxed), 10);
+
+    let [mut update, _] = shape(20.0);
+    update.kind = MountKind::Update;
+    apply_ops(cx, &store, vec![update]);
+    frame(cx, &store);
+
+    assert_eq!(width.load(Ordering::Relaxed), 20);
+}
+
+/// Every way a native animation writes a node, `step` picking the value.
+fn animated_writes(tag: i32, step: usize) -> [AnimatedPropsFlat; 4] {
+    [
+        AnimatedPropsFlat {
+            opacity: 0.25 * step as f32,
+            has_opacity: true,
+            ..animated(tag)
+        },
+        rotated(tag, step),
+        AnimatedPropsFlat {
+            background_color: 0xff00_0000 + step as u32,
+            has_background_color: true,
+            ..animated(tag)
+        },
+        AnimatedPropsFlat {
+            text_color: 0xff00_0000 + step as u32,
+            has_text_color: true,
+            ..animated(tag)
+        },
+    ]
+}
+
+#[gpui::test]
+fn a_native_animation_notifies_a_view_only_when_a_value_changes(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view_beside_a_spinner(|_| Vec::new()));
+    let node = cx.read_entity(&store, |store, _| store.nodes[&90].clone());
+    let notified = Arc::new(AtomicUsize::new(0));
+    let _subscription = cx.update(|cx| {
+        let notified = notified.clone();
+        cx.observe(&node, move |_, _| {
+            notified.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    let notifications = |cx: &mut TestAppContext, props: &AnimatedPropsFlat| {
+        cx.update(|cx| apply_animated_props(&store, props, cx));
+        cx.run_until_parked();
+        notified.swap(0, Ordering::Relaxed)
+    };
+
+    for (first, next) in animated_writes(90, 1).iter().zip(&animated_writes(90, 2)) {
+        assert_eq!(notifications(cx, first), 1, "a first value");
+        assert_eq!(notifications(cx, first), 0, "the value it already has");
+        assert_eq!(notifications(cx, next), 1, "another value");
+    }
+    let reset = AnimatedPropsFlat {
+        reset_transform: true,
+        ..animated(90)
+    };
+    assert_eq!(notifications(cx, &reset), 1, "the transform is dropped");
+    assert_eq!(notifications(cx, &reset), 0, "there is none to drop");
+}
+
+#[gpui::test]
+fn a_held_animation_step_inside_a_scroll_view_keeps_its_scroll_layer(cx: &mut TestAppContext) {
+    let rows = |row| {
+        vec![node(
+            row + 1,
+            row,
+            0,
+            "View",
+            [0.0, 0.0, 14.0, 14.0],
+            |_| {},
+        )]
+    };
+    let store = mount(cx, scroll_view(16.0, rows));
+
+    // The driver ticks every frame and the clock holds one position.
+    let stats = scroll_while(cx, &store, |cx, _| {
+        apply_animated_props(&store, &rotated(101, 1), cx);
     });
 
     assert_stayed_composited(&stats);
@@ -718,6 +905,11 @@ struct BackButton {
 struct StackHeader(Arc<BackButton>);
 
 impl ComponentRenderer for StackHeader {
+    // `content` draws what `decorate` recorded about other nodes.
+    fn draws_from_node_alone(&self) -> bool {
+        false
+    }
+
     fn render(&self, _: &ComponentNode, _: &mut Window, _: &mut App) -> Option<AnyElement> {
         None
     }
