@@ -1539,3 +1539,414 @@ fn component_renderer_render_override_always_scopes_id_when_a11y_inactive(cx: &m
         "sibling ComponentRenderer::render with static .id() must not collide when a11y is off, got {extra:?}"
     );
 }
+
+fn dispatch_scroll(
+    cx: &mut TestAppContext,
+    store: &Entity<ViewStore>,
+    x: f32,
+    y: f32,
+    delta: ScrollDelta,
+    touch_phase: gpui::TouchPhase,
+    modifiers: gpui::Modifiers,
+) {
+    let window = store.read_with(cx, |store, _| store.window);
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: point(px(x), px(y)),
+                delta,
+                modifiers,
+                touch_phase,
+                source: gpui::ScrollSource::Pointer,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+}
+
+fn mount_nested_horizontal_in_vertical(cx: &mut TestAppContext) -> Entity<ViewStore> {
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
+        make_node(2, 1, 0, "ScrollView", [0.0, 0.0, 400.0, 300.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":400,"contentHeight":1200,"horizontal":false,"enabled":true}"#
+                    .into();
+        }),
+        make_node(3, 2, 0, "View", [0.0, 0.0, 400.0, 1200.0], |_| {}),
+        make_node(4, 3, 0, "ScrollView", [0.0, 0.0, 400.0, 200.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":1200,"contentHeight":200,"horizontal":true,"enabled":true}"#
+                    .into();
+        }),
+        make_node(5, 4, 0, "View", [0.0, 0.0, 1200.0, 200.0], |_| {}),
+    ];
+    mount_sized(cx, 400.0, 300.0, ops)
+}
+
+#[gpui::test]
+fn nested_horizontal_scrollview_ignores_vertical_swipe_with_jitter_and_drift(
+    cx: &mut TestAppContext,
+) {
+    // Part 1: Phased trackpad gesture with slight horizontal initial jitter
+    // followed by vertical movement with continued sideways drift.
+    let store = mount_nested_horizontal_in_vertical(cx);
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(1.0), px(-0.5))),
+        gpui::TouchPhase::Started,
+        Default::default(),
+    );
+    for _ in 0..5 {
+        dispatch_scroll(
+            cx,
+            &store,
+            100.0,
+            100.0,
+            ScrollDelta::Pixels(point(px(1.5), px(-12.0))),
+            gpui::TouchPhase::Moved,
+            Default::default(),
+        );
+    }
+    // Even a late sideways swing during the same vertical gesture stays ignored.
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(-20.0), px(-2.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        gpui::TouchPhase::Ended,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+
+    let outer = cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx));
+    let inner = cx.read_entity(&store, |s, cx| s.node_scroll_offset(4, cx));
+    assert_eq!(
+        inner.x, 0.0,
+        "horizontal ScrollView must not scroll on vertical swipe with sideways jitter/drift, got x={}",
+        inner.x
+    );
+    assert!(
+        outer.y >= 60.0,
+        "outer vertical ScrollView must receive every frame after latching vertical, got y={}",
+        outer.y
+    );
+
+    // Part 2: Steady diagonal vertical swipe without a preceding Started event.
+    let store2 = mount_nested_horizontal_in_vertical(cx);
+    for _ in 0..6 {
+        dispatch_scroll(
+            cx,
+            &store2,
+            100.0,
+            100.0,
+            ScrollDelta::Pixels(point(px(2.0), px(-10.0))),
+            gpui::TouchPhase::Moved,
+            Default::default(),
+        );
+    }
+    draw_frame(cx, &store2);
+
+    let outer2 = cx.read_entity(&store2, |s, cx| s.node_scroll_offset(2, cx));
+    let inner2 = cx.read_entity(&store2, |s, cx| s.node_scroll_offset(4, cx));
+    assert_eq!(
+        inner2.x, 0.0,
+        "horizontal ScrollView must not scroll on steady diagonal vertical swipe, got x={}",
+        inner2.x
+    );
+    assert!(
+        outer2.y >= 60.0,
+        "outer vertical ScrollView must scroll smoothly on steady diagonal vertical swipe, got y={}",
+        outer2.y
+    );
+}
+
+#[gpui::test]
+fn nested_horizontal_scrollview_latches_deliberate_horizontal_swipe(cx: &mut TestAppContext) {
+    let store = mount_nested_horizontal_in_vertical(cx);
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(-8.0), px(1.0))),
+        gpui::TouchPhase::Started,
+        Default::default(),
+    );
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(-10.0), px(4.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(-6.0), px(15.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        gpui::TouchPhase::Ended,
+        Default::default(),
+    );
+    // Momentum immediately following Ended stays latched horizontal.
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(-4.0), px(12.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+
+    let outer = cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx));
+    let inner = cx.read_entity(&store, |s, cx| s.node_scroll_offset(4, cx));
+    assert!(
+        (inner.x - 28.0).abs() < 0.1,
+        "horizontal ScrollView must stay latched and scroll cleanly, got x={}",
+        inner.x
+    );
+    assert_eq!(
+        outer.y, 0.0,
+        "outer vertical ScrollView must stay at 0.0 during a latched horizontal swipe, got y={}",
+        outer.y
+    );
+}
+
+#[gpui::test]
+fn shift_vertical_wheel_scrolls_horizontal_scrollview(cx: &mut TestAppContext) {
+    let store = mount_nested_horizontal_in_vertical(cx);
+    let shift = gpui::Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Lines(point(0.0, -1.0)),
+        gpui::TouchPhase::Moved,
+        shift,
+    );
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-25.0))),
+        gpui::TouchPhase::Moved,
+        shift,
+    );
+    draw_frame(cx, &store);
+
+    let outer = cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx));
+    let inner = cx.read_entity(&store, |s, cx| s.node_scroll_offset(4, cx));
+    assert!(
+        (inner.x - 45.0).abs() < 0.1,
+        "shift + vertical wheel must scroll horizontal ScrollView, got x={}",
+        inner.x
+    );
+    assert_eq!(
+        outer.y, 0.0,
+        "outer vertical ScrollView must not scroll when shift+wheel is handled horizontally, got y={}",
+        outer.y
+    );
+}
+
+#[gpui::test]
+fn nested_vertical_scrollviews_chain_at_edges(cx: &mut TestAppContext) {
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
+        make_node(2, 1, 0, "ScrollView", [0.0, 0.0, 400.0, 300.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":400,"contentHeight":1200,"horizontal":false,"enabled":true}"#
+                    .into();
+        }),
+        make_node(3, 2, 0, "View", [0.0, 0.0, 400.0, 1200.0], |_| {}),
+        make_node(4, 3, 0, "ScrollView", [0.0, 0.0, 400.0, 200.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":400,"contentHeight":300,"horizontal":false,"enabled":true}"#
+                    .into();
+        }),
+        make_node(5, 4, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
+    ];
+    let store = mount_sized(cx, 400.0, 300.0, ops);
+
+    // Inner has max scroll 100. Scroll down 100 -> inner takes it.
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-100.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(4, cx))
+            .y
+            - 100.0)
+            .abs()
+            < 0.1
+    );
+    assert_eq!(
+        cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y,
+        0.0
+    );
+
+    // Inner is now at bottom edge; next downward scroll must chain to outer.
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-50.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(4, cx))
+            .y
+            - 100.0)
+            .abs()
+            < 0.1
+    );
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y
+            - 50.0)
+            .abs()
+            < 0.1,
+        "outer vertical ScrollView must receive scroll when inner is at bottom edge"
+    );
+}
+
+#[gpui::test]
+fn pure_single_axis_pixel_scroll_responds_without_lag(cx: &mut TestAppContext) {
+    let store = mount_nested_horizontal_in_vertical(cx);
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-1.5))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y
+            - 1.5)
+            .abs()
+            < 0.1,
+        "pure vertical pixel delta must move immediately with zero lag"
+    );
+    assert_eq!(
+        cx.read_entity(&store, |s, cx| s.node_scroll_offset(4, cx))
+            .x,
+        0.0
+    );
+
+    // Advance past gesture idle gap and verify pure horizontal also moves immediately.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(-1.5), px(0.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(4, cx))
+            .x
+            - 1.5)
+            .abs()
+            < 0.1,
+        "pure horizontal pixel delta must move immediately with zero lag"
+    );
+}
+
+#[gpui::test]
+fn new_gesture_after_ended_resets_axis_lock(cx: &mut TestAppContext) {
+    let store = mount_nested_horizontal_in_vertical(cx);
+    // First gesture latches vertical.
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(1.5), px(-12.0))),
+        gpui::TouchPhase::Started,
+        Default::default(),
+    );
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        gpui::TouchPhase::Ended,
+        Default::default(),
+    );
+    // Immediately start a new deliberate horizontal gesture.
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(-10.0), px(1.0))),
+        gpui::TouchPhase::Started,
+        Default::default(),
+    );
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        gpui::TouchPhase::Ended,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+
+    let outer = cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx));
+    let inner = cx.read_entity(&store, |s, cx| s.node_scroll_offset(4, cx));
+    assert!((outer.y - 12.0).abs() < 0.1, "outer={outer:?}");
+    assert!((inner.x - 10.0).abs() < 0.1, "inner={inner:?}");
+}

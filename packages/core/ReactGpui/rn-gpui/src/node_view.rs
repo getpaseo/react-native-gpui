@@ -3627,6 +3627,126 @@ pub(crate) struct ScrollGesture {
     generation: u64,
     drag_start: Option<f32>,
     samples: Vec<(std::time::Instant, f32)>,
+    axis_lock: AxisLock,
+}
+
+/// Minimum accumulated travel in pixels before a diagonal or phased trackpad
+/// gesture latches to a scroll axis.
+const AXIS_LOCK_SLOP: f32 = 4.0;
+/// Horizontal travel must exceed this multiple of vertical travel for a
+/// diagonal gesture to latch horizontally.
+const AXIS_DOMINANCE_RATIO: f32 = 1.5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum GestureAxis {
+    #[default]
+    Undecided,
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Default)]
+struct AxisLock {
+    axis: GestureAxis,
+    acc_x: f32,
+    acc_y: f32,
+    saw_started: bool,
+    ended: bool,
+    last_at: Option<std::time::Instant>,
+}
+
+impl AxisLock {
+    fn allows(
+        &mut self,
+        event: &gpui::ScrollEvent,
+        horizontal: bool,
+        at: std::time::Instant,
+    ) -> bool {
+        let delta = event.delta.pixel_delta(px(20.));
+        let dx = f32::from(delta.x);
+        let dy = f32::from(delta.y);
+
+        // Shift + vertical wheel maps vertical delta to horizontal scroll.
+        if horizontal && event.modifiers.shift && dx == 0.0 && dy != 0.0 {
+            if !matches!(event.delta, gpui::ScrollDelta::Pixels(_)) {
+                *self = Self::default();
+            } else {
+                if event.touch_phase == gpui::TouchPhase::Started {
+                    *self = Self::default();
+                }
+                self.axis = GestureAxis::Horizontal;
+                self.last_at = Some(at);
+            }
+            return true;
+        }
+
+        let target = if horizontal {
+            GestureAxis::Horizontal
+        } else {
+            GestureAxis::Vertical
+        };
+
+        if !matches!(event.delta, gpui::ScrollDelta::Pixels(_)) {
+            *self = Self::default();
+            return classify_axis(dx, dy) == Some(target);
+        }
+
+        let idle_expired = self
+            .last_at
+            .is_some_and(|last| at.saturating_duration_since(last) >= SCROLL_IDLE);
+        let restart = event.touch_phase == gpui::TouchPhase::Started
+            || idle_expired
+            || (self.ended
+                && (event.touch_phase != gpui::TouchPhase::Moved
+                    || self.axis == GestureAxis::Undecided));
+        if restart {
+            *self = Self::default();
+        }
+        self.last_at = Some(at);
+
+        if event.touch_phase == gpui::TouchPhase::Started {
+            self.saw_started = true;
+        }
+
+        if matches!(
+            event.touch_phase,
+            gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled
+        ) {
+            self.ended = true;
+            return self.axis == target;
+        }
+
+        if self.axis == GestureAxis::Undecided {
+            self.acc_x += dx;
+            self.acc_y += dy;
+            let travel = self.acc_x.hypot(self.acc_y);
+            let single_axis = self.acc_x == 0.0 || self.acc_y == 0.0;
+            if travel >= AXIS_LOCK_SLOP || (single_axis && !self.saw_started) {
+                if let Some(axis) = classify_axis(self.acc_x, self.acc_y) {
+                    self.axis = axis;
+                }
+            }
+        }
+
+        self.axis == target
+    }
+}
+
+fn classify_axis(dx: f32, dy: f32) -> Option<GestureAxis> {
+    if dx == 0.0 && dy == 0.0 {
+        return None;
+    }
+    if dx == 0.0 {
+        return Some(GestureAxis::Vertical);
+    }
+    if dy == 0.0 {
+        return Some(GestureAxis::Horizontal);
+    }
+    if dx.abs() > AXIS_DOMINANCE_RATIO * dy.abs() {
+        Some(GestureAxis::Horizontal)
+    } else {
+        Some(GestureAxis::Vertical)
+    }
 }
 
 pub(crate) fn is_translucent(opacity: f32) -> bool {
@@ -3841,6 +3961,17 @@ impl DirectScroller {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let now = cx.background_executor().now();
+        let allowed = {
+            let mut gesture = self.gesture.borrow_mut();
+            if !matches!(event.delta, gpui::ScrollDelta::Pixels(_)) {
+                gesture.samples.clear();
+            }
+            gesture.axis_lock.allows(event, self.horizontal, now)
+        };
+        if !allowed {
+            return;
+        }
         let at = std::time::Instant::now();
         let along_px = self.wheel_along(event);
         let max = self.max_scroll();
@@ -4071,6 +4202,7 @@ impl DirectScroller {
             let result = (gesture.wheel, gesture.drag_start.take());
             gesture.after_drag = false;
             gesture.wheel = false;
+            gesture.axis_lock = AxisLock::default();
             result
         };
         let _ = moved_by_wheel;
