@@ -734,8 +734,8 @@ impl ComponentRenderer for StackHeader {
             .and_then(|screen| tree.node(screen))
             .and_then(|screen| screen.parent);
         if let Some(stack) = stack {
-            let screens = tree.children(stack).len();
-            self.0.recorded.store(screens > 1, Ordering::Relaxed);
+            let stacked = tree.children(stack).len();
+            self.0.recorded.store(stacked > 1, Ordering::Relaxed);
         }
         Decoration::default()
     }
