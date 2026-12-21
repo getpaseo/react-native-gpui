@@ -138,13 +138,15 @@ pub fn press_escape() -> bool {
     }
 }
 
-/// Shows `request` as a sheet on `window`; `done` runs once, on the main thread.
-pub fn present(window: &gpui::Window, request: Request, done: Box<dyn FnOnce(Outcome)>) {
-    let Ok(parent) = crate::desktop::platform_window::ns_window(window) else {
-        done(Outcome::Dismissed);
-        return;
-    };
-    // SAFETY: AppKit is only messaged from the main thread, where GPUI runs this.
+/// Shows `request` as a sheet on `parent_window`; `done` runs once, on the main thread.
+pub fn present(
+    parent_window: crate::desktop::platform_window::RetainedNsWindow,
+    request: Request,
+    done: Box<dyn FnOnce(Outcome)>,
+) {
+    let parent = parent_window.as_id();
+    // SAFETY: AppKit is only messaged from the main thread, and `parent_window`
+    // keeps the `NSWindow` retained until `beginSheetModalForWindow:` returns.
     unsafe {
         let alert: id = msg_send![class!(NSAlert), new];
         let _: () = msg_send![alert, setMessageText: ns(&request.title)];

@@ -1531,14 +1531,17 @@ fn perform_host_action(cx: &mut App, kind: &str, handle: Option<gpui::AnyWindowH
 }
 
 #[cfg(target_os = "macos")]
-fn show_about_panel(_cx: &mut App) {
-    use objc::{class, msg_send, sel, sel_impl};
-    // SAFETY: `NSApplication` is messaged from the main thread.
-    unsafe {
-        let app: cocoa::base::id = msg_send![class!(NSApplication), sharedApplication];
-        let _: () =
-            msg_send![app, orderFrontStandardAboutPanel: std::ptr::null::<cocoa::base::id>()];
-    }
+fn show_about_panel(cx: &mut App) {
+    cx.spawn(async move |_| {
+        use objc::{class, msg_send, sel, sel_impl};
+        // SAFETY: `NSApplication` is messaged from the main thread.
+        unsafe {
+            let app: cocoa::base::id = msg_send![class!(NSApplication), sharedApplication];
+            let _: () =
+                msg_send![app, orderFrontStandardAboutPanel: std::ptr::null::<cocoa::base::id>()];
+        }
+    })
+    .detach();
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -67,17 +67,15 @@ extern "C" fn did_choose(this: &Object, _selector: Sel, _picker: id, service: id
 /// Opens the picker; `done` gets the chosen service's name, or `None` when it
 /// was dismissed.
 pub fn present(
-    window: &gpui::Window,
+    parent: crate::desktop::platform_window::RetainedNsWindow,
     message: Option<String>,
     url: Option<String>,
     anchor: Option<(f32, f32, f32, f32)>,
     done: Done,
 ) {
-    let Ok(native) = crate::desktop::platform_window::ns_window(window) else {
-        done(None);
-        return;
-    };
-    // SAFETY: AppKit is only messaged from the main thread, where GPUI runs this.
+    let native = parent.as_id();
+    // SAFETY: AppKit is only messaged from the main thread, and `parent` keeps
+    // the `NSWindow` retained for the duration of this call.
     unsafe {
         let mut items: Vec<id> = Vec::new();
         if let Some(message) = &message {

@@ -1,4 +1,4 @@
-use gpui::{App, AppContext};
+use gpui::App;
 use rn_gpui_module::{ModuleThread, Value};
 
 use crate::builtins::rn_gpui_specs::{
@@ -130,19 +130,23 @@ impl NativeGpuiAlertManagerSpec for AlertManagerModule {
             if std::env::var_os("RN_GPUI_ALERT_DIALOG").is_some() {
                 dialog::present(cx, request, Box::new(answer));
             } else {
-                let mut answer = Some(answer);
-                let shown = cx.update_window(window, |_root, window, _cx| {
-                    mac::present(
-                        window,
-                        request,
-                        Box::new(answer.take().expect("answer taken once")),
-                    );
-                });
-                if shown.is_err() {
-                    if let Some(answer) = answer {
-                        answer(Outcome::Dismissed);
+                // Present the AppKit sheet outside `AppCell` and `Window` borrows
+                // so synchronous delegate callbacks (`windowDidResignKey:`, etc.)
+                // cannot re-entrantly borrow GPUI.
+                cx.spawn(async move |cx| {
+                    let parent = window
+                        .update(cx, |_root, window, _cx| {
+                            crate::desktop::platform_window::RetainedNsWindow::from_window(window)
+                                .ok()
+                        })
+                        .ok()
+                        .flatten();
+                    match parent {
+                        Some(parent) => mac::present(parent, request, Box::new(answer)),
+                        None => answer(Outcome::Dismissed),
                     }
-                }
+                })
+                .detach();
             }
             #[cfg(not(target_os = "macos"))]
             {

@@ -12,6 +12,34 @@ mod imp {
     const FLOATING_WINDOW_LEVEL: i64 = 3;
     const NORMAL_WINDOW_LEVEL: i64 = 0;
 
+    pub(crate) struct RetainedNsWindow {
+        raw: id,
+    }
+
+    impl RetainedNsWindow {
+        pub(crate) fn from_window(window: &gpui::Window) -> Result<Self, String> {
+            let raw = ns_window(window)?;
+            // SAFETY: `raw` is a live `NSWindow` obtained on the main thread; retained until dropped.
+            unsafe {
+                let _: id = msg_send![raw, retain];
+            }
+            Ok(Self { raw })
+        }
+
+        pub(crate) fn as_id(&self) -> id {
+            self.raw
+        }
+    }
+
+    impl Drop for RetainedNsWindow {
+        fn drop(&mut self) {
+            // SAFETY: balances the `retain` in `from_window` on the main thread.
+            unsafe {
+                let _: () = msg_send![self.raw, release];
+            }
+        }
+    }
+
     pub(crate) fn ns_window(window: &gpui::Window) -> Result<id, String> {
         let handle = HasWindowHandle::window_handle(window)
             .map_err(|error| format!("no platform window handle: {error}"))?;

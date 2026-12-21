@@ -11,7 +11,6 @@ pub struct ContextMenuRequest {
     pub x: f32,
     pub y: f32,
     pub model: MenuModel,
-    pub native_view: isize,
 }
 
 /// Settles one context menu: the module's promise, or a caller's callback.
@@ -67,18 +66,15 @@ impl Responder {
     }
 }
 
-pub fn target_window(cx: &mut App) -> Result<(AnyWindowHandle, isize), DesktopError> {
-    let window = cx
-        .active_window()
+pub fn target_window(cx: &mut App) -> Result<AnyWindowHandle, DesktopError> {
+    cx.active_window()
         .or_else(|| {
             cx.global::<DesktopWindowsGlobal>()
                 .0
                 .get(crate::desktop::windows::MAIN_WINDOW_KEY)
                 .map(|entry| entry.handle)
         })
-        .ok_or_else(|| DesktopError::failed("no window for the context menu"))?;
-    let native_view = native_view_of(cx, window);
-    Ok((window, native_view))
+        .ok_or_else(|| DesktopError::failed("no window for the context menu"))
 }
 
 pub trait ContextMenuPresenter: 'static {
@@ -100,7 +96,9 @@ pub fn install(cx: &mut App) {
     } else if crate::desktop::gpui_menu::should_use_gpui() {
         cx.set_global(ContextMenuPresenterGlobal(Rc::new(GpuiContextMenu)));
     } else {
-        cx.set_global(ContextMenuPresenterGlobal(Rc::new(NativeContextMenu)));
+        cx.set_global(ContextMenuPresenterGlobal(
+            Rc::new(NativeContextMenu::new()),
+        ));
     }
 }
 
@@ -133,7 +131,6 @@ pub fn show(
             })
             .ok_or_else(|| DesktopError::failed("no window for the context menu"))?,
     };
-    let native_view = native_view_of(cx, window);
     let (x, y) = match (x, y) {
         (Some(x), Some(y)) => (x as f32, y as f32),
         _ => cursor_position(cx, window),
@@ -143,7 +140,6 @@ pub fn show(
         x,
         y,
         model,
-        native_view,
     };
     let presenter = cx.global::<ContextMenuPresenterGlobal>().0.clone();
     presenter.show(cx, request, responder);
@@ -174,46 +170,10 @@ pub fn present(
             x: position.0,
             y: position.1,
             model,
-            native_view: native_view_of(cx, window),
         };
         let presenter = cx.global::<ContextMenuPresenterGlobal>().0.clone();
         presenter.show(cx, request, responder);
     });
-}
-
-fn native_view_of(cx: &mut App, window: AnyWindowHandle) -> isize {
-    window
-        .update(cx, |_root, window, _cx| raw_view(window))
-        .unwrap_or(0)
-}
-
-#[cfg(target_os = "macos")]
-fn raw_view(window: &gpui::Window) -> isize {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match HasWindowHandle::window_handle(window) {
-        Ok(handle) => match handle.as_raw() {
-            RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr() as isize,
-            _ => 0,
-        },
-        Err(_) => 0,
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn raw_view(window: &gpui::Window) -> isize {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match HasWindowHandle::window_handle(window) {
-        Ok(handle) => match handle.as_raw() {
-            RawWindowHandle::Win32(win32) => win32.hwnd.get() as isize,
-            _ => 0,
-        },
-        Err(_) => 0,
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn raw_view(_window: &gpui::Window) -> isize {
-    0
 }
 
 fn cursor_position(cx: &mut App, window: AnyWindowHandle) -> (f32, f32) {
@@ -225,7 +185,170 @@ fn cursor_position(cx: &mut App, window: AnyWindowHandle) -> (f32, f32) {
         .unwrap_or((0.0, 0.0))
 }
 
-struct NativeContextMenu;
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+enum LiveNativeView {
+    Ready(RetainedNativeView),
+    Unsupported,
+    Gone,
+}
+
+struct RetainedNativeView {
+    raw: isize,
+    #[cfg(target_os = "macos")]
+    retained_view: cocoa::base::id,
+    #[cfg(target_os = "macos")]
+    retained_window: cocoa::base::id,
+}
+
+impl RetainedNativeView {
+    fn as_raw(&self) -> isize {
+        self.raw
+    }
+
+    #[cfg(test)]
+    fn synthetic(raw: isize) -> Self {
+        Self {
+            raw,
+            #[cfg(target_os = "macos")]
+            retained_view: cocoa::base::nil,
+            #[cfg(target_os = "macos")]
+            retained_window: cocoa::base::nil,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for RetainedNativeView {
+    fn drop(&mut self) {
+        use objc::{msg_send, sel, sel_impl};
+        // SAFETY: balances the retains taken in `acquire_live_view` on the main thread.
+        unsafe {
+            if !self.retained_view.is_null() {
+                let _: () = msg_send![self.retained_view, release];
+            }
+            if !self.retained_window.is_null() {
+                let _: () = msg_send![self.retained_window, release];
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn acquire_live_view(window: &gpui::Window) -> LiveNativeView {
+    use cocoa::base::id;
+    use objc::{msg_send, sel, sel_impl};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return LiveNativeView::Unsupported;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return LiveNativeView::Unsupported;
+    };
+    let ns_view = appkit.ns_view.as_ptr() as id;
+    if ns_view.is_null() {
+        return LiveNativeView::Gone;
+    }
+    // SAFETY: `ns_view` comes from GPUI's live AppKit window handle on the main thread.
+    // Retaining both the view and its owning `NSWindow` keeps them alive across the
+    // modal menu loop even if the window closes while the menu is open.
+    unsafe {
+        let ns_window: id = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return LiveNativeView::Gone;
+        }
+        let _: id = msg_send![ns_view, retain];
+        let _: id = msg_send![ns_window, retain];
+        LiveNativeView::Ready(RetainedNativeView {
+            raw: ns_view as isize,
+            retained_view: ns_view,
+            retained_window: ns_window,
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_live_view(window: &gpui::Window) -> LiveNativeView {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return LiveNativeView::Unsupported;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return LiveNativeView::Unsupported;
+    };
+    let hwnd = win32.hwnd.get();
+    // SAFETY: `IsWindow` validates any HWND value on the window's thread.
+    if unsafe { IsWindow(hwnd as HWND) } == 0 {
+        return LiveNativeView::Gone;
+    }
+    LiveNativeView::Ready(RetainedNativeView { raw: hwnd })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn acquire_live_view(_window: &gpui::Window) -> LiveNativeView {
+    LiveNativeView::Unsupported
+}
+
+type AcquireViewFn = dyn Fn(&gpui::Window) -> LiveNativeView;
+type RunNativeShowFn = dyn Fn(isize, &ContextMenuRequest) -> Result<Option<String>, DesktopError>;
+
+#[derive(Default)]
+struct NativeMenuState {
+    pending: Option<(ContextMenuRequest, Responder)>,
+    scheduled: bool,
+    active: bool,
+}
+
+struct ActiveGuard {
+    state: Rc<RefCell<NativeMenuState>>,
+}
+
+impl ActiveGuard {
+    fn enter(state: &Rc<RefCell<NativeMenuState>>) -> Self {
+        state.borrow_mut().active = true;
+        Self {
+            state: state.clone(),
+        }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.state.borrow_mut().active = false;
+    }
+}
+
+struct NativeContextMenu {
+    state: Rc<RefCell<NativeMenuState>>,
+    acquire_view: Rc<AcquireViewFn>,
+    run_show: Rc<RunNativeShowFn>,
+}
+
+impl NativeContextMenu {
+    fn new() -> Self {
+        Self {
+            state: Rc::new(RefCell::new(NativeMenuState::default())),
+            acquire_view: Rc::new(acquire_live_view),
+            run_show: Rc::new(native_show),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_runner(
+        run_show: impl Fn(isize, &ContextMenuRequest) -> Result<Option<String>, DesktopError> + 'static,
+    ) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(NativeMenuState::default())),
+            acquire_view: Rc::new(|_window| {
+                LiveNativeView::Ready(RetainedNativeView::synthetic(1))
+            }),
+            run_show: Rc::new(run_show),
+        }
+    }
+}
 
 impl ContextMenuPresenter for NativeContextMenu {
     fn name(&self) -> &'static str {
@@ -233,16 +356,127 @@ impl ContextMenuPresenter for NativeContextMenu {
     }
 
     fn show(&self, cx: &mut App, request: ContextMenuRequest, responder: Responder) {
-        // The native call runs a modal tracking loop, so it is deferred: GPUI
-        // must not be inside an update while the menu is open.
-        cx.defer(move |cx| {
-            if let Err(error) = native_show(&request, &responder) {
-                log::error!(
-                    "[context-menu] the native menu did not open, using the GPUI menu: {error}"
-                );
+        // Native context menus run a blocking OS modal event loop (`NSMenu` /
+        // `TrackPopupMenu`). `cx.defer` still runs inside `App::flush_effects`
+        // while `AppCell` is mutably borrowed, so any GPUI task drained by the
+        // nested runloop panics with `BorrowMutError`. Schedule onto the
+        // foreground executor instead so presentation runs with no GPUI borrow.
+        let (dismissed, should_spawn) = {
+            let mut state = self.state.borrow_mut();
+            if state.active {
+                (Some(responder), false)
+            } else {
+                let previous = state
+                    .pending
+                    .replace((request, responder))
+                    .map(|(_, responder)| responder);
+                let should_spawn = !state.scheduled;
+                if should_spawn {
+                    state.scheduled = true;
+                }
+                (previous, should_spawn)
+            }
+        };
+        if let Some(dismissed) = dismissed {
+            dismissed.resolve(None);
+        }
+        if !should_spawn {
+            return;
+        }
+        let state = self.state.clone();
+        let acquire_view = self.acquire_view.clone();
+        let run_show = self.run_show.clone();
+        cx.spawn(async move |cx| {
+            drain_native_menu(state, acquire_view, run_show, cx);
+        })
+        .detach();
+    }
+}
+
+fn drain_native_menu(
+    state: Rc<RefCell<NativeMenuState>>,
+    acquire_view: Rc<AcquireViewFn>,
+    run_show: Rc<RunNativeShowFn>,
+    cx: &mut gpui::AsyncApp,
+) {
+    let dismissed_while_active = {
+        let mut guard = state.borrow_mut();
+        guard.scheduled = false;
+        if guard.active {
+            guard.pending.take().map(|(_, responder)| responder)
+        } else {
+            None
+        }
+    };
+    if let Some(dismissed) = dismissed_while_active {
+        dismissed.resolve(None);
+        return;
+    }
+
+    let Some((request, responder)) = state.borrow_mut().pending.take() else {
+        return;
+    };
+
+    // Re-validate the window and retain its platform view right before showing;
+    // `update` drops both `Window` and `AppCell` borrows on return.
+    let live_view = match request
+        .window
+        .update(cx, |_root, window, _cx| (acquire_view)(window))
+    {
+        Ok(view) => view,
+        Err(_) => LiveNativeView::Gone,
+    };
+
+    match live_view {
+        LiveNativeView::Gone => {
+            responder.resolve(None);
+        }
+        LiveNativeView::Unsupported => {
+            fallback_to_gpui_menu(cx, request, responder);
+        }
+        LiveNativeView::Ready(view) => {
+            let result = run_modal_show(&state, view, &request, &*run_show);
+            match result {
+                Ok(selection) => responder.resolve(selection.as_deref()),
+                Err(error) => {
+                    log::error!(
+                        "[context-menu] the native menu did not open, using the GPUI menu: {error}"
+                    );
+                    fallback_to_gpui_menu(cx, request, responder);
+                }
+            }
+        }
+    }
+}
+
+fn run_modal_show(
+    state: &Rc<RefCell<NativeMenuState>>,
+    view: RetainedNativeView,
+    request: &ContextMenuRequest,
+    run_show: &RunNativeShowFn,
+) -> Result<Option<String>, DesktopError> {
+    let _active = ActiveGuard::enter(state);
+    run_show(view.as_raw(), request)
+}
+
+fn fallback_to_gpui_menu(
+    cx: &mut gpui::AsyncApp,
+    request: ContextMenuRequest,
+    responder: Responder,
+) {
+    let window = request.window;
+    let mut fallback = Some((request, responder));
+    let opened = window
+        .update(cx, |_root, _window, cx| {
+            if let Some((request, responder)) = fallback.take() {
                 GpuiContextMenu.show(cx, request, responder);
             }
-        });
+        })
+        .is_ok();
+    if !opened {
+        if let Some((_, responder)) = fallback.take() {
+            responder.resolve(None);
+        }
     }
 }
 
@@ -265,7 +499,10 @@ impl ContextMenuPresenter for GpuiContextMenu {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn native_show(request: &ContextMenuRequest, responder: &Responder) -> Result<(), DesktopError> {
+fn native_show(
+    native_view: isize,
+    request: &ContextMenuRequest,
+) -> Result<Option<String>, DesktopError> {
     use muda::ContextMenu as _;
 
     let menu = muda::Menu::new();
@@ -274,7 +511,7 @@ fn native_show(request: &ContextMenuRequest, responder: &Responder) -> Result<()
         f64::from(request.x),
         f64::from(request.y),
     ));
-    if request.native_view == 0 {
+    if native_view == 0 {
         return Err(DesktopError::failed(
             "the window has no platform view for a context menu",
         ));
@@ -290,25 +527,27 @@ fn native_show(request: &ContextMenuRequest, responder: &Responder) -> Result<()
     // failed to open.
     let selection = crate::desktop::menu_events::with_context_menu(|| {
         #[cfg(target_os = "macos")]
-        // SAFETY: `request.native_view` is the live `NSView` the request was made for, and this runs on the main thread.
+        // SAFETY: `native_view` is the live `NSView` the request was made for, and this runs on the main thread.
         unsafe {
             menu.show_context_menu_for_nsview(
-                request.native_view as *const std::ffi::c_void,
+                native_view as *const std::ffi::c_void,
                 Some(position),
             )
         };
         #[cfg(target_os = "windows")]
-        // SAFETY: `request.native_view` is the live `HWND` the request was made for, and this runs on the window's thread.
+        // SAFETY: `native_view` is the live `HWND` the request was made for, and this runs on the window's thread.
         unsafe {
-            menu.show_context_menu_for_hwnd(request.native_view, Some(position))
+            menu.show_context_menu_for_hwnd(native_view, Some(position))
         };
     });
-    responder.resolve(selection.as_deref());
-    Ok(())
+    Ok(selection)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn native_show(_request: &ContextMenuRequest, _responder: &Responder) -> Result<(), DesktopError> {
+fn native_show(
+    _native_view: isize,
+    _request: &ContextMenuRequest,
+) -> Result<Option<String>, DesktopError> {
     Err(DesktopError::unsupported(
         "native context menus are not implemented on this platform yet",
     ))
@@ -587,7 +826,6 @@ mod tests {
                     x: 1.0,
                     y: 1.0,
                     model: one_item(),
-                    native_view: 0,
                 };
                 GpuiContextMenu.show(app, request, Responder::callback(Box::new(|_| {})));
                 assert!(!open(app), "nothing opens inside the caller's update");
@@ -600,7 +838,11 @@ mod tests {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     #[gpui::test]
     fn a_native_menu_that_cannot_open_falls_back_to_the_gpui_menu(cx: &mut gpui::TestAppContext) {
-        cx.update(|app| app.set_global(ContextMenuPresenterGlobal(Rc::new(NativeContextMenu))));
+        cx.update(|app| {
+            app.set_global(ContextMenuPresenterGlobal(
+                Rc::new(NativeContextMenu::new()),
+            ))
+        });
         let window = cx.open_window(gpui::size(gpui::px(100.0), gpui::px(100.0)), |_, _| Blank);
         cx.update(|app| {
             present(
@@ -612,6 +854,264 @@ mod tests {
             );
         });
         cx.run_until_parked();
+        let open = cx.update(|app| {
+            app.try_global::<crate::desktop::gpui_menu::PendingMenuGlobal>()
+                .is_some_and(|pending| pending.0.borrow().is_some())
+        });
+        assert!(open, "the GPUI menu should have taken over");
+    }
+
+    #[gpui::test]
+    fn native_context_menu_allows_reentrant_app_and_window_updates_during_nested_loop(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        let window = cx.open_window(gpui::size(gpui::px(100.0), gpui::px(100.0)), |_, _| Blank);
+        let window_handle: AnyWindowHandle = window.into();
+        let nested_cx = cx.to_async();
+        let nested_app_update_ran = Rc::new(Cell::new(false));
+        let nested_window_update_ran = Rc::new(Cell::new(false));
+        let spawned_task_ran = Rc::new(Cell::new(false));
+        let chosen = Rc::new(RefCell::new(None::<Option<String>>));
+
+        let presenter = Rc::new(NativeContextMenu::with_runner({
+            let nested_cx = nested_cx.clone();
+            let nested_app_update_ran = nested_app_update_ran.clone();
+            let nested_window_update_ran = nested_window_update_ran.clone();
+            move |_view, _request| {
+                // Simulates a queued GPUI foreground task (e.g. ScrollIndicator::reveal)
+                // firing from the OS main queue inside NSMenu / TrackPopupMenu's nested loop.
+                nested_cx.update(|_app| {
+                    nested_app_update_ran.set(true);
+                });
+                let mut nested_window_cx = nested_cx.clone();
+                window_handle
+                    .update(&mut nested_window_cx, |_, _, _| {
+                        nested_window_update_ran.set(true);
+                    })
+                    .expect("window must be unborrowed during modal menu loop");
+                Ok(Some("copy".to_string()))
+            }
+        }));
+        cx.update(|app| app.set_global(ContextMenuPresenterGlobal(presenter)));
+
+        window
+            .update(cx, |_, window, app| {
+                let spawned_task_ran = spawned_task_ran.clone();
+                app.spawn(async move |_, cx| {
+                    cx.update(|_| spawned_task_ran.set(true));
+                })
+                .detach();
+                let chosen = chosen.clone();
+                present(
+                    app,
+                    one_item(),
+                    window.window_handle(),
+                    (12.0, 24.0),
+                    Responder::callback(Box::new(move |selection| {
+                        *chosen.borrow_mut() = Some(selection);
+                    })),
+                );
+            })
+            .unwrap();
+
+        cx.run_until_parked();
+
+        assert!(
+            nested_app_update_ran.get(),
+            "AppCell must not be borrowed during native modal menu loop"
+        );
+        assert!(
+            nested_window_update_ran.get(),
+            "Window must not be borrowed during native modal menu loop"
+        );
+        assert!(spawned_task_ran.get(), "queued foreground task must run");
+        assert_eq!(*chosen.borrow(), Some(Some("copy".to_string())));
+    }
+
+    #[gpui::test]
+    fn native_context_menu_dismisses_without_showing_if_window_closes_before_dispatch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        let window = cx.open_window(gpui::size(gpui::px(100.0), gpui::px(100.0)), |_, _| Blank);
+        let calls = Rc::new(Cell::new(0usize));
+        let chosen = Rc::new(RefCell::new(None::<Option<String>>));
+
+        let presenter = Rc::new(NativeContextMenu::with_runner({
+            let calls = calls.clone();
+            move |_view, _request| {
+                calls.set(calls.get() + 1);
+                Ok(Some("copy".to_string()))
+            }
+        }));
+        cx.update(|app| app.set_global(ContextMenuPresenterGlobal(presenter)));
+
+        window
+            .update(cx, |_, window, app| {
+                let chosen = chosen.clone();
+                present(
+                    app,
+                    one_item(),
+                    window.window_handle(),
+                    (12.0, 24.0),
+                    Responder::callback(Box::new(move |selection| {
+                        *chosen.borrow_mut() = Some(selection);
+                    })),
+                );
+                window.remove_window();
+            })
+            .unwrap();
+
+        cx.run_until_parked();
+
+        assert_eq!(
+            calls.get(),
+            0,
+            "native menu must not run on a closed window"
+        );
+        assert_eq!(*chosen.borrow(), Some(None));
+    }
+
+    #[gpui::test]
+    fn native_context_menu_coalesces_pending_requests_before_showing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = cx.open_window(gpui::size(gpui::px(100.0), gpui::px(100.0)), |_, _| Blank);
+        let shown_positions = Rc::new(RefCell::new(Vec::<(f32, f32)>::new()));
+        let first_choice = Rc::new(RefCell::new(None::<Option<String>>));
+        let second_choice = Rc::new(RefCell::new(None::<Option<String>>));
+
+        let presenter = Rc::new(NativeContextMenu::with_runner({
+            let shown_positions = shown_positions.clone();
+            move |_view, request| {
+                shown_positions.borrow_mut().push((request.x, request.y));
+                Ok(Some("copy".to_string()))
+            }
+        }));
+        cx.update(|app| app.set_global(ContextMenuPresenterGlobal(presenter)));
+
+        window
+            .update(cx, |_, window, app| {
+                let first_choice = first_choice.clone();
+                present(
+                    app,
+                    one_item(),
+                    window.window_handle(),
+                    (10.0, 20.0),
+                    Responder::callback(Box::new(move |selection| {
+                        *first_choice.borrow_mut() = Some(selection);
+                    })),
+                );
+                let second_choice = second_choice.clone();
+                present(
+                    app,
+                    one_item(),
+                    window.window_handle(),
+                    (30.0, 40.0),
+                    Responder::callback(Box::new(move |selection| {
+                        *second_choice.borrow_mut() = Some(selection);
+                    })),
+                );
+            })
+            .unwrap();
+
+        cx.run_until_parked();
+
+        assert_eq!(*shown_positions.borrow(), vec![(30.0, 40.0)]);
+        assert_eq!(*first_choice.borrow(), Some(None));
+        assert_eq!(*second_choice.borrow(), Some(Some("copy".to_string())));
+    }
+
+    #[gpui::test]
+    fn native_context_menu_guards_against_overlapping_show_while_modal_is_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        let window = cx.open_window(gpui::size(gpui::px(100.0), gpui::px(100.0)), |_, _| Blank);
+        let window_handle: AnyWindowHandle = window.into();
+        let nested_cx = cx.to_async();
+        let calls = Rc::new(Cell::new(0usize));
+        let first_choice = Rc::new(RefCell::new(None::<Option<String>>));
+        let overlapping_choice = Rc::new(RefCell::new(None::<Option<String>>));
+
+        let presenter = Rc::new(NativeContextMenu::with_runner({
+            let calls = calls.clone();
+            let nested_cx = nested_cx.clone();
+            let overlapping_choice = overlapping_choice.clone();
+            move |_view, _request| {
+                calls.set(calls.get() + 1);
+                nested_cx.update(|app| {
+                    let presenter = app.global::<ContextMenuPresenterGlobal>().0.clone();
+                    let request = ContextMenuRequest {
+                        window: window_handle,
+                        x: 50.0,
+                        y: 60.0,
+                        model: one_item(),
+                    };
+                    let overlapping_choice = overlapping_choice.clone();
+                    presenter.show(
+                        app,
+                        request,
+                        Responder::callback(Box::new(move |selection| {
+                            *overlapping_choice.borrow_mut() = Some(selection);
+                        })),
+                    );
+                });
+                Ok(Some("copy".to_string()))
+            }
+        }));
+        cx.update(|app| app.set_global(ContextMenuPresenterGlobal(presenter)));
+
+        window
+            .update(cx, |_, window, app| {
+                let first_choice = first_choice.clone();
+                present(
+                    app,
+                    one_item(),
+                    window.window_handle(),
+                    (12.0, 24.0),
+                    Responder::callback(Box::new(move |selection| {
+                        *first_choice.borrow_mut() = Some(selection);
+                    })),
+                );
+            })
+            .unwrap();
+
+        cx.run_until_parked();
+
+        assert_eq!(calls.get(), 1, "must not re-enter native modal menu");
+        assert_eq!(*overlapping_choice.borrow(), Some(None));
+        assert_eq!(*first_choice.borrow(), Some(Some("copy".to_string())));
+    }
+
+    #[gpui::test]
+    fn native_context_menu_falls_back_to_gpui_menu_when_native_show_errors(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = cx.open_window(gpui::size(gpui::px(100.0), gpui::px(100.0)), |_, _| Blank);
+        let presenter = Rc::new(NativeContextMenu::with_runner(|_view, _request| {
+            Err(DesktopError::failed("simulated native failure"))
+        }));
+        cx.update(|app| app.set_global(ContextMenuPresenterGlobal(presenter)));
+
+        window
+            .update(cx, |_, window, app| {
+                present(
+                    app,
+                    one_item(),
+                    window.window_handle(),
+                    (12.0, 24.0),
+                    Responder::callback(Box::new(|_| {})),
+                );
+            })
+            .unwrap();
+
+        cx.run_until_parked();
+
         let open = cx.update(|app| {
             app.try_global::<crate::desktop::gpui_menu::PendingMenuGlobal>()
                 .is_some_and(|pending| pending.0.borrow().is_some())

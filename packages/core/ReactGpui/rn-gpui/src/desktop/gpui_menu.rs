@@ -371,7 +371,7 @@ pub fn open_menu_bar_menu(cx: &mut App, title: &str) -> bool {
     let Some((_, items)) = entries.into_iter().find(|(label, _)| label == title) else {
         return false;
     };
-    let (window, _) = match crate::desktop::context_menu::target_window(cx) {
+    let window = match crate::desktop::context_menu::target_window(cx) {
         Ok(target) => target,
         Err(error) => {
             log::error!("[gpui-menu] {error}");
