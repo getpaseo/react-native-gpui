@@ -7,7 +7,7 @@ use gpui::{
     MouseUpEvent, Pixels, Point, ScrollHandle, Task, Window,
 };
 use serde_json::Value;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,17 @@ pub(crate) type ApplyOffset = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 
 /// Sends a scrollbar event to React with the scroll view's current offset.
 pub(crate) type EmitEvent = Rc<dyn Fn(&str, &App)>;
+
+/// What the thumb does to its scroll view. The view replaces it on every render,
+/// as the geometry it closes over moves, so it is shared rather than written to
+/// the indicator: any write rebuilds the views that read the indicator.
+#[derive(Clone)]
+pub(crate) struct Actions {
+    pub(crate) apply: ApplyOffset,
+    pub(crate) emit: EmitEvent,
+}
+
+pub(crate) type SharedActions = Rc<RefCell<Option<Actions>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
@@ -143,8 +154,7 @@ pub(crate) struct ScrollIndicator {
     visible_until: Option<Instant>,
     hovered: bool,
     drag: Option<DragStart>,
-    apply: Option<ApplyOffset>,
-    emit: Option<EmitEvent>,
+    actions: SharedActions,
     /// The overlay's window position, recorded while painting.
     origin: Rc<Cell<Point<Pixels>>>,
     hide_task: Task<()>,
@@ -152,6 +162,8 @@ pub(crate) struct ScrollIndicator {
     /// moves the content without showing the thumb, as a script's scroll does
     /// under a browser's overlay scrollbars.
     programmatic: Rc<std::cell::Cell<bool>>,
+    #[cfg(test)]
+    pub(crate) configurations: usize,
 }
 
 impl ScrollIndicator {
@@ -159,6 +171,7 @@ impl ScrollIndicator {
         handle: ScrollHandle,
         horizontal: bool,
         programmatic: Rc<std::cell::Cell<bool>>,
+        actions: SharedActions,
     ) -> Self {
         Self {
             programmatic,
@@ -169,10 +182,11 @@ impl ScrollIndicator {
             visible_until: None,
             hovered: false,
             drag: None,
-            apply: None,
-            emit: None,
+            actions,
             origin: Rc::default(),
             hide_task: Task::ready(()),
+            #[cfg(test)]
+            configurations: 0,
         }
     }
 
@@ -180,10 +194,16 @@ impl ScrollIndicator {
         self.horizontal
     }
 
-    pub(crate) fn configure(&mut self, spec: ScrollbarSpec, apply: ApplyOffset, emit: EmitEvent) {
+    pub(crate) fn is_configured_as(&self, spec: &ScrollbarSpec) -> bool {
+        self.spec == *spec
+    }
+
+    pub(crate) fn configure(&mut self, spec: ScrollbarSpec) {
+        #[cfg(test)]
+        {
+            self.configurations += 1;
+        }
         self.spec = spec;
-        self.apply = Some(apply);
-        self.emit = Some(emit);
     }
 
     fn spec(&self) -> ScrollbarSpec {
@@ -249,7 +269,8 @@ impl ScrollIndicator {
     }
 
     fn emit(&self, event: &str, cx: &App) {
-        if let Some(emit) = &self.emit {
+        let emit = self.actions.borrow().as_ref().map(|a| a.emit.clone());
+        if let Some(emit) = emit {
             emit(event, cx);
         }
     }
@@ -310,7 +331,8 @@ impl ScrollIndicator {
         } else {
             Point::new(current.x, px(-next))
         };
-        match &self.apply {
+        let apply = self.actions.borrow().as_ref().map(|a| a.apply.clone());
+        match apply {
             Some(apply) => apply(offset, window, cx),
             None => self.handle.set_offset(offset),
         }

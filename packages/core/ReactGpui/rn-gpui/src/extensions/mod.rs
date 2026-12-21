@@ -294,14 +294,18 @@ impl StoreHandle {
         }) {
             return;
         }
-        let Some(store) = self.store.upgrade() else {
+        if self.store.upgrade().is_none() {
             return;
-        };
-        crate::store::after_on_store(store, duration, cx, move |cx| {
-            if let Some(run) = run.lock().ok().and_then(|mut slot| slot.take()) {
-                run(cx);
-            }
-        });
+        }
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(duration).await;
+            cx.update(|cx| {
+                if let Some(run) = run.lock().ok().and_then(|mut slot| slot.take()) {
+                    run(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Whether animations may run: the system and the app both allow them.

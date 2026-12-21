@@ -2,13 +2,19 @@
 //! its scroll layer, and what hover JS is told while nothing it is over changes.
 
 use crate::events::POINTER_EVENTS_NONE;
-use crate::extensions::{register_store_observer, ComponentNode, StoreHandle, StoreObserver};
-use crate::mount_harness::{apply_ops, op, store_with_root, Mouse};
-use crate::store::{ViewStore, APP_SURFACE_ID};
-use gpui::{
-    point, px, AppContext as _, Entity, PlatformInput, ScrollDelta, ScrollEvent, TestAppContext,
+use crate::extensions::{
+    register_component_renderer, register_store_observer, store_handle, ComponentNode,
+    ComponentRenderer, StoreHandle, StoreObserver,
 };
-use rn_gpui_sys::ffi::{MountBatch, MountKind, MountOp, RectF};
+use crate::mount_harness::{apply_ops, op, store_with_root, Mouse};
+use crate::store::{apply_animated_props, ViewStore, APP_SURFACE_ID};
+use gpui::{
+    point, px, AnyElement, App, AppContext as _, Entity, LayoutStats, PlatformInput, ScrollDelta,
+    ScrollEvent, TestAppContext, Window,
+};
+use rn_gpui_sys::ffi::{AnimatedPropsFlat, MountBatch, MountKind, MountOp, RectF};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 const ROWS: i32 = 40;
@@ -485,4 +491,211 @@ fn scrolls_parted_by_a_wheel_tick_are_not_carried_on_as_a_flick(cx: &mut TestApp
         .filter(|(_, name)| name == "topMomentumScrollBegin")
         .collect();
     assert_eq!(carried, Vec::<(i32, String)>::new());
+}
+
+/// Scrolls 60 frames of a layer already made, with `tick` run in the same frame
+/// as each wheel event, and returns what the window did in them.
+fn scroll_while(
+    cx: &mut TestAppContext,
+    store: &Entity<ViewStore>,
+    mut tick: impl FnMut(&mut App, usize),
+) -> LayoutStats {
+    let window = store.read_with(cx, |store, _| store.window);
+    for step in 0..64 {
+        if step == 4 {
+            cx.update_window(window, |_, window, _| window.reset_layout_stats())
+                .unwrap();
+        }
+        cx.update(|cx| {
+            tick(cx, step);
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: point(px(20.0), px(20.0)),
+                        delta: ScrollDelta::Pixels(point(px(0.0), px(-3.0))),
+                        modifiers: Default::default(),
+                        touch_phase: gpui::TouchPhase::Moved,
+                        source: gpui::ScrollSource::Pointer,
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+        });
+        frame(cx, store);
+    }
+    cx.update_window(window, |_, window, _| window.layout_stats())
+        .unwrap()
+}
+
+fn assert_stayed_composited(stats: &LayoutStats) {
+    assert_eq!(stats.layers_demoted, 0, "{stats:?}");
+    assert!(stats.layer_frames_composited > 50, "{stats:?}");
+    // Only for the content the scroll exposes, not for every frame.
+    assert!(stats.layer_frames_repainted < 10, "{stats:?}");
+}
+
+/// A scroll view with a view beside it that a native animation drives.
+fn scroll_view_beside_a_spinner(
+    inside_row: impl Fn(i32) -> Vec<[MountOp; 2]>,
+) -> Vec<[MountOp; 2]> {
+    let mut nodes = scroll_view(16.0, inside_row);
+    nodes.extend([
+        node(90, 1, 1, "View", [180.0, 80.0, 14.0, 14.0], |_| {}),
+        node(91, 90, 0, "View", [0.0, 0.0, 14.0, 14.0], |op| {
+            op.view.background_color = 0xff00_00ff
+        }),
+    ]);
+    nodes
+}
+
+fn animated(tag: i32) -> AnimatedPropsFlat {
+    AnimatedPropsFlat {
+        tag,
+        opacity: 1.0,
+        has_opacity: false,
+        transform: [0.0; 16],
+        has_transform: false,
+        reset_transform: false,
+        background_color: 0,
+        has_background_color: false,
+        text_color: 0,
+        has_text_color: false,
+    }
+}
+
+/// The frame a spinner's native rotation is at on `step`.
+fn rotated(tag: i32, step: usize) -> AnimatedPropsFlat {
+    let (sin, cos) = (step as f32 * 0.3).sin_cos();
+    let mut transform = [0.0; 16];
+    [transform[0], transform[1], transform[4], transform[5]] = [cos, sin, -sin, cos];
+    [transform[10], transform[15]] = [1.0, 1.0];
+    AnimatedPropsFlat {
+        transform,
+        has_transform: true,
+        ..animated(tag)
+    }
+}
+
+#[gpui::test]
+fn an_animated_opacity_beside_a_scroll_view_keeps_its_scroll_layer(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view_beside_a_spinner(|_| Vec::new()));
+
+    let stats = scroll_while(cx, &store, |cx, step| {
+        let props = AnimatedPropsFlat {
+            opacity: 0.2 + (step % 6) as f32 / 10.0,
+            has_opacity: true,
+            ..animated(90)
+        };
+        apply_animated_props(&store, &props, cx);
+    });
+
+    assert_stayed_composited(&stats);
+}
+
+#[gpui::test]
+fn an_animated_rotation_beside_a_scroll_view_keeps_its_scroll_layer(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view_beside_a_spinner(|_| Vec::new()));
+
+    let stats = scroll_while(cx, &store, |cx, step| {
+        apply_animated_props(&store, &rotated(90, step), cx);
+    });
+
+    assert_stayed_composited(&stats);
+}
+
+#[gpui::test]
+fn a_commit_outside_a_scroll_view_keeps_its_scroll_layer(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view_beside_a_spinner(|_| Vec::new()));
+
+    let stats = scroll_while(cx, &store, |cx, step| {
+        let [mut update, _] = node(90, 1, 1, "View", [180.0, 80.0, 14.0, 14.0], |op| {
+            op.view.background_color = 0xff00_0000 + step as u32
+        });
+        update.kind = MountKind::Update;
+        let batch = MountBatch {
+            surface_id: APP_SURFACE_ID,
+            ops: vec![update],
+            ..Default::default()
+        };
+        crate::store::apply_mount_batch(&store, batch, cx);
+    });
+
+    assert_stayed_composited(&stats);
+}
+
+#[gpui::test]
+fn scrolling_leaves_the_scroll_indicator_configured_as_it_was(cx: &mut TestAppContext) {
+    let mut nodes = scroll_view(16.0, |_| Vec::new());
+    nodes[1][0].extension_props_json = format!(
+        r#"{{"contentWidth":200,"contentHeight":{},"scrollEventThrottle":16,"indicator":true}}"#,
+        ROWS as f32 * ROW_HEIGHT
+    );
+    let store = mount(cx, nodes);
+    let scroll_view = cx.read_entity(&store, |store, _| store.nodes[&2].clone());
+    let configured = |cx: &mut TestAppContext| {
+        cx.read_entity(&scroll_view, |node, cx| node.indicator_configurations(cx))
+            .expect("the scroll view has an indicator")
+    };
+    let shown = |cx: &mut TestAppContext| {
+        cx.read_entity(&scroll_view, |node, cx| node.scroll_indicator_shown(cx))
+    };
+    frame(cx, &store);
+    let before = configured(cx);
+    assert!(!shown(cx), "nothing has scrolled");
+
+    let stats = scroll_while(cx, &store, |_, _| {});
+
+    assert!(shown(cx), "the scroll shows the thumb");
+    assert_eq!(configured(cx), before, "{stats:?}");
+    assert_stayed_composited(&stats);
+}
+
+/// A module's component that asks the store a question while it draws, which
+/// makes its view depend on the store. Counts how often it is drawn.
+struct ReadsStoreWhileDrawing(Arc<AtomicUsize>);
+
+impl ComponentRenderer for ReadsStoreWhileDrawing {
+    fn render(&self, _: &ComponentNode, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        if let Some(handle) = store_handle(cx) {
+            handle.animations_enabled(cx);
+        }
+        None
+    }
+}
+
+#[gpui::test]
+fn an_animation_does_not_redraw_rows_that_read_the_store(cx: &mut TestAppContext) {
+    let drawn = Arc::new(AtomicUsize::new(0));
+    register_component_renderer(
+        "ReadsStoreWhileDrawing",
+        Arc::new(ReadsStoreWhileDrawing(drawn.clone())),
+    );
+    let rows = |row| {
+        vec![node(
+            row + 1,
+            row,
+            0,
+            "ReadsStoreWhileDrawing",
+            [0.0, 0.0, 40.0, 30.0],
+            |_| {},
+        )]
+    };
+
+    let store = mount(cx, scroll_view_beside_a_spinner(rows));
+    scroll_while(cx, &store, |_, _| {});
+    let drawn_when_nothing_animates = drawn.swap(0, Ordering::Relaxed);
+
+    let store = mount(cx, scroll_view_beside_a_spinner(rows));
+    let stats = scroll_while(cx, &store, |cx, step| {
+        apply_animated_props(&store, &rotated(90, step), cx);
+    });
+
+    assert_eq!(
+        drawn.load(Ordering::Relaxed),
+        drawn_when_nothing_animates,
+        "rows redrawn because the spinner beside them animated"
+    );
+    assert_stayed_composited(&stats);
 }

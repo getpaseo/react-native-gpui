@@ -2702,72 +2702,23 @@ pub fn run_with(mut config: DesktopAppConfig) {
                         .detach();
                     }
                     MainEvent::AnimatedProps(props) => {
-                        if props.has_opacity
-                            || props.has_transform
-                            || props.reset_transform
-                            || props.has_background_color
-                            || props.has_text_color
-                        {
-                            let mut target = None;
-                            store.update(cx, |store, _cx| {
-                                target = store.nodes.get(&props.tag).cloned();
-                            });
-                            if let Some(node) = target {
-                                crate::counters::bump(
-                                    crate::counters::Counter::AnimatedPropsApplied,
-                                );
-                                node.update(cx, |node, cx| {
-                                    if props.has_opacity {
-                                        node.set_animated_opacity(props.opacity);
-                                    }
-                                    if props.has_background_color {
-                                        node.set_animated_background_color(props.background_color);
-                                    }
-                                    if props.has_text_color {
-                                        node.set_animated_text_color(props.text_color);
-                                    }
-                                    if props.has_transform {
-                                        node.set_animated_transform(Some(props.transform));
-                                    } else if props.reset_transform {
-                                        node.set_animated_transform(None);
-                                    }
-                                    cx.notify();
-                                });
-                                if props.has_transform || props.reset_transform {
-                                    store.update(cx, |store, cx| {
-                                        store.refresh_inherited_subtree(props.tag, cx)
-                                    });
-                                }
-                            }
-                        }
+                        cx.update(|cx| crate::store::apply_animated_props(&store, &props, cx));
                     }
                     MainEvent::AnimatedActivity(active) => {
-                        let mut target = None;
-                        store.update(cx, |store, _cx| {
-                            target = Some((store.window, store.frame_hook.clone()));
-                        });
-                        if let Some((window, frame_hook)) = target {
-                            if let Err(error) =
-                                cx.update_window(window, move |_root, window, cx| {
-                                    frame_hook.set_animation_active(active, window, cx);
-                                })
-                            {
-                                log::debug!(
-                                    "[native-animated] failed to update GPUI window activity: {error}"
-                                );
-                            }
-                        } else if std::env::var_os("RN_GPUI_DEBUG_ANIMATION").is_some() {
-                            log::warn!("[native-animated] animation activity has no window");
+                        let (window, frame_hook) = store
+                            .read_with(cx, |store, _| (store.window, store.frame_hook.clone()));
+                        if let Err(error) = cx.update_window(window, move |_root, window, cx| {
+                            frame_hook.set_animation_active(active, window, cx);
+                        }) {
+                            log::debug!(
+                                "[native-animated] failed to update GPUI window activity: {error}"
+                            );
                         }
                     }
                     MainEvent::TextInputCommand { tag, focus } => {
-                        let target = {
-                            let mut target = None;
-                            store.update(cx, |store, _cx| {
-                                target = store.nodes.get(&tag).cloned().map(|node| (store.window, node));
-                            });
-                            target
-                        };
+                        let target = store.read_with(cx, |store, _| {
+                            store.nodes.get(&tag).cloned().map(|node| (store.window, node))
+                        });
                         if let Some((window_handle, node)) = target {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
                                 node.update(cx, |node, cx| {
@@ -2777,17 +2728,9 @@ pub fn run_with(mut config: DesktopAppConfig) {
                         }
                     }
                     MainEvent::AccessibilityFocus(tag) => {
-                        let target = {
-                            let mut target = None;
-                            store.update(cx, |store, _cx| {
-                                target = store
-                                    .nodes
-                                    .get(&tag)
-                                    .cloned()
-                                    .map(|node| (store.window, node));
-                            });
-                            target
-                        };
+                        let target = store.read_with(cx, |store, _| {
+                            store.nodes.get(&tag).cloned().map(|node| (store.window, node))
+                        });
                         if let Some((window_handle, node)) = target {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
                                 node.update(cx, |node, cx| {
@@ -2800,18 +2743,14 @@ pub fn run_with(mut config: DesktopAppConfig) {
                         let _ = cx.update(|cx| crate::builtins::native_root::apply_ops(cx, root, &payload));
                     }
                     MainEvent::HostCommand { tag, command, args } => {
-                        let target = {
-                            let mut target = None;
-                            store.update(cx, |store, _cx| {
-                                target = store.nodes.get(&tag).cloned().map(|node| {
-                                    let window = store
-                                        .window_for(node.read(_cx).surface_id)
-                                        .unwrap_or(store.window);
-                                    (window, node)
-                                });
-                            });
-                            target
-                        };
+                        let target = store.read_with(cx, |store, cx| {
+                            store.nodes.get(&tag).cloned().map(|node| {
+                                let window = store
+                                    .window_for(node.read(cx).surface_id)
+                                    .unwrap_or(store.window);
+                                (window, node)
+                            })
+                        });
                         if let Some((window_handle, node)) = target {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
                                 node.update(cx, |node, cx| {
@@ -2821,13 +2760,9 @@ pub fn run_with(mut config: DesktopAppConfig) {
                         }
                     }
                     MainEvent::BuiltinCommand { tag, component, name, args } => {
-                        let target = {
-                            let mut target = None;
-                            store.update(cx, |store, _cx| {
-                                target = store.nodes.get(&tag).cloned().map(|node| (store.window, node));
-                            });
-                            target
-                        };
+                        let target = store.read_with(cx, |store, _| {
+                            store.nodes.get(&tag).cloned().map(|node| (store.window, node))
+                        });
                         let handle = crate::extensions::StoreHandle::new(store.downgrade());
                         if let Some((window_handle, node)) = target {
                             let _ = cx.update_window(window_handle, move |_root, _window, cx| {
@@ -2844,13 +2779,9 @@ pub fn run_with(mut config: DesktopAppConfig) {
                         crate::wheel::done(id, prevented, cx);
                     }
                     MainEvent::TextInputClear(tag) => {
-                        let target = {
-                            let mut target = None;
-                            store.update(cx, |store, _cx| {
-                                target = store.nodes.get(&tag).cloned().map(|node| (store.window, node));
-                            });
-                            target
-                        };
+                        let target = store.read_with(cx, |store, _| {
+                            store.nodes.get(&tag).cloned().map(|node| (store.window, node))
+                        });
                         if let Some((window_handle, node)) = target {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
                                 node.update(cx, |node, cx| {
@@ -2865,13 +2796,9 @@ pub fn run_with(mut config: DesktopAppConfig) {
                         value,
                         selection,
                     } => {
-                        let target = {
-                            let mut target = None;
-                            store.update(cx, |store, _cx| {
-                                target = store.nodes.get(&tag).cloned().map(|node| (store.window, node));
-                            });
-                            target
-                        };
+                        let target = store.read_with(cx, |store, _| {
+                            store.nodes.get(&tag).cloned().map(|node| (store.window, node))
+                        });
                         if let Some((window_handle, node)) = target {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
                                 node.update(cx, |node, cx| {

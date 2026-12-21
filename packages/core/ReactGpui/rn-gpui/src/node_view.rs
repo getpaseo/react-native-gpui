@@ -3432,9 +3432,7 @@ fn schedule_frame_host_report_flush(
     window.defer(cx, move |_window, cx| {
         reports.release_flush();
         match crate::store::store_from(cx) {
-            Some(store) => {
-                store.update(cx, |store, cx| store.flush_host_reports(cx));
-            }
+            Some(store) => crate::store::flush_host_reports(&store, cx),
             None => {
                 let _ = reports.take();
             }
@@ -4675,11 +4673,13 @@ impl Render for RNNodeView {
                 {
                     let handle = self.parts_mut().handle.clone();
                     let programmatic = self.parts_mut().programmatic.clone();
+                    let actions = self.parts_mut().indicator_actions.clone();
                     self.parts_mut().indicator = Some(cx.new(|_| {
                         crate::scroll_indicator::ScrollIndicator::new(
                             handle,
                             horizontal,
                             programmatic,
+                            actions,
                         )
                     }));
                 }
@@ -4704,8 +4704,13 @@ impl Render for RNNodeView {
                             host.dispatch_event(bar_tag, &thumb, &payload);
                         }
                     });
-                    let spec = parts.scrollbar.clone();
-                    indicator.update(cx, |indicator, _| indicator.configure(spec, apply, emit));
+                    parts
+                        .indicator_actions
+                        .replace(Some(crate::scroll_indicator::Actions { apply, emit }));
+                    if !indicator.read(cx).is_configured_as(&parts.scrollbar) {
+                        let spec = parts.scrollbar.clone();
+                        indicator.update(cx, |indicator, _| indicator.configure(spec));
+                    }
                 }
                 element = element.children(self.parts_mut().indicator.clone());
             } else {
@@ -6426,11 +6431,15 @@ impl RNNodeView {
         }
         if !self.host_reports.is_empty() {
             if let Some(store) = crate::store::store_from(cx) {
-                cx.defer(move |cx| {
-                    store.update(cx, |store, cx| store.flush_host_reports(cx));
-                });
+                cx.defer(move |cx| crate::store::flush_host_reports(&store, cx));
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn indicator_configurations(&self, cx: &App) -> Option<usize> {
+        let indicator = self.scroll_parts.as_ref()?.indicator.as_ref()?;
+        Some(indicator.read(cx).configurations)
     }
 
     /// How this node scrolls its content, by name, if it scrolls.
@@ -6675,6 +6684,7 @@ struct ScrollParts {
     /// gpui-fast rebuilds every view that read an updated entity.
     position: Rc<Cell<Point<f32>>>,
     indicator: Option<Entity<crate::scroll_indicator::ScrollIndicator>>,
+    indicator_actions: crate::scroll_indicator::SharedActions,
     programmatic: Rc<Cell<bool>>,
     /// The settings of the `ScrollBar` inside this scroll view and the tag its
     /// events go out on, handed over by that node when it renders.
@@ -6697,6 +6707,7 @@ impl ScrollParts {
         Self {
             position: Rc::new(Cell::new(position)),
             indicator: None,
+            indicator_actions: Default::default(),
             programmatic: Rc::new(Cell::new(false)),
             scrollbar: crate::scroll_indicator::ScrollbarSpec::default(),
             scrollbar_tag: None,
