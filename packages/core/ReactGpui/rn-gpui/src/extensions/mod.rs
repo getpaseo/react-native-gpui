@@ -50,17 +50,21 @@ impl ComponentNode {
 /// node that went away meanwhile is simply skipped.
 #[derive(Clone)]
 pub struct NodeHandle {
-    node: gpui::WeakEntity<crate::node_view::RNNodeView>,
+    store: gpui::WeakEntity<crate::store::ViewStore>,
+    tag: i32,
 }
 
 impl NodeHandle {
-    pub(crate) fn new(node: gpui::WeakEntity<crate::node_view::RNNodeView>) -> Self {
-        Self { node }
+    pub(crate) fn new(store: gpui::WeakEntity<crate::store::ViewStore>, tag: i32) -> Self {
+        Self { store, tag }
     }
 
     /// Builds and paints the node again. Call it on the main thread.
     pub fn notify(&self, cx: &mut App) {
-        let _ = self.node.update(cx, |_, cx| cx.notify());
+        if let Some(store) = self.store.upgrade() {
+            let tree = store.read(cx).tree.clone();
+            crate::node_tree::notify_tag(&tree, self.tag, cx);
+        }
     }
 }
 
@@ -1082,15 +1086,17 @@ pub fn component_renderer(component_name: &str) -> Option<Arc<dyn ComponentRende
 
 /// Routes a Fabric command to the renderer registered for `component`.
 pub(crate) fn run_builtin_command(
-    node: &gpui::Entity<crate::node_view::RNNodeView>,
+    store: &gpui::Entity<crate::store::ViewStore>,
+    tag: i32,
     component: &str,
     name: &str,
     args: &Value,
     handle: &StoreHandle,
     cx: &mut App,
 ) {
+    let tree = store.read(cx).tree.clone();
     if component == "ScrollView" {
-        let handled = node.update(cx, |node, cx| node.scroll_command(name, args, cx));
+        let handled = crate::node_view::scroll_command_by_tag(&tree, tag, name, args, cx);
         if !handled {
             log::error!("[builtin-component] ScrollView has no command '{name}'");
         }
@@ -1099,10 +1105,17 @@ pub(crate) fn run_builtin_command(
     let Some(renderer) = component_renderer(component) else {
         return;
     };
-    let snapshot = node.read(cx).component_node_shallow();
+    let Some(snapshot) = tree
+        .borrow()
+        .nodes
+        .get(&tag)
+        .map(crate::node_view::RNNode::component_node_shallow)
+    else {
+        return;
+    };
     if renderer.command(&snapshot, name, args, handle, cx) {
         // The command changed what the component shows without a prop commit.
-        node.update(cx, |_, cx| cx.notify());
+        crate::node_tree::notify_tag(&tree, tag, cx);
     } else {
         log::error!("[builtin-component] {component} has no command '{name}'");
     }

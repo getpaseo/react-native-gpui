@@ -12,7 +12,7 @@
 //! nodes whose group is hovered or pressed are worked out here when the path
 //! changes, not looked up by name.
 
-use crate::node_view::RNNodeView;
+use crate::node_tree::{notify_tags, NodeTree};
 use crate::store::StoreGlobal;
 use gpui::App;
 use std::cell::RefCell;
@@ -133,14 +133,14 @@ fn update(kind: Kind, chain: &[i32], force: bool, cx: &mut App) {
     if unchanged && !force {
         return;
     }
+    let tree_rc = store.read(cx).tree.clone();
     let grouped = {
-        let store = store.read(cx);
-        store
-            .nodes
+        let tree = tree_rc.borrow();
+        tree.nodes
             .values()
-            .filter(|node| node.read(cx).pointer_style_group(kind).is_some())
-            .filter(|node| group_on_path(node, kind, chain, cx))
-            .map(|node| node.read(cx).tag)
+            .filter(|node| node.pointer_style_group(kind).is_some())
+            .filter(|node| group_on_path(&tree, node.tag, kind, chain))
+            .map(|node| node.tag)
             .collect()
     };
     let previous = STATE.with_borrow_mut(|state| {
@@ -152,22 +152,22 @@ fn update(kind: Kind, chain: &[i32], force: bool, cx: &mut App) {
             },
         )
     });
-    let nodes: Vec<_> = store
-        .read(cx)
-        .nodes
-        .values()
-        .filter(|node| node.read(cx).has_pointer_style(kind))
-        .cloned()
-        .collect();
-    for node in nodes {
-        let tag = node.read(cx).tag;
-        let in_track = |track: &Track| track.tags.contains(&tag) || track.grouped.contains(&tag);
-        let was = in_track(&previous);
-        let is = STATE.with_borrow(|state| in_track(state.track(kind)));
-        if was != is {
-            node.update(cx, |_: &mut RNNodeView, cx| cx.notify());
-        }
-    }
+    let dirty_tags: Vec<i32> = {
+        let tree = tree_rc.borrow();
+        tree.nodes
+            .values()
+            .filter(|node| node.has_pointer_style(kind))
+            .filter_map(|node| {
+                let tag = node.tag;
+                let in_track =
+                    |track: &Track| track.tags.contains(&tag) || track.grouped.contains(&tag);
+                let was = in_track(&previous);
+                let is = STATE.with_borrow(|state| in_track(state.track(kind)));
+                (was != is).then_some(tag)
+            })
+            .collect()
+    };
+    notify_tags(&tree_rc, dirty_tags, cx);
     refresh_text_colors(cx);
 }
 
@@ -178,64 +178,68 @@ pub(crate) fn refresh_text_colors(cx: &mut App) {
     let Some(store) = cx.try_global::<StoreGlobal>().map(|store| store.0.clone()) else {
         return;
     };
-    let changed: Vec<_> = store
-        .read(cx)
-        .nodes
-        .values()
-        .filter(|node| {
-            let node = node.read(cx);
-            node.has_text_color_style() && node.own_text_color() != node.own_state_color()
-        })
-        .cloned()
-        .collect();
-    for node in changed {
-        let parent = node
-            .read(cx)
-            .parent
-            .as_ref()
-            .and_then(|parent| parent.upgrade())
-            .and_then(|parent| parent.read(cx).state_text_color());
-        propagate_text_color(&node, parent, cx);
-    }
-}
-
-fn propagate_text_color(node: &gpui::Entity<RNNodeView>, inherited: Option<u32>, cx: &mut App) {
-    let own = node.read(cx).own_text_color();
-    let mut changed = false;
-    let mut children = Vec::new();
-    node.update(cx, |node: &mut RNNodeView, cx| {
-        changed = node.set_state_text_color(own, inherited);
-        if changed {
-            cx.notify();
-        }
-        children = node
-            .children
-            .iter()
-            .map(|(_, child)| child.clone())
+    let tree_rc = store.read(cx).tree.clone();
+    let mut dirty = Vec::new();
+    {
+        let mut tree = tree_rc.borrow_mut();
+        let changed: Vec<i32> = tree
+            .nodes
+            .values()
+            .filter(|node| {
+                node.has_text_color_style() && node.own_text_color() != node.own_state_color()
+            })
+            .map(|node| node.tag)
             .collect();
-    });
-    let effective = node.read(cx).state_text_color();
+        for tag in changed {
+            let parent_color = tree
+                .nodes
+                .get(&tag)
+                .and_then(|node| node.parent)
+                .and_then(|p| tree.nodes.get(&p))
+                .and_then(|parent| parent.state_text_color());
+            propagate_text_color(&mut tree, tag, parent_color, &mut dirty);
+        }
+    }
+    notify_tags(&tree_rc, dirty, cx);
+}
+
+fn propagate_text_color(
+    tree: &mut NodeTree,
+    tag: i32,
+    inherited: Option<u32>,
+    dirty: &mut Vec<i32>,
+) {
+    let Some((effective, children)) = tree.nodes.get_mut(&tag).map(|node| {
+        let own = node.own_text_color();
+        if node.set_state_text_color(own, inherited) {
+            dirty.push(tag);
+        }
+        (node.state_text_color(), node.children.clone())
+    }) else {
+        return;
+    };
     for child in children {
-        propagate_text_color(&child, effective, cx);
+        propagate_text_color(tree, child, effective, dirty);
     }
 }
 
-/// Whether the nearest ancestor of `node` that names its group is on `chain`.
-fn group_on_path(node: &gpui::Entity<RNNodeView>, kind: Kind, chain: &[i32], cx: &App) -> bool {
-    let Some(group) = node.read(cx).pointer_style_group(kind) else {
+/// Whether the nearest ancestor of `tag` that names its group is on `chain`.
+fn group_on_path(tree: &NodeTree, tag: i32, kind: Kind, chain: &[i32]) -> bool {
+    let Some(node) = tree.nodes.get(&tag) else {
         return false;
     };
-    let mut ancestor = node
-        .read(cx)
-        .parent
-        .as_ref()
-        .and_then(|parent| parent.upgrade());
-    while let Some(entity) = ancestor {
-        let entity = entity.read(cx);
+    let Some(group) = node.pointer_style_group(kind) else {
+        return false;
+    };
+    let mut ancestor = node.parent;
+    while let Some(p) = ancestor {
+        let Some(entity) = tree.nodes.get(&p) else {
+            break;
+        };
         if entity.group_name().as_ref() == Some(&group) {
             return chain.contains(&entity.tag);
         }
-        ancestor = entity.parent.as_ref().and_then(|parent| parent.upgrade());
+        ancestor = entity.parent;
     }
     false
 }

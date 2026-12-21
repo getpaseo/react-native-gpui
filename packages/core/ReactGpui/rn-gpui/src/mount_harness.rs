@@ -70,13 +70,14 @@ pub(crate) fn store_with_root(cx: &mut TestAppContext) -> gpui::Entity<ViewStore
     let root = window.root(cx).expect("surface root exists");
     let host = Host::test_stub();
     let frame_hook = FrameHook::new(host.clone());
-    let store = cx.new(|_| {
+    let store = cx.new(|cx| {
         ViewStore::new(
             host,
             window,
             frame_hook,
             overlay_host,
             LayoutEventOwner::ShadowTree,
+            cx,
         )
     });
     cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));

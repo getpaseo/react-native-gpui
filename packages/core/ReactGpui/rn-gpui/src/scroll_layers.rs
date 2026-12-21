@@ -16,12 +16,11 @@ pub(crate) enum ScrollStrategy {
 }
 
 /// Which strategy a scrolling node must use.
-pub(crate) fn scroll_strategy(contains_native_surface: bool) -> ScrollStrategy {
-    if contains_native_surface {
-        ScrollStrategy::ManualOffset
-    } else {
-        ScrollStrategy::GpuiLayer
-    }
+///
+/// React Native `ScrollView`s unify onto direct Yoga-culled offset rendering
+/// inside coarse `RNBoundaryView` boundaries (no `GpuiLayer` tile cache).
+pub(crate) fn scroll_strategy(_contains_native_surface: bool) -> ScrollStrategy {
+    ScrollStrategy::ManualOffset
 }
 
 #[cfg(test)]
@@ -298,9 +297,9 @@ mod tests {
     }
 
     #[test]
-    fn a_native_surface_opts_a_scroll_container_out_of_the_composite_path() {
+    fn scroll_containers_unify_on_direct_manual_offset_rendering() {
         assert_eq!(scroll_strategy(true), ScrollStrategy::ManualOffset);
-        assert_eq!(scroll_strategy(false), ScrollStrategy::GpuiLayer);
+        assert_eq!(scroll_strategy(false), ScrollStrategy::ManualOffset);
     }
 
     /// `AnyElement` is what a scroll container's content is built from, so the

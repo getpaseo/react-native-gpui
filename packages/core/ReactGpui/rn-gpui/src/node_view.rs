@@ -1,33 +1,110 @@
-//! One GPUI view per Fabric node. No flex property is ever set: every frame
-//! comes from RN's Yoga pass.
+//! Plain Fabric node data (`RNNode`), inherited layout/accessibility metadata,
+//! pointer handlers, and unified direct-offset `DirectScroller`.
 
-use crate::pointer_area::{Node, PointerArea, PointerHandlers};
+use crate::boundary_view::RNBoundaryView;
+use crate::node_tree::{notify_tag, FocusRegistry, NodeTree, SubtreeFlags};
+use crate::pointer_area::{Node, PointerHandlers};
 use crate::style;
 use crate::view_props::ViewProps;
 use gpui::{
-    div, point, prelude::*, px, AnyElement, App, Context, Display, Entity, Fill, FocusHandle,
-    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Position, Refineable, Role, Subscription, Task, WeakEntity,
-    WeakFocusHandle, Window,
+    div, point, prelude::*, px, AnyElement, App, Entity, FocusHandle, IntoElement, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, Subscription, WeakEntity, Window,
 };
 use rn_gpui_sys::ffi::{MountOp, ParagraphFlat, RectF};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 #[cfg(all(target_os = "macos", feature = "visual-capture"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "test-driver")]
-use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 static ACCESSIBILITY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACCESSIBILITY_ACTIVE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_A11Y_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct ForceA11yActiveGuard(bool);
+
+#[cfg(test)]
+impl ForceA11yActiveGuard {
+    pub(crate) fn enable() -> Self {
+        let prev = FORCE_A11Y_ACTIVE.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceA11yActiveGuard {
+    fn drop(&mut self) {
+        FORCE_A11Y_ACTIVE.with(|flag| flag.set(self.0));
+    }
+}
+
+pub(crate) fn is_a11y_active(window: &Window) -> bool {
+    #[cfg(test)]
+    if FORCE_A11Y_ACTIVE.with(Cell::get) {
+        return true;
+    }
+    window.is_a11y_active()
+}
+
 #[no_mangle]
 pub extern "C" fn rn_gpui_accessibility_active() -> bool {
     ACCESSIBILITY_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn sync_accessibility_active(
+    accessibility_active: bool,
+    host: &crate::host::Host,
+    window: &mut Window,
+) {
+    let was_initialized = ACCESSIBILITY_ACTIVE_INITIALIZED.swap(true, Ordering::Relaxed);
+    let previous_accessibility_active =
+        ACCESSIBILITY_ACTIVE.swap(accessibility_active, Ordering::Relaxed);
+    if cfg!(not(target_os = "macos"))
+        && was_initialized
+        && previous_accessibility_active != accessibility_active
+    {
+        host.emit_device_event_bool("screenReaderChanged", accessibility_active);
+    }
+    if std::env::var_os("RN_GPUI_DEBUG_A11Y_TREE").is_some()
+        && !A11Y_TREE_DUMP_COMPLETE.load(Ordering::Relaxed)
+        && A11Y_TREE_DUMP_SCHEDULED
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        window.on_next_frame(|window, _cx| {
+            #[cfg(all(target_os = "macos", feature = "visual-capture"))]
+            let attempts = A11Y_TREE_DUMP_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            if let Some(tree) = window.debug_a11y_tree_json() {
+                log::info!("[a11y-tree] {tree}");
+                A11Y_TREE_DUMP_COMPLETE.store(true, Ordering::Relaxed);
+            } else {
+                #[cfg(all(target_os = "macos", feature = "visual-capture"))]
+                {
+                    if attempts >= 10 {
+                        log::error!("[a11y-tree] provider did not activate after 10 frames");
+                        A11Y_TREE_DUMP_COMPLETE.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    crate::native_view::activate_accessibility_probe(window);
+                    A11Y_TREE_DUMP_SCHEDULED.store(false, Ordering::Relaxed);
+                    window.refresh();
+                }
+                #[cfg(not(all(target_os = "macos", feature = "visual-capture")))]
+                {
+                    log::info!("[a11y-tree] unavailable (no active AccessKit client)");
+                    A11Y_TREE_DUMP_COMPLETE.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+    }
 }
 
 fn debug_render_counts_enabled() -> bool {
@@ -43,18 +120,12 @@ fn elapsed_since_first_render_ms() -> u128 {
         .as_millis()
 }
 
-pub struct RNNodeView {
+pub struct RNNode {
     pub tag: i32,
-    render_count: u64,
+    pub(crate) render_count: u64,
     /// Whether the pointer was over this node at the last hover sample.
-    ///
-    /// Kept here rather than in the mouse listener because GPUI clears
-    /// `mouse_listeners` on every frame: a listener-local flag would reset at each
-    /// paint, so a component would be told it was entered repeatedly and never
-    /// told the pointer left.
-    hovered: bool,
-    /// The pointer listeners built for this node and what they were built
-    /// from. See [`RNNodeView::pointer_handlers`].
+    pub(crate) hovered: bool,
+    /// The pointer listeners built for this node and what they were built from.
     pointer_handlers: Option<(PointerHandlersKey, Rc<PointerHandlers>)>,
     pub surface_id: i32,
     pub component: gpui::SharedString,
@@ -68,8 +139,7 @@ pub struct RNNodeView {
     /// Whether this node's contribution has been added to its ancestors.
     pub(crate) native_surface_counted: bool,
     /// How many nodes in this subtree are painted as a group of their own
-    /// (see `forms_effect_group`), this node included. A scroll container
-    /// holding one does not cache its content as a layer.
+    /// (see `forms_effect_group`), this node included.
     pub(crate) effect_group_descendants: u32,
     /// Whether this node counts itself in `effect_group_descendants`.
     forms_effect_group: bool,
@@ -81,45 +151,42 @@ pub struct RNNodeView {
     pub(crate) slot_shift: Option<Rc<Cell<Point<f32>>>>,
     /// The composition surface hosting the OS view of a `nativeSurface`
     /// component, created when the node is first painted.
-    native_surface: Option<std::rc::Rc<crate::native_surface::NativeSurface>>,
+    pub(crate) native_surface: Option<std::rc::Rc<crate::native_surface::NativeSurface>>,
     /// The host component rendering this node, when its op carried a registry
-    /// index. Created on the main thread when the node is mounted, and the only
-    /// thing about the component this node ever looks up: from here on it is a
-    /// vtable call, never a name lookup.
-    host_component: Option<Box<dyn crate::host_component::HostObject>>,
-    /// The registry index the host component was created from, for the
-    /// declaration (container, native surface) the node needs while rendering.
-    host_index: i32,
+    /// index.
+    pub(crate) host_component: Option<Box<dyn crate::host_component::HostObject>>,
+    /// The registry index the host component was created from.
+    pub(crate) host_index: i32,
     /// Whether the host component is a container: core paints its React children
     /// between its chrome and its overlay.
-    host_container: bool,
+    pub(crate) host_container: bool,
     /// Whether the first child masks the others (`maskChildren`).
-    mask_children: bool,
-    /// The intrinsic size this node's host component last reported. Exposed to
-    /// the test driver and to diagnostics; Yoga has the authoritative copy, in
-    /// the shadow node's state.
+    pub(crate) mask_children: bool,
+    /// The intrinsic size this node's host component last reported.
     intrinsic_size: Option<(f32, f32)>,
-    /// The store's report queue, shared by every node. A method's context writes
-    /// here; the store is the one place that applies what is written.
+    /// The store's report queue, shared by every node.
     host_reports: crate::store::HostReportQueue,
-    /// Where this node's surface is in its window. Zero for a window's own root
-    /// surface; a `ReactSurface` placed by GPUI writes its box here.
+    /// Where this node's surface is in its window.
     surface_origin: crate::surface::SurfaceOrigin,
     pub frame: RectF,
-    pub(crate) parent_tag_cache: std::rc::Rc<std::cell::Cell<Option<i32>>>,
+    /// Bottom-up visual and hit-test bounding box of this node's subtree in
+    /// local coordinates (origin at this node's own top-left).
+    pub(crate) subtree_bounds: RectF,
+    /// Bottom-up flags marking subtrees that must not be culled.
+    pub(crate) subtree_flags: SubtreeFlags,
     pub view: ViewProps,
-    animated_transform: Option<Box<[f32; 16]>>,
-    animated_background_color: Option<u32>,
+    pub(crate) animated_transform: Option<Box<[f32; 16]>>,
+    pub(crate) animated_background_color: Option<u32>,
     gradient_cache: Option<Box<GradientCache>>,
-    animated_text_color: Option<u32>,
-    animated_opacity: bool,
-    focused: Cell<bool>,
-    focus_visible: Cell<bool>,
+    pub(crate) animated_text_color: Option<u32>,
+    pub(crate) animated_opacity: bool,
+    pub(crate) focused: Cell<bool>,
+    pub(crate) focus_visible: Cell<bool>,
     /// The text color a state style gives this node's text: its own, or the
     /// nearest ancestor's.
-    state_text_color: Option<u32>,
+    pub(crate) state_text_color: Option<u32>,
     own_state_color: Option<u32>,
-    state_styles: Option<Rc<style::StateStyles>>,
+    pub(crate) state_styles: Option<Rc<style::StateStyles>>,
     pub paragraph: Option<ParagraphFlat>,
     /// A `TextInput`'s own state; other nodes have none.
     text_input: Option<Box<crate::builtins::textinput::input::TextInputState>>,
@@ -128,20 +195,19 @@ pub struct RNNodeView {
     pub(crate) prepared_paragraph: Option<crate::text::PreparedParagraph>,
     pub(crate) text_selection: std::ops::Range<usize>,
     pub(crate) text_selection_anchor: Option<usize>,
-    pub(crate) caret_blink_task: Task<()>,
     pub(crate) transition: Option<(crate::extensions::Transition, Instant)>,
     pub(crate) transition_forward: bool,
-    transition_progress_sent: Option<(Instant, f32)>,
-    transition_end_refreshed: Option<Instant>,
+    pub(crate) transition_progress_sent: Option<(Instant, f32)>,
+    pub(crate) transition_end_refreshed: Option<Instant>,
     pub(crate) scroll: Option<Box<crate::extensions::ScrollSpec>>,
     /// The state of a scroll view, which other nodes go without.
-    scroll_parts: Option<Box<ScrollParts>>,
+    pub(crate) scroll_parts: Option<Box<ScrollParts>>,
     /// The mode `onModeChange` last reported, for a `VirtualView`.
     pub(crate) virtual_view_mode: Cell<Option<i32>>,
     pub focusable: bool,
     pub(crate) pending_text_input_focus: Option<bool>,
-    pub children: Vec<(i32, Entity<RNNodeView>)>,
-    pub parent: Option<WeakEntity<RNNodeView>>,
+    pub children: Vec<i32>,
+    pub parent: Option<i32>,
     pub(crate) renderer_frame: Option<RectF>,
     pub(crate) renderer_decoration: Option<crate::extensions::Decoration>,
     pub(crate) inherited: Inherited,
@@ -174,13 +240,9 @@ pub(crate) enum ComponentHook {
 
 /// Runs a component renderer's mouse hook for one event and returns whether the
 /// component holds the pointer afterwards (`capture_pointer`).
-///
-/// The node and the renderer are resolved here rather than captured, because a
-/// component can be re-rendered between the event and the hook: a captured
-/// `ComponentNode` would describe the tree as it was when the listener was built.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_component_hook(
-    node: &gpui::WeakEntity<RNNodeView>,
+    tag: i32,
     captured: &crate::extensions::ComponentNode,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
@@ -191,14 +253,23 @@ pub(crate) fn run_component_hook(
     hook: ComponentHook,
 ) -> bool {
     let holds_pointer = matches!(hook, ComponentHook::Drag { captured: true, .. });
-    let Some(node) = node.upgrade() else {
+    let Some(store) = crate::store::store_from(cx) else {
         return holds_pointer;
     };
-    let component = node.read(cx).component.clone();
-    let Some(renderer) = crate::extensions::component_renderer(&component) else {
+    let resolved = {
+        let tree = store.read(cx).tree.borrow();
+        tree.nodes.get(&tag).and_then(|node| {
+            let renderer = crate::extensions::component_renderer(&node.component)?;
+            let local = node.window_to_local(position);
+            let fresh = tree
+                .renderer_node(tag, &*renderer)
+                .unwrap_or_else(|| captured.clone());
+            Some((renderer, local, fresh))
+        })
+    };
+    let Some((renderer, local, fresh_node)) = resolved else {
         return holds_pointer;
     };
-    let local = node.read(cx).window_to_local(position, cx);
     let event = crate::extensions::input::MouseEvent {
         position,
         local,
@@ -208,16 +279,16 @@ pub(crate) fn run_component_hook(
         modifiers: modifier_state(modifiers),
     };
     let mut context = crate::extensions::input::InputContext {
-        node: captured,
+        node: &fresh_node,
         window,
         cx,
         captured: holds_pointer,
     };
     let propagation = match hook {
-        ComponentHook::Down => renderer.on_mouse_down(captured, &event, &mut context),
-        ComponentHook::Up => renderer.on_mouse_up(captured, &event, &mut context),
+        ComponentHook::Down => renderer.on_mouse_down(&fresh_node, &event, &mut context),
+        ComponentHook::Up => renderer.on_mouse_up(&fresh_node, &event, &mut context),
         ComponentHook::Drag { phase, .. } => {
-            renderer.on_drag(captured, phase, &event, &mut context)
+            renderer.on_drag(&fresh_node, phase, &event, &mut context)
         }
     };
     let captured = context.captured;
@@ -229,29 +300,27 @@ pub(crate) fn run_component_hook(
 
 /// Handles a right press: reports the pointer event, then opens the nearest
 /// context menu.
-///
-/// One press, one node. The pointer event goes to the innermost target so RN
-/// bubbles it through the JS tree; the menu goes to the nearest ancestor-or-self
-/// that owns one, found by an explicit walk rather than by GPUI's bubbling. That
-/// walk is what lets a `Text` inside an `onContextMenu` view still open the
-/// parent's menu.
 fn dispatch_right_press(
-    node: &gpui::WeakEntity<RNNodeView>,
+    tag: &Node,
     event: &MouseDownEvent,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
-    let Some(entity) = node.upgrade() else {
+    let tag = *tag;
+    let Some(store) = crate::store::store_from(cx) else {
         return;
     };
-    let (owner, target) = {
-        let this = entity.read(cx);
+    let (owner, target, in_ext) = {
+        let tree = store.read(cx).tree.borrow();
+        if !tree.nodes.contains_key(&tag) {
+            return;
+        }
         (
-            crate::events::context_menu_owner(cx, this),
-            crate::events::target(cx, this),
+            crate::events::context_menu_owner(&tree, tag),
+            crate::events::target(&tree, tag),
+            inside_extension_component(&tree, tag),
         )
     };
-    // `pointerEvents` leaves the press to what is behind this node.
     if owner.is_none() && target.is_none() {
         return;
     }
@@ -280,8 +349,8 @@ fn dispatch_right_press(
     .is_some()
     {
         let shown =
-            crate::builtins::textinput::input::show_text_menu(&entity, event.position, window, cx)
-                || crate::builtins::text_select::show_menu(&entity, event.position, window, cx);
+            crate::builtins::textinput::input::show_text_menu(tag, event.position, window, cx)
+                || crate::builtins::text_select::show_menu(tag, event.position, window, cx);
         if shown {
             cx.stop_propagation();
             return;
@@ -289,7 +358,6 @@ fn dispatch_right_press(
         if let Some(owner) = owner {
             open_context_menu(
                 owner,
-                &entity,
                 event.position,
                 crate::events::Button::Right,
                 modifiers,
@@ -298,9 +366,7 @@ fn dispatch_right_press(
             );
         }
     }
-    if !claimed && inside_extension_component(&entity, cx) {
-        // Nothing in the React tree claims the press, so the extension
-        // component around this node may handle it natively.
+    if !claimed && in_ext {
         return;
     }
     cx.stop_propagation();
@@ -311,8 +377,6 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether an enclosing node already dispatched this press. One press reaches
-/// every node it bubbles through within a few microseconds.
 fn right_press_seen(event: &MouseDownEvent) -> bool {
     let now = std::time::Instant::now();
     LAST_RIGHT_PRESS.with(|last| {
@@ -327,78 +391,91 @@ fn right_press_seen(event: &MouseDownEvent) -> bool {
     })
 }
 
-fn inside_extension_component(entity: &gpui::Entity<RNNodeView>, cx: &gpui::App) -> bool {
-    let mut parent = entity.read(cx).parent.clone();
-    while let Some(node) = parent.and_then(|weak| weak.upgrade()) {
-        let node = node.read(cx);
+fn inside_extension_component(tree: &NodeTree, tag: i32) -> bool {
+    let mut parent = tree.nodes.get(&tag).and_then(|node| node.parent);
+    while let Some(parent_tag) = parent {
+        let Some(node) = tree.nodes.get(&parent_tag) else {
+            break;
+        };
         if node.host_index >= 0 || crate::extensions::component_renderer(&node.component).is_some()
         {
             return true;
         }
-        parent = node.parent.clone();
+        parent = node.parent;
     }
     false
 }
 
-/// Opens the menu a press on `hit` asks for, starting at `owner`, the nearest
-/// node that asked for one.
-///
-/// A component that asked owns the press and renders its own menu; a `View` with
-/// the prop dispatches to JS. The hook has to be preferred, or a
-/// `ContextMenuView` would both open natively and tell JS about a press it
-/// already handled. A hook that returns `Continue` passes the menu on: to the
-/// node's own `onContextMenu`, or else to the next owner outwards.
+/// Opens the menu a press asks for, starting at `owner`, the nearest node that
+/// asked for one.
 fn open_context_menu(
     owner: crate::events::ContextMenuOwner,
-    hit: &gpui::Entity<RNNodeView>,
     position: gpui::Point<gpui::Pixels>,
     button: crate::events::Button,
     modifiers: crate::events::ModifierState,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
+    let Some(store) = crate::store::store_from(cx) else {
+        return;
+    };
     let mut next = Some(owner);
     while let Some(owner) = next {
-        // The owner is the hit node itself when it carries no entity of its own.
-        let node = match owner.entity {
-            Some(owner) => owner.upgrade(),
-            None => Some(hit.clone()),
-        };
-        let Some(node) = node else {
-            return;
-        };
-        if component_takes_context_menu(&node, position, modifiers, window, cx) {
+        if component_takes_context_menu(&store, owner.tag, position, modifiers, window, cx) {
             return;
         }
-        if node.read(cx).view.on_context_menu {
+        let (has_on_context_menu, above) = {
+            let tree = store.read(cx).tree.borrow();
+            let Some(node) = tree.nodes.get(&owner.tag) else {
+                return;
+            };
+            (
+                node.view.on_context_menu,
+                crate::events::context_menu_owner_above(&tree, owner.tag),
+            )
+        };
+        if has_on_context_menu {
             dispatch_context_menu(owner.tag, position, button, modifiers, "mouse", window, cx);
             return;
         }
-        next = crate::events::context_menu_owner_above(cx, node.read(cx));
+        next = above;
     }
 }
 
 /// Runs the node's `on_context_menu` hook if it is a component that asked for
 /// context menus, and returns whether the hook stopped the press there.
 fn component_takes_context_menu(
-    node: &gpui::Entity<RNNodeView>,
+    store: &Entity<crate::store::ViewStore>,
+    tag: i32,
     position: gpui::Point<gpui::Pixels>,
     modifiers: crate::events::ModifierState,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) -> bool {
-    let component = node.read(cx).component.clone();
-    let Some(renderer) = crate::extensions::component_renderer(&component) else {
+    let prepared = {
+        let tree = store.read(cx).tree.borrow();
+        let Some(node) = tree.nodes.get(&tag) else {
+            return false;
+        };
+        let Some(renderer) = crate::extensions::component_renderer(&node.component) else {
+            return false;
+        };
+        let Some(component_node) = tree.renderer_node(tag, &*renderer) else {
+            return false;
+        };
+        if !renderer.input(&component_node).context_menu {
+            return false;
+        }
+        let local = node.window_to_local(position);
+        Some((renderer, component_node, local))
+    };
+    let Some((renderer, component_node, local)) = prepared else {
         return false;
     };
-    let component_node = node.read(cx).renderer_node(&*renderer, cx);
-    if !renderer.input(&component_node).context_menu {
-        return false;
-    }
     let trigger = crate::extensions::input::ContextMenuTrigger {
         source: crate::events::ContextMenuTriggerSource::Mouse,
         position,
-        local: node.read(cx).window_to_local(position, cx),
+        local,
         button: crate::events::Button::Right,
         modifiers,
     };
@@ -412,14 +489,8 @@ fn component_takes_context_menu(
         == crate::extensions::input::Propagation::Stop
 }
 
-/// Sends the DOM pointer events for one non-primary button press.
-///
-/// Shared by the middle and right listeners so the two cannot diverge; the
-/// button's mask is the only thing that differs.
-/// Opens the context menu a Ctrl + left press asks for, as a right press would,
-/// returning whether it did (and stopped the press there).
 fn ctrl_click_context_menu(
-    node: &WeakEntity<RNNodeView>,
+    tag: &Node,
     event: &MouseDownEvent,
     os_owns_press: bool,
     window: &mut Window,
@@ -438,19 +509,18 @@ fn ctrl_click_context_menu(
     {
         return false;
     }
-    let Some(entity) = node.upgrade() else {
+    let Some(store) = crate::store::store_from(cx) else {
         return false;
     };
     let owner = {
-        let this = entity.read(cx);
-        crate::events::context_menu_owner(cx, this)
+        let tree = store.read(cx).tree.borrow();
+        crate::events::context_menu_owner(&tree, *tag)
     };
     let Some(owner) = owner else {
         return false;
     };
     open_context_menu(
         owner,
-        &entity,
         event.position,
         crate::events::Button::Left,
         modifiers,
@@ -462,18 +532,18 @@ fn ctrl_click_context_menu(
 }
 
 fn dispatch_pointer_button(
-    node: &gpui::WeakEntity<RNNodeView>,
+    tag: &Node,
     event: &MouseDownEvent,
     button: crate::events::Button,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
-    let Some(node) = node.upgrade() else {
+    let Some(store) = crate::store::store_from(cx) else {
         return;
     };
     let target = {
-        let this = node.read(cx);
-        crate::events::target(cx, this)
+        let tree = store.read(cx).tree.borrow();
+        crate::events::target(&tree, *tag)
     };
     let Some(target) = target else {
         return;
@@ -492,15 +562,12 @@ fn dispatch_pointer_button(
 }
 
 fn dispatch_pointer_release(
-    node: &gpui::WeakEntity<RNNodeView>,
+    tag: &Node,
     event: &MouseUpEvent,
     button: crate::events::Button,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
-    let Some(node) = node.upgrade() else {
-        return;
-    };
     let Some(store) = crate::store::store_from(cx) else {
         return;
     };
@@ -510,8 +577,8 @@ fn dispatch_pointer_release(
         return;
     }
     let target = pressed.or_else(|| {
-        let this = node.read(cx);
-        crate::events::target(cx, this)
+        let tree = store.read(cx).tree.borrow();
+        crate::events::target(&tree, *tag)
     });
     let Some(target) = target else {
         return;
@@ -529,12 +596,6 @@ fn dispatch_pointer_release(
     cx.stop_propagation();
 }
 
-/// Dispatches `topContextMenu` for a press, once `events` says it is a trigger.
-///
-/// `is_left` distinguishes the Ctrl + click case from the right click so the same
-/// listener body serves both; the trigger rule itself is in
-/// `events::mouse_context_menu_trigger`, so this and the extension hooks cannot
-/// disagree.
 fn dispatch_context_menu(
     tag: i32,
     position: gpui::Point<gpui::Pixels>,
@@ -546,9 +607,6 @@ fn dispatch_context_menu(
 ) {
     let x = f32::from(position.x);
     let y = f32::from(position.y);
-    // The window is resolved from the window the press arrived in, not from the
-    // pressed node's surface id: the owner may be several levels up and its
-    // surface is the same one either way.
     let window_id = crate::desktop::windows::window_key_for_handle(cx, window.window_handle())
         .unwrap_or(crate::desktop::windows::MAIN_WINDOW_KEY);
     if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
@@ -586,15 +644,393 @@ fn renders_native_surface_for_op(op: &MountOp) -> bool {
 static NO_TEXT_INPUT: crate::builtins::textinput::input::TextInputState =
     crate::builtins::textinput::input::TextInputState::EMPTY;
 
-/// The op's paragraph without the handle of its prepared layout, which the node
-/// takes.
 fn paragraph_of(op: &MountOp) -> ParagraphFlat {
     let mut paragraph = op.paragraph.clone();
     paragraph.prepared = 0;
     paragraph
 }
 
-impl RNNodeView {
+/// `ref.focus()` and `ref.blur()` on a text input or a focusable view.
+pub(crate) fn apply_text_input_focus_command_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    _focus_registry: &WeakEntity<FocusRegistry>,
+    tag: i32,
+    focus: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let handle = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(node) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        if node.component != "TextInput" && !node.takes_focus() {
+            return;
+        }
+        match node.focus_handle.clone() {
+            Some(handle) => Some(handle),
+            None => {
+                node.pending_text_input_focus = Some(focus);
+                None
+            }
+        }
+    };
+    let Some(handle) = handle else {
+        notify_tag(tree, tag, cx);
+        return;
+    };
+    if focus {
+        handle.focus(window, cx);
+    } else if handle.is_focused(window) {
+        window.blur(cx);
+    }
+}
+
+pub(crate) fn focus_for_accessibility_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    _focus_registry: &WeakEntity<FocusRegistry>,
+    tag: i32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let handle = tree
+        .borrow()
+        .nodes
+        .get(&tag)
+        .and_then(|node| node.focus_handle.clone());
+    if let Some(handle) = handle {
+        handle.focus(window, cx);
+        log::info!("[accessibility] focused tag {} from native request", tag);
+    } else {
+        log::warn!(
+            "[accessibility] cannot focus tag {} because it has no focus handle",
+            tag
+        );
+    }
+}
+
+/// Runs a Fabric command on a node's host component without holding any
+/// `NodeTree` borrow across the external callback.
+pub(crate) fn dispatch_host_command_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    command: u32,
+    args: &[crate::host_component::HostArg],
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    let taken = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(node) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        let Some(component) = node.host_component.take() else {
+            log::debug!("[host-component] command {command} for tag {tag} with no component");
+            return;
+        };
+        (component, node.surface_id, node.host_reports.clone())
+    };
+    let (mut component, surface_id, host_reports) = taken;
+    let handle = crate::store::store_from(cx)
+        .map(|store| crate::extensions::StoreHandle::new(store.downgrade()));
+    let host_cx = match handle {
+        Some(handle) => crate::host_component::HostContext::queued_with_handle(
+            tag,
+            host_reports.clone(),
+            handle,
+        )
+        .on_surface(surface_id),
+        None => crate::host_component::HostContext::queued(tag, host_reports.clone())
+            .on_surface(surface_id),
+    };
+    {
+        let (host_cx, _scope) = host_cx.enter(&mut *cx);
+        let (host_cx, _window_scope) = match window {
+            Some(window) => {
+                let (host_cx, scope) = host_cx.enter_window(window);
+                (host_cx, Some(scope))
+            }
+            None => (host_cx, None),
+        };
+        component.command(command, args, host_cx);
+    }
+    if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
+        if node.host_component.is_none() {
+            node.host_component = Some(component);
+        }
+    }
+    if !host_reports.is_empty() {
+        if let Some(store) = crate::store::store_from(cx) {
+            cx.defer(move |cx| crate::store::flush_host_reports(&store, cx));
+        }
+    }
+}
+
+/// Runs `scrollTo`, `scrollToEnd` and `flashScrollIndicators`.
+pub(crate) fn scroll_command_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    name: &str,
+    args: &serde_json::Value,
+    cx: &mut App,
+) -> bool {
+    enum Action {
+        Flash(Option<Entity<crate::scroll_indicator::ScrollIndicator>>),
+        ScrollTo(Point<f32>, bool),
+    }
+
+    let action = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(node) = tree_mut.nodes.get_mut(&tag) else {
+            return false;
+        };
+        let Some(scroll) = node.scroll.as_ref() else {
+            return false;
+        };
+        let number = |index: usize| args.get(index).and_then(serde_json::Value::as_f64);
+        let flag = |index: usize| {
+            args.get(index)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true)
+        };
+        let current = node.scroll_offset();
+        let max = node.max_scroll();
+        match name {
+            "scrollTo" => {
+                let target = point(
+                    number(0).map_or(current.x, |x| x as f32).clamp(0.0, max.0),
+                    number(1).map_or(current.y, |y| y as f32).clamp(0.0, max.1),
+                );
+                Action::ScrollTo(target, flag(2))
+            }
+            "scrollToEnd" => {
+                let target = if scroll.horizontal {
+                    point(max.0, current.y)
+                } else {
+                    point(current.x, max.1)
+                };
+                Action::ScrollTo(
+                    point(target.x.clamp(0.0, max.0), target.y.clamp(0.0, max.1)),
+                    flag(0),
+                )
+            }
+            "flashScrollIndicators" => Action::Flash(node.parts_mut().indicator.clone()),
+            _ => return false,
+        }
+    };
+
+    match action {
+        Action::Flash(indicator) => {
+            if let Some(indicator) = indicator {
+                indicator.update(cx, |indicator, cx| indicator.flash(cx));
+            }
+            true
+        }
+        Action::ScrollTo(target, animated) => {
+            let Some(host) = crate::store::store_from(cx).map(|store| store.read(cx).host.clone())
+            else {
+                return false;
+            };
+            scroll_to_by_tag(tree, tag, target, animated, host, cx);
+            true
+        }
+    }
+}
+
+/// Moves the scroll offset the way `scrollTo` does: reported through
+/// `onScroll`, and handed to Fabric once it settles.
+pub(crate) fn scroll_to_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    target: Point<f32>,
+    animated: bool,
+    host: crate::host::Host,
+    cx: &mut App,
+) {
+    const STEPS: u32 = 10;
+    let setup = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(node) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        let parts = node.parts_mut();
+        let generation = {
+            let mut gesture = parts.gesture.borrow_mut();
+            gesture.generation += 1;
+            gesture.generation
+        };
+        let from = parts.position.get();
+        let programmatic = parts.programmatic.clone();
+        let gesture = parts.gesture.clone();
+        (generation, from, programmatic, gesture)
+    };
+    let (generation, from, programmatic, gesture) = setup;
+    if !animated || (from.x - target.x).abs() + (from.y - target.y).abs() < 0.5 {
+        programmatic.set(true);
+        set_scroll_offset_by_tag(tree, tag, target, &host, cx);
+        return;
+    }
+    let tree = tree.clone();
+    cx.spawn(async move |cx| {
+        for step in 1..=STEPS {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(15))
+                .await;
+            if gesture.borrow().generation != generation {
+                return;
+            }
+            let t = step as f32 / STEPS as f32;
+            let eased = 1.0 - (1.0 - t) * (1.0 - t);
+            let next = point(
+                from.x + (target.x - from.x) * eased,
+                from.y + (target.y - from.y) * eased,
+            );
+            programmatic.set(true);
+            let alive = cx.update(|cx| set_scroll_offset_by_tag(&tree, tag, next, &host, cx));
+            if !alive {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+pub(crate) fn set_scroll_offset_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    offset: Point<f32>,
+    host: &crate::host::Host,
+    cx: &mut App,
+) -> bool {
+    let info = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(node) = tree_mut.nodes.get_mut(&tag) else {
+            return false;
+        };
+        let content = node.scroll.as_ref().map_or((0.0, 0.0), |s| s.content_size);
+        let event = node.scroll.as_ref().and_then(|s| s.event.clone());
+        let viewport = (node.frame.w, node.frame.h);
+        let parts = node.parts_mut();
+        parts.position.set(offset);
+        crate::live_scroll::publish(tag, offset.x, offset.y);
+        parts.handle_stale = true;
+        let generation = parts.sync_generation.get() + 1;
+        parts.sync_generation.set(generation);
+        parts.sync_pending.set(true);
+        (
+            content,
+            event,
+            viewport,
+            generation,
+            parts.position.clone(),
+            parts.sync_generation.clone(),
+            parts.sync_pending.clone(),
+        )
+    };
+    let (content, event, viewport, generation, position, sync_generation, pending) = info;
+    notify_tag(tree, tag, cx);
+    if let Some(event_name) = &event {
+        host.dispatch_event(
+            tag,
+            event_name,
+            &serde_json::json!({
+                "contentOffset": {"x": offset.x, "y": offset.y},
+                "contentSize": {"width": content.0, "height": content.1},
+                "layoutMeasurement": {"width": viewport.0, "height": viewport.1},
+                "zoomScale": 1
+            }),
+        );
+    }
+    let host = host.clone();
+    if let Some(event_name) = event {
+        let host_rest = host.clone();
+        report_rest(
+            cx,
+            sync_generation.clone(),
+            position.clone(),
+            move |offset| {
+                host_rest.dispatch_event(
+                    tag,
+                    &event_name,
+                    &scroll_payload(offset, content, viewport),
+                )
+            },
+        );
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(SCROLL_STATE_SYNC_DELAY)
+            .await;
+        if sync_generation.get() == generation && pending.replace(false) {
+            let offset = position.get();
+            host.set_scroll_offset(tag, offset.x, offset.y);
+        }
+    })
+    .detach();
+    true
+}
+
+/// Moves the offset by what an item above the viewport's start moved.
+pub(crate) fn keep_anchor_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    scroll_tag: i32,
+    anchor: i32,
+    before: f32,
+    threshold: Option<f32>,
+    host: &crate::host::Host,
+    cx: &mut App,
+) {
+    let target = {
+        let tree_ref = tree.borrow();
+        let Some(node) = tree_ref.nodes.get(&scroll_tag) else {
+            return;
+        };
+        let Some(after) = tree_ref.item_start(scroll_tag, anchor) else {
+            return;
+        };
+        let delta = after - before;
+        if delta.abs() < 0.5 {
+            return;
+        }
+        let horizontal = node.scroll.as_ref().is_some_and(|scroll| scroll.horizontal);
+        let current = node.scroll_offset();
+        let along = if horizontal { current.x } else { current.y };
+        let max = node.max_scroll();
+        let max = if horizontal { max.0 } else { max.1 };
+        let next = if delta > 0.0 && threshold.is_some_and(|limit| along <= limit) {
+            0.0
+        } else {
+            (along + delta).clamp(0.0, max)
+        };
+        if horizontal {
+            point(next, current.y)
+        } else {
+            point(current.x, next)
+        }
+    };
+    set_scroll_offset_by_tag(tree, scroll_tag, target, host, cx);
+}
+
+impl RNNode {
+    pub(crate) fn bump_render_count(&mut self) {
+        self.render_count += 1;
+        if debug_render_counts_enabled() {
+            log::info!(
+                "[retention] RNNode::render elapsed_ms={} tag={} component={} count={}",
+                elapsed_since_first_render_ms(),
+                self.tag,
+                self.component,
+                self.render_count
+            );
+        }
+    }
+
+    pub(crate) fn clear_caret_visible(&mut self) {
+        if let Some(input) = self.text_input.as_deref_mut() {
+            input.caret_visible = false;
+        }
+    }
+
     /// The node's text input state: its own for a `TextInput`, an empty one
     /// for every other node.
     pub(crate) fn input(&self) -> &crate::builtins::textinput::input::TextInputState {
@@ -625,44 +1061,6 @@ impl RNNodeView {
             ));
         }
     }
-    pub(crate) fn focus_for_accessibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(handle) = self.focus_handle.as_ref() {
-            handle.focus(window, cx);
-            log::info!(
-                "[accessibility] focused tag {} from native request",
-                self.tag
-            );
-        } else {
-            log::warn!(
-                "[accessibility] cannot focus tag {} because it has no focus handle",
-                self.tag
-            );
-        }
-    }
-
-    /// `ref.focus()` and `ref.blur()` on a text input or a focusable view.
-    pub fn apply_text_input_focus_command(
-        &mut self,
-        focus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.component != "TextInput" && !self.takes_focus() {
-            return;
-        }
-        let Some(handle) = self.focus_handle.as_ref().cloned() else {
-            // Fabric can deliver autoFocus immediately after mount, before
-            // GPUI's first render has created the entity's FocusHandle.
-            self.pending_text_input_focus = Some(focus);
-            cx.notify();
-            return;
-        };
-        if focus {
-            handle.focus(window, cx);
-        } else if handle.is_focused(window) {
-            window.blur(cx);
-        }
-    }
 
     pub fn set_animated_opacity(&mut self, opacity: f32) {
         self.animated_opacity = true;
@@ -670,10 +1068,7 @@ impl RNNodeView {
     }
 
     /// What this view's state styles amount to right now, the later layer
-    /// winning a property: focus, focus visible, group hover, hover, group
-    /// active, active. The pointer states come from the hit path (see
-    /// `interaction`), focus from what the node last reported, so a state
-    /// change repaints without JS and without React rendering again.
+    /// winning a property.
     pub(crate) fn resolved_state(&self) -> Option<style::StateStyle> {
         let mut resolved: Option<style::StateStyle> = None;
         for (_, layer, applies) in self.state_layers() {
@@ -684,8 +1079,6 @@ impl RNNodeView {
         resolved
     }
 
-    /// The names of the state styles that hold right now, in the order they
-    /// are layered.
     #[cfg(feature = "test-driver")]
     pub(crate) fn active_state_names(&self) -> Vec<&'static str> {
         self.state_layers()
@@ -700,7 +1093,6 @@ impl RNNodeView {
         let Some(styles) = self.state_styles.as_ref() else {
             return none;
         };
-        // `none` and `box-none` views are not pointer targets themselves.
         let targeted = !matches!(self.view.pointer_events, 1 | 2);
         let tag = self.tag;
         let focused = self.focused.get();
@@ -740,7 +1132,7 @@ impl RNNodeView {
     }
 
     /// The matrix a state style asks for, unless an animation owns it.
-    fn effective_transform(&self) -> Option<[f32; 16]> {
+    pub(crate) fn effective_transform(&self) -> Option<[f32; 16]> {
         if let Some(animated) = self.animated_transform.as_deref() {
             return Some(*animated);
         }
@@ -750,7 +1142,6 @@ impl RNNodeView {
         self.view.has_transform.then_some(self.view.transform)
     }
 
-    /// The color a state style gives this view's own text.
     pub(crate) fn own_text_color(&self) -> Option<u32> {
         self.resolved_state()?.text_color()
     }
@@ -780,25 +1171,19 @@ impl RNNodeView {
         self.own_state_color
     }
 
-    /// Reads whether the node has focus, which a state style depends on. Reading
-    /// it while rendering is what has gpui-fast render the node again when
-    /// focus moves.
-    fn sync_focus(&self, window: &Window, cx: &mut Context<Self>) {
+    /// Reads whether the node has focus, returning true if focus changed and
+    /// `state_text_color` needs a deferred refresh.
+    pub(crate) fn sync_focus_state(&self, window: &Window) -> bool {
         let Some(handle) = &self.focus_handle else {
-            return;
+            return false;
         };
         let focused = handle.is_focused(window);
         if self.focused.replace(focused) == focused {
-            return;
+            return false;
         }
-        if self.has_text_color_style() {
-            cx.defer(crate::interaction::refresh_text_colors);
-        }
+        self.has_text_color_style()
     }
 
-    /// Whether the keyboard focus ring is painted over this node, given the
-    /// outline it resolves to. A text input shows its caret, and a view that
-    /// states an outline, or has one drawn by a state style, draws its own ring.
     pub(crate) fn shows_focus_ring(
         &self,
         window: &Window,
@@ -819,7 +1204,6 @@ impl RNNodeView {
         self.state_styles.as_ref()?.group.clone()
     }
 
-    /// Whether this node has a hover style, or a press style when `press`.
     pub(crate) fn has_pointer_style(&self, kind: crate::interaction::Kind) -> bool {
         use crate::interaction::Kind;
         self.state_styles.as_ref().is_some_and(|styles| match kind {
@@ -829,7 +1213,6 @@ impl RNNodeView {
         })
     }
 
-    /// The group this node's hover (or press) style follows.
     pub(crate) fn pointer_style_group(
         &self,
         kind: crate::interaction::Kind,
@@ -844,7 +1227,6 @@ impl RNNodeView {
         Some(grouped?.group.clone())
     }
 
-    /// Whether this view takes files dropped from the operating system.
     pub(crate) fn accepts_files(&self) -> bool {
         self.view.accepts_files
     }
@@ -870,7 +1252,6 @@ impl RNNodeView {
         self.animated_transform = transform.map(Box::new);
     }
 
-    /// Whether writing `props` would change anything this node holds.
     pub(crate) fn animated_props_differ(
         &self,
         props: &rn_gpui_sys::ffi::AnimatedPropsFlat,
@@ -896,238 +1277,7 @@ impl RNNodeView {
         self.animated_text_color = Some(color);
     }
 
-    fn start_caret_blink(&mut self, cx: &mut Context<Self>) {
-        if self.component != "TextInput" {
-            return;
-        }
-        self.input_mut().caret_visible = true;
-        self.caret_blink_task = cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(530))
-                .await;
-            if this
-                .update(cx, |view, cx| {
-                    view.input_mut().caret_visible = !view.input().caret_visible;
-                    cx.notify();
-                })
-                .is_err()
-            {
-                break;
-            }
-        });
-    }
-
-    fn stop_caret_blink(&mut self) {
-        if let Some(input) = self.text_input.as_deref_mut() {
-            input.caret_visible = false;
-        }
-        self.caret_blink_task = Task::ready(());
-    }
-
-    pub(crate) fn reset_text_input_caret(&mut self, cx: &mut Context<Self>) {
-        self.start_caret_blink(cx);
-    }
-
-    #[cfg(any(test, debug_assertions))]
-    fn hidden_by_modal_sibling_walked(&self, cx: &App) -> bool {
-        let mut child_tag = self.tag;
-        let mut parent = self.parent.clone();
-        while let Some(parent_entity) = parent.and_then(|parent| parent.upgrade()) {
-            let parent_view = parent_entity.read(cx);
-            if parent_view.children.iter().any(|(sibling_tag, sibling)| {
-                *sibling_tag != child_tag && sibling.read(cx).view.accessibility_modal
-            }) {
-                return true;
-            }
-            child_tag = parent_view.tag;
-            parent = parent_view.parent.clone();
-        }
-        false
-    }
-
-    #[cfg(any(test, debug_assertions))]
-    fn hidden_by_hidden_ancestor_walked(&self, cx: &App) -> bool {
-        let mut parent = self.parent.clone();
-        while let Some(entity) = parent.and_then(|parent| parent.upgrade()) {
-            let node = entity.read(cx);
-            if node.view.accessibility_hidden
-                || node.view.accessibility_important == 3
-                || node.view.display_none
-            {
-                return true;
-            }
-            parent = node.parent.clone();
-        }
-        false
-    }
-
-    fn accessibility_escape_target(&self, cx: &App) -> Option<i32> {
-        if self.view.accessibility_has_escape_listener {
-            return Some(self.tag);
-        }
-        let mut parent = self.parent.clone();
-        while let Some(entity) = parent.and_then(|parent| parent.upgrade()) {
-            let node = entity.read(cx);
-            if node.view.accessibility_has_escape_listener {
-                return Some(node.tag);
-            }
-            parent = node.parent.clone();
-        }
-        None
-    }
-
-    #[cfg(any(test, debug_assertions))]
-    fn hidden_by_accessible_ancestor_walked(&self, cx: &App) -> bool {
-        if self.focusable || self.view.accessible {
-            return false;
-        }
-        let mut parent = self.parent.clone();
-        while let Some(parent_entity) = parent.and_then(|parent| parent.upgrade()) {
-            let parent_view = parent_entity.read(cx);
-            if parent_view.view.accessible {
-                return true;
-            }
-            parent = parent_view.parent.clone();
-        }
-        false
-    }
-
-    #[cfg(any(test, debug_assertions))]
-    fn hidden_by_hiding_ancestor_walked(&self, cx: &App) -> bool {
-        let mut parent = self.parent.clone();
-        while let Some(parent_entity) = parent.and_then(|parent| parent.upgrade()) {
-            let parent_view = parent_entity.read(cx);
-            if parent_view.inherited.hides_subtree_self {
-                return true;
-            }
-            parent = parent_view.parent.clone();
-        }
-        false
-    }
-
-    fn accessible_group_text(&self, cx: &App) -> String {
-        let Some(store) = cx.try_global::<crate::store::StoreGlobal>() else {
-            return String::new();
-        };
-        fn collect(
-            tag: i32,
-            active_tag: i32,
-            nodes: &HashMap<i32, Entity<RNNodeView>>,
-            cx: &App,
-            output: &mut String,
-        ) {
-            if tag == active_tag {
-                return;
-            }
-            let Some(entity) = nodes.get(&tag) else {
-                return;
-            };
-            let view = entity.read(cx);
-            if view.component == "Paragraph" {
-                if view.view.accessibility_hidden || view.view.accessibility_important == 3 {
-                    return;
-                }
-                if let Some(paragraph) = &view.paragraph {
-                    if !output.is_empty() {
-                        output.push(' ');
-                    }
-                    for fragment in &paragraph.fragments {
-                        output.push_str(&fragment.text);
-                    }
-                }
-                return;
-            }
-            if view.view.accessible || view.focusable {
-                return;
-            }
-            let children = view
-                .children
-                .iter()
-                .map(|(tag, _)| *tag)
-                .collect::<Vec<_>>();
-            for child_tag in children {
-                collect(child_tag, active_tag, nodes, cx, output);
-            }
-        }
-        let store = store.0.read(cx);
-        let mut text = String::new();
-        let children = self
-            .children
-            .iter()
-            .map(|(tag, _)| *tag)
-            .collect::<Vec<_>>();
-        for tag in children {
-            collect(tag, self.tag, &store.nodes, cx, &mut text);
-        }
-        text
-    }
-
-    fn accessibility_labelled_by_text(&self, cx: &App) -> String {
-        if self.view.accessibility_labelled_by.is_empty() {
-            return String::new();
-        }
-        let Some(store) = cx.try_global::<crate::store::StoreGlobal>() else {
-            return String::new();
-        };
-        let store = store.0.read(cx);
-        fn collect(
-            tag: i32,
-            active_tag: i32,
-            nodes: &HashMap<i32, Entity<RNNodeView>>,
-            cx: &App,
-            output: &mut String,
-        ) {
-            if tag == active_tag {
-                return;
-            }
-            let Some(entity) = nodes.get(&tag) else {
-                return;
-            };
-            let view = entity.read(cx);
-            if !view.view.accessibility_label.is_empty() {
-                output.push_str(&view.view.accessibility_label);
-                return;
-            }
-            if view.component == "Paragraph" {
-                if let Some(paragraph) = &view.paragraph {
-                    for fragment in &paragraph.fragments {
-                        output.push_str(&fragment.text);
-                    }
-                }
-                return;
-            }
-            let children = view
-                .children
-                .iter()
-                .map(|(tag, _)| *tag)
-                .collect::<Vec<_>>();
-            for child_tag in children {
-                collect(child_tag, active_tag, nodes, cx, output);
-            }
-        }
-        let mut labels = Vec::new();
-        for native_id in &self.view.accessibility_labelled_by {
-            let Some(tag) = store.nodes.iter().find_map(|(tag, entity)| {
-                if *tag == self.tag {
-                    return None;
-                }
-                let view = entity.read(cx);
-                (view.view.accessibility_native_id == *native_id).then_some(*tag)
-            }) else {
-                continue;
-            };
-            let mut label = String::new();
-            collect(tag, self.tag, &store.nodes, cx, &mut label);
-            if !label.is_empty() {
-                labels.push(label);
-            }
-        }
-        labels.join(" ")
-    }
-
-    fn accessibility_role(&self) -> Option<Role> {
-        // GPUI rejects `Role::GenericContainer` with a debug assertion, so
-        // `importantForAccessibility="no"` exposes no role at all.
+    pub(crate) fn accessibility_role(&self) -> Option<Role> {
         if self.view.accessibility_important == 2 {
             return None;
         }
@@ -1187,190 +1337,21 @@ impl RNNodeView {
         self.render_count
     }
 
-    /// The node's focus handle, created with its focus and blur subscriptions
-    /// the first time it is needed.
-    pub(crate) fn ensure_focus_handle(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> FocusHandle {
-        if let Some(handle) = &self.focus_handle {
-            return handle.clone();
-        }
-        let handle = cx
-            .focus_handle()
-            .tab_stop(self.focusable || self.view.accessibility_has_escape_listener);
-        if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-            let host = store.0.read(cx).host.clone();
-            let tag = self.tag;
-            let is_text_input = self.component == "TextInput";
-            let focused_host = host.clone();
-            self.focus_subscriptions
-                .push(cx.on_focus(&handle, window, move |this, window, cx| {
-                    if is_text_input {
-                        this.start_caret_blink(cx);
-                        if this.input().select_on_focus {
-                            this.input_mut().select_all_until = Some(
-                                std::time::Instant::now() + std::time::Duration::from_millis(300),
-                            );
-                            cx.defer_in(window, |this, window, cx| {
-                                crate::builtins::textinput::input::select_all(this, window, cx);
-                            });
-                        }
-                    }
-                    // Whether focus arrived through the keyboard is fixed here, once:
-                    // the ring, `focusVisibleStyle` and the event all say the same
-                    // until focus moves, whatever the next input is.
-                    this.focus_visible.set(window.last_input_was_keyboard());
-                    cx.notify();
-                    if let Some(handle) = this.focus_handle.clone() {
-                        let around = this.focusable_ancestors(cx);
-                        crate::focus_restore::note_focused(window, &handle, around, cx);
-                    }
-                    focused_host.dispatch_event(
-                        tag,
-                        if is_text_input { "topFocus" } else { "focus" },
-                        &serde_json::json!({
-                            "focusVisible": this.focus_visible.get(),
-                        }),
-                    );
-                    if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-                        store.0.read(cx).frame_hook.arm(window);
-                    }
-                }));
-            self.focus_subscriptions
-                .push(cx.on_blur(&handle, window, move |this, window, cx| {
-                    this.focus_visible.set(false);
-                    if is_text_input {
-                        this.stop_caret_blink();
-                        cx.notify();
-                    }
-                    if is_text_input {
-                        host.dispatch_event(
-                            tag,
-                            "topEndEditing",
-                            &serde_json::json!({
-                                "text": this.input().text,
-                                "eventCount": this.input().event_count,
-                            }),
-                        );
-                    }
-                    host.dispatch_event(
-                        tag,
-                        if is_text_input { "topBlur" } else { "blur" },
-                        &serde_json::json!({}),
-                    );
-                    if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-                        store.0.read(cx).frame_hook.arm(window);
-                    }
-                }));
-        }
-        self.focus_handle = Some(handle.clone());
-        handle
+    #[cfg(test)]
+    pub(crate) fn render_count_val(&self) -> u64 {
+        self.render_count
     }
 
-    /// Whether this node's handle exists only for accessibility and can wait
-    /// until something focuses it: a leaf such as a `Text` that takes no
-    /// focus of its own. It is never on the focus path to another node.
-    fn defers_focus_handle(&self) -> bool {
+    pub(crate) fn defers_focus_handle(&self) -> bool {
         !self.takes_focus() && self.children.is_empty()
     }
 
-    /// The handle a press on `node` focuses, creating the node's own deferred
-    /// accessibility handle when no focusable node is around it.
-    pub(crate) fn press_focus_handle(
-        node: &Entity<Self>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<FocusHandle> {
-        let (focusable, defers) = {
-            let this = node.read(cx);
-            (
-                this.nearest_focus_handle_where(cx, true),
-                this.focus_handle.is_none()
-                    && this.defers_focus_handle()
-                    && this.has_accessibility_focus_target(),
-            )
-        };
-        if focusable.is_some() {
-            return focusable;
-        }
-        if defers {
-            return Some(node.update(cx, |this, cx| {
-                let handle = this.ensure_focus_handle(window, cx);
-                cx.notify();
-                handle
-            }));
-        }
-        node.read(cx).nearest_focus_handle(cx)
-    }
-
-    fn has_accessibility_focus_target(&self) -> bool {
+    pub(crate) fn has_accessibility_focus_target(&self) -> bool {
         self.view.accessible || self.accessibility_role().is_some()
     }
 
-    fn takes_focus(&self) -> bool {
+    pub(crate) fn takes_focus(&self) -> bool {
         self.focusable || self.view.accessibility_has_escape_listener
-    }
-
-    /// The handle a press focuses: the nearest focusable node's, or failing
-    /// that the nearest node's that only has one for accessibility.
-    pub(crate) fn nearest_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
-        self.nearest_focus_handle_where(cx, true)
-            .or_else(|| self.nearest_focus_handle_where(cx, false))
-    }
-
-    /// The focusable nodes around this one, nearest first.
-    pub(crate) fn focusable_ancestors(&self, cx: &App) -> Vec<WeakEntity<RNNodeView>> {
-        let mut ancestors = Vec::new();
-        let mut parent = self.parent.clone();
-        while let Some(entity) = parent.as_ref().and_then(|parent| parent.upgrade()) {
-            let node = entity.read(cx);
-            if node.takes_focus() {
-                ancestors.push(entity.downgrade());
-            }
-            parent = node.parent.clone();
-        }
-        ancestors
-    }
-
-    /// This node's focus handle, unless the node has left the tree. A node
-    /// stays alive after its parent let go of it, until Fabric deletes it, and
-    /// a node whose ancestor was removed is as gone as one removed itself.
-    pub(crate) fn mounted_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
-        let mut tag = self.tag;
-        let mut parent = self.parent.clone();
-        while let Some(weak) = parent {
-            let entity = weak.upgrade()?;
-            let node = entity.read(cx);
-            if !node.children.iter().any(|(child, _)| *child == tag) {
-                return None;
-            }
-            tag = node.tag;
-            parent = node.parent.clone();
-        }
-        self.focus_handle.clone()
-    }
-
-    fn nearest_focus_handle_where(&self, cx: &App, focusable_only: bool) -> Option<FocusHandle> {
-        let usable = |node: &Self| {
-            node.focus_handle
-                .as_ref()
-                .filter(|_| !focusable_only || node.takes_focus())
-                .cloned()
-        };
-        if let Some(handle) = usable(self) {
-            return Some(handle);
-        }
-        let mut parent = self.parent.clone();
-        while let Some(node) = parent.and_then(|node| node.upgrade()) {
-            let node = node.read(cx);
-            if let Some(handle) = usable(node) {
-                return Some(handle);
-            }
-            parent = node.parent.clone();
-        }
-        None
     }
 
     pub(crate) fn from_op(
@@ -1380,18 +1361,25 @@ impl RNNodeView {
         app: Option<&mut gpui::App>,
     ) -> Self {
         let renders_native_surface = renders_native_surface_for_op(op);
-        // `core-private:` TextInput reads its own props out of the module JSON.
         let text_input =
             crate::builtins::textinput::input::TextInputProps::from_json(&op.extension_props_json);
         let extension_props = crate::extensions::parse_extension_props(&op.extension_props_json);
-        // `core-private:` a scrolling component's starting offset comes from the
-        // module JSON as well.
         let scroll = crate::extensions::component_scroll(&op.component, &extension_props);
         let scroll_parts = scroll
             .as_ref()
             .map(|scroll| Box::new(ScrollParts::at(point(scroll.offset.0, scroll.offset.1))));
         let (host_component, host_container, mask_children) =
             Self::create_host_component(op, &host_reports, surface_id, app);
+        let frame =
+            if crate::extensions::component_portal(&op.component, &extension_props).is_some() {
+                rn_gpui_sys::ffi::RectF {
+                    x: 0.0,
+                    y: 0.0,
+                    ..op.frame
+                }
+            } else {
+                op.frame
+            };
         let mut view = Self {
             tag: op.tag,
             render_count: 0,
@@ -1417,17 +1405,14 @@ impl RNNodeView {
             intrinsic_size: None,
             host_reports,
             surface_origin: crate::surface::SurfaceOrigin::default(),
-            frame: if crate::extensions::component_portal(&op.component, &extension_props).is_some()
-            {
-                rn_gpui_sys::ffi::RectF {
-                    x: 0.0,
-                    y: 0.0,
-                    ..op.frame
-                }
-            } else {
-                op.frame
+            frame,
+            subtree_bounds: RectF {
+                x: 0.0,
+                y: 0.0,
+                w: frame.w,
+                h: frame.h,
             },
-            parent_tag_cache: std::rc::Rc::new(std::cell::Cell::new(None)),
+            subtree_flags: SubtreeFlags::EMPTY,
             view: ViewProps::from(&op.view),
             animated_transform: None,
             animated_background_color: None,
@@ -1446,7 +1431,6 @@ impl RNNodeView {
                     crate::text::take_prepared(op.paragraph.prepared, op.paragraph.prepared_width)
                 })
                 .flatten(),
-            // `core-private:` the text-input fields come from the module's own
             text_input: (op.component == "TextInput").then(|| {
                 Box::new(crate::builtins::textinput::input::TextInputState {
                     text: text_input.text.clone(),
@@ -1477,12 +1461,10 @@ impl RNNodeView {
             }),
             text_selection: 0..0,
             text_selection_anchor: None,
-            caret_blink_task: Task::ready(()),
             transition: None,
             transition_forward: false,
             transition_progress_sent: None,
             transition_end_refreshed: None,
-            // `core-private:` a scroll view starts at the offset the module's
             scroll: scroll.map(Box::new),
             virtual_view_mode: Cell::new(None),
             scroll_parts,
@@ -1510,8 +1492,11 @@ impl RNNodeView {
         view
     }
 
-    /// The gradients of `backgroundImage`, painted in the node's box.
-    fn gradient_element(&mut self, frame: RectF, scale: (f32, f32)) -> Option<AnyElement> {
+    pub(crate) fn gradient_element(
+        &mut self,
+        frame: RectF,
+        scale: (f32, f32),
+    ) -> Option<AnyElement> {
         let json = &self.view.background_json;
         if json.is_empty() {
             self.gradient_cache = None;
@@ -1566,8 +1551,6 @@ impl RNNodeView {
         )
     }
 
-    /// A switch reports whether it is on, which RN's `Switch` does not put in
-    /// `accessibilityState` on iOS and so on desktop.
     fn apply_switch_state(&mut self) {
         if self.component != "Switch" {
             return;
@@ -1580,8 +1563,6 @@ impl RNNodeView {
         self.view.accessibility_checked = if on { 2 } else { 1 };
     }
 
-    /// Applies the groups of an op's view that layout changed, leaving the rest
-    /// of the node's view as it is.
     fn patch_layout_view(&mut self, op: &MountOp) {
         let patch = op.layout_patch;
         if patch & 1 != 0 {
@@ -1601,8 +1582,6 @@ impl RNNodeView {
         }
     }
 
-    /// The first frame and layout groups an insert carries for a view created
-    /// before its layout was known.
     pub fn apply_insert_layout(&mut self, op: &MountOp) {
         self.frame = op.frame;
         if op.layout_patch & 15 != 0 {
@@ -1642,8 +1621,6 @@ impl RNNodeView {
         if !op.props_changed && op.layout_patch & 15 != 0 {
             self.patch_layout_view(op);
         }
-        // An input that grows to fit its text is laid out after the edit that
-        // scrolled it, so its offset can be past the end of the taller content.
         if self.component == "TextInput" && previous_size != (self.frame.w, self.frame.h) {
             crate::builtins::textinput::input::keep_caret_visible(self);
         }
@@ -1688,7 +1665,6 @@ impl RNNodeView {
             self.parts_mut().handle_stale = true;
         }
         if self.host_component.is_none() && op.host_emitter_handle != 0 {
-            // The component was mounted before its emitter existed.
             let (component, container, mask_children) =
                 Self::create_host_component(op, &self.host_reports, self.surface_id, app);
             self.host_component = component;
@@ -1704,9 +1680,6 @@ impl RNNodeView {
         self.apply_switch_state();
     }
 
-    /// Creates the host component an op names by registry index, if it names
-    /// one. Returns it with whether it is a container and whether it masks its
-    /// children.
     fn create_host_component(
         op: &MountOp,
         host_reports: &crate::store::HostReportQueue,
@@ -1717,7 +1690,7 @@ impl RNNodeView {
         bool,
         bool,
     ) {
-        // SAFETY: C++ made these handles for this op and gave them to Rust; this
+        // SAFETY: C++ made these handles for this op and gave them to Rust.
         let (props, emitter) = unsafe { Self::claim_host_handles(op) };
         let Some(entry) = (op.host_index >= 0)
             .then(|| crate::host_component::entry(op.host_index as u32))
@@ -1727,7 +1700,6 @@ impl RNNodeView {
         };
         let missing_props = props.is_none();
         let (Some(props), Some(emitter)) = (props, emitter) else {
-            // Without an emitter the node mounts empty; its update brings it.
             if missing_props && entry.is_registered() {
                 log::error!(
                     "[host-component] {} (tag {}) was created without its props or emitter",
@@ -1750,12 +1722,6 @@ impl RNNodeView {
         (object, entry.options.container, entry.options.mask_children)
     }
 
-    /// Takes ownership of the handles an op carried, so they are released when
-    /// the result drops.
-    ///
-    /// # Safety
-    ///
-    /// The handles must have been made by C++ for this op and not claimed before.
     unsafe fn claim_host_handles(
         op: &MountOp,
     ) -> (
@@ -1769,12 +1735,11 @@ impl RNNodeView {
         (props, emitter)
     }
 
-    /// Hands the component its new props, when C++ found its own props changed.
     fn update_host_component(&mut self, op: &MountOp, mut app: Option<&mut gpui::App>) {
         if op.host_props_handle == 0 {
             return;
         }
-        // SAFETY: as in `create_host_component`; an `Update` op's props handle is
+        // SAFETY: an `Update` op's props handle is owned by this call.
         let props = unsafe { crate::host_component::PropsHandle::from_raw(op.host_props_handle) };
         let (cx, view_cx) = (self.host_context(), self.host_context());
         let Some(component) = self.host_component.as_mut() else {
@@ -1794,148 +1759,30 @@ impl RNNodeView {
         }
     }
 
-    /// Creates the OS view of a `nativeSurface` component the first time the
-    /// node is painted, and shows or hides its composition surface with the node.
-    fn show_native_surface(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.renders_native_surface {
-            return;
-        }
-        if self.native_surface.is_none() && visible {
-            let host_cx = self.host_context();
-            let Some(component) = self.host_component.as_mut() else {
-                return;
-            };
-            let created =
-                crate::native_surface::NativeSurface::new(window, cx).and_then(|surface| {
-                    let (host_cx, _scope) = host_cx.enter(&mut *cx);
-                    let view = component.create_view(&surface.parent(), window, host_cx)?;
-                    surface.attach(view)?;
-                    Ok(surface)
-                });
-            match created {
-                Ok(surface) => {
-                    self.native_surface = Some(std::rc::Rc::new(surface));
-                    self.notify_ancestors(cx);
-                }
-                Err(error) => log::error!(
-                    "[native-view] tag {} ({}) initialization failed: {error:#}",
-                    self.tag,
-                    self.component
-                ),
-            }
-        }
-        if let Some(surface) = &self.native_surface {
-            if let Err(error) = surface.set_visible(visible) {
-                log::error!("[native-view] tag {} visibility: {error:#}", self.tag);
-            }
-        }
-    }
-
-    pub(crate) fn set_parent(&mut self, parent: Option<WeakEntity<RNNodeView>>, tag: Option<i32>) {
+    pub(crate) fn set_parent(&mut self, parent: Option<i32>) {
         self.parent = parent;
-        self.parent_tag_cache.set(tag);
     }
 
-    /// Returns the change in the subtree's count of nodes painted as groups.
-    pub fn insert_child(&mut self, index: usize, tag: i32, child: Entity<RNNodeView>) -> i64 {
+    pub fn insert_child(&mut self, index: usize, tag: i32) -> i64 {
         let index = index.min(self.children.len());
-        self.children.insert(index, (tag, child));
+        self.children.insert(index, tag);
         self.sync_effect_group()
     }
 
-    /// Returns the change in the subtree's count of nodes painted as groups.
     pub fn remove_child(&mut self, tag: i32) -> i64 {
-        self.children.retain(|(child_tag, _)| *child_tag != tag);
+        self.children.retain(|child_tag| *child_tag != tag);
         self.sync_effect_group()
     }
 
-    /// Whether any node in this subtree, this one included, renders a native
-    /// surface.
-    /// A native slot's content is sized by the tree that places it, so the node
-    /// that shows the tree repaints when the slot's frame changes.
-    pub(crate) fn notify_slot_owner(&self, cx: &mut Context<Self>) {
-        if self.component != crate::builtins::native_slot::COMPONENT {
-            return;
-        }
-        if let Some(parent) = self.parent.as_ref().and_then(|parent| parent.upgrade()) {
-            parent.update(cx, |_, cx| cx.notify());
-        }
-    }
-
-    /// Asks every ancestor to render again, so that what they paint after this
-    /// node reads its new composition surface.
-    fn notify_ancestors(&self, cx: &mut Context<Self>) {
-        let mut parent = self.parent.as_ref().and_then(|parent| parent.upgrade());
-        while let Some(entity) = parent {
-            entity.update(cx, |_, cx| cx.notify());
-            parent = entity
-                .read(cx)
-                .parent
-                .as_ref()
-                .and_then(|parent| parent.upgrade());
-        }
-    }
-
-    /// The GPUI surface that what is painted after this subtree belongs on, when
-    /// the subtree hosts a native view: the surface above its last one.
-    fn surface_after(&self, cx: &App) -> Option<gpui::CompositionSurfaceId> {
-        if let Some(surface) = &self.native_surface {
-            return Some(surface.above());
-        }
-        if self.native_surface_descendants == 0 {
-            return None;
-        }
-        self.children
-            .iter()
-            .rev()
-            .find_map(|(_, child)| child.read(cx).surface_after(cx))
-    }
-
-    /// The children as elements, those painted after a native view moved onto
-    /// the surface above it so that they cover it.
-    fn child_elements(
-        children: &[(i32, Entity<RNNodeView>)],
-        has_native: bool,
-        cx: &App,
-    ) -> Vec<AnyElement> {
-        let mut above = None;
-        children
-            .iter()
-            .filter(|(_, child)| {
-                child.read(cx).component != crate::builtins::native_slot::COMPONENT
-            })
-            .map(|(_, child)| {
-                let element = child.clone().into_any_element();
-                let element = match above {
-                    Some(surface) => {
-                        crate::native_surface::OnSurface::new(element, surface).into_any_element()
-                    }
-                    None => element,
-                };
-                if has_native {
-                    above = child.read(cx).surface_after(cx).or(above);
-                }
-                element
-            })
-            .collect()
-    }
-
-    /// The composition surface hosting this node's OS view, once painted.
     #[cfg(feature = "test-driver")]
     pub(crate) fn native_surface(&self) -> Option<&crate::native_surface::NativeSurface> {
         self.native_surface.as_deref()
     }
 
-    /// Whether a scroll container holding this node cannot cache its content
-    /// as a layer: the node is painted as a group of its own, which a layer's
-    /// tiles do not draw.
     pub(crate) fn subtree_forms_effect_group(&self) -> bool {
         self.effect_group_descendants > 0
     }
 
-    /// Whether this node's content is painted as a group of its own: a
-    /// translucent view with children, a blur or drop shadow, a blend mode or
-    /// isolation. A translucent leaf fades each primitive it paints instead.
     fn props_form_effect_group(&self) -> bool {
         (is_translucent(self.view.opacity) && !self.children.is_empty())
             || self.view.mix_blend_mode != 0
@@ -1945,8 +1792,6 @@ impl RNNodeView {
             || self.view.filter_json.contains("\"dropShadow\"")
     }
 
-    /// Brings this node's own count in line with its props, and returns the
-    /// change in the subtree's count.
     pub(crate) fn sync_effect_group(&mut self) -> i64 {
         let forms = self.props_form_effect_group();
         if forms == self.forms_effect_group {
@@ -1974,8 +1819,6 @@ impl RNNodeView {
         before != 0 && self.effect_group_descendants == 0
     }
 
-    /// Hands Fabric the scroll offset it has not been given yet, so that a
-    /// measurement taken now is in the window's coordinates.
     pub(crate) fn flush_scroll_state(&self, host: &crate::host::Host) {
         let Some(parts) = &self.scroll_parts else {
             return;
@@ -1986,73 +1829,10 @@ impl RNNodeView {
         }
     }
 
-    /// Whether a host component that holds React children, such as a container
-    /// with its own GPUI chrome, is among this node's ancestors.
-    /// Whether native content (a `NativeRoot`'s tree, or a host component's)
-    /// lies under this node's pointer area.
-    pub(crate) fn shares_pointer_with_native(&self, cx: &App) -> bool {
-        self.component == crate::builtins::native_root::COMPONENT || self.in_host_container(cx)
-    }
-
-    pub(crate) fn in_host_container(&self, cx: &App) -> bool {
-        let mut parent = self.parent.clone();
-        while let Some(weak) = parent {
-            let Some(node) = weak.upgrade() else {
-                return false;
-            };
-            let node = node.read(cx);
-            if node.host_container && node.host_component.is_some() {
-                return true;
-            }
-            parent = node.parent.clone();
-        }
-        false
-    }
-
-    /// Where this view lies in the content of the scroll view around it, that
-    /// scroll view's viewport in the same space, and whether it scrolls
-    /// sideways; `None` when no scroll view is around it.
-    pub(crate) fn virtual_view_geometry(
-        &self,
-        cx: &App,
-    ) -> Option<(crate::virtual_view::Rect, crate::virtual_view::Rect, bool)> {
-        let mut parent = self.parent.clone();
-        while let Some(weak) = parent {
-            let node = weak.upgrade()?;
-            let node = node.read(cx);
-            if let Some(scroll) = &node.scroll {
-                let offset = node.scroll_offset();
-                let (x, y) = (
-                    self.inherited.origin_unscrolled.0 - node.inherited.origin_unscrolled.0,
-                    self.inherited.origin_unscrolled.1 - node.inherited.origin_unscrolled.1,
-                );
-                return Some((
-                    crate::virtual_view::Rect {
-                        x,
-                        y,
-                        w: self.frame.w,
-                        h: self.frame.h,
-                    },
-                    crate::virtual_view::Rect {
-                        x: offset.x,
-                        y: offset.y,
-                        w: node.frame.w,
-                        h: node.frame.h,
-                    },
-                    scroll.horizontal,
-                ));
-            }
-            parent = node.parent.clone();
-        }
-        None
-    }
-
     pub(crate) fn subtree_renders_native_surface(&self) -> bool {
         self.native_surface_descendants > 0
     }
 
-    /// Claims this node's contribution, so a second `Remove` or a `Delete`
-    /// after a `Remove` subtracts nothing.
     pub(crate) fn take_native_surface_contribution(&mut self) -> u32 {
         if !self.native_surface_counted {
             return 0;
@@ -2061,55 +1841,30 @@ impl RNNodeView {
         self.native_surface_descendants
     }
 
-    /// Records that this node's contribution is now part of its ancestors'
-    /// counts.
     pub(crate) fn mark_native_surface_counted(&mut self) {
         self.native_surface_counted = true;
     }
 
-    /// Adds `delta` to this subtree's count.
-    /// Adds `delta` to this subtree's count.
     pub(crate) fn add_native_surface_descendants(&mut self, delta: u32) -> bool {
         let before = self.native_surface_descendants;
         self.native_surface_descendants = before.saturating_add(delta);
         before == 0 && self.native_surface_descendants != 0
     }
 
-    /// Removes `delta` from this subtree's count.
     pub(crate) fn sub_native_surface_descendants(&mut self, delta: u32) -> bool {
         let before = self.native_surface_descendants;
         self.native_surface_descendants = before.saturating_sub(delta);
         before != 0 && self.native_surface_descendants == 0
     }
 
-    fn local_transform(&self) -> (f32, f32, f32, f32) {
+    pub(crate) fn local_transform(&self) -> (f32, f32, f32, f32) {
         if self.effective_transform().is_none() {
             return (1.0, 1.0, 0.0, 0.0);
         }
-        // GPUI draws the node's subtree under its matrix, so layout, borders,
-        // text and scroll offsets below it stay in unscaled units.
         (1.0, 1.0, 0.0, 0.0)
     }
 
-    /// Whether this node or an ancestor is fully transparent. A view that is not
-    /// displayed draws no children, so nothing below one has to ask.
-    fn in_transparent_subtree(&self, cx: &App) -> bool {
-        if self.is_transparent() {
-            return true;
-        }
-        let mut parent = self.parent.clone();
-        while let Some(entity) = parent.and_then(|parent| parent.upgrade()) {
-            let node = entity.read(cx);
-            if node.is_transparent() {
-                return true;
-            }
-            parent = node.parent.clone();
-        }
-        false
-    }
-
-    fn is_transparent(&self) -> bool {
-        // A running opacity animation wins over a state style, as in `render`.
+    pub(crate) fn is_transparent(&self) -> bool {
         let state_opacity = self
             .resolved_state()
             .and_then(|state| state.opacity())
@@ -2117,16 +1872,14 @@ impl RNNodeView {
         state_opacity.unwrap_or(self.view.opacity) <= 0.0
     }
 
-    /// `backfaceVisibility: 'hidden'` while the node is turned to face away.
-    fn backface_hidden(&self) -> bool {
+    pub(crate) fn backface_hidden(&self) -> bool {
         self.view.backface_hidden
             && self
                 .effective_transform()
                 .is_some_and(|matrix| crate::transform::faces_away(&matrix))
     }
 
-    /// The matrix GPUI draws this node's subtree under.
-    fn gpui_transform(&self, scale: (f32, f32)) -> Option<gpui::TransformationMatrix> {
+    pub(crate) fn gpui_transform(&self, scale: (f32, f32)) -> Option<gpui::TransformationMatrix> {
         let m = self.effective_transform()?;
         if crate::transform::is_three_dimensional(&m) {
             log::debug!(
@@ -2138,7 +1891,6 @@ impl RNNodeView {
         matrix.translation[0] *= scale.0;
         matrix.translation[1] *= scale.1;
         if !self.view.transform_origin_set {
-            // Without a `transformOrigin` a view turns about its centre.
             matrix = gpui::TransformationMatrix::about(
                 self.frame.w * scale.0 / 2.0,
                 self.frame.h * scale.1 / 2.0,
@@ -2164,14 +1916,7 @@ impl RNNodeView {
         }
     }
 
-    fn origin_frame(&self, cx: &App) -> (f32, f32) {
-        let frame = self.own_layout_frame(cx);
-        (frame.x, frame.y)
-    }
-
-    /// [`Self::layout_frame`] against a tree of this node alone, which is
-    /// built only when a component renderer may place the node.
-    fn own_layout_frame(&self, cx: &App) -> RectF {
+    pub(crate) fn own_layout_frame(&self, cx: &App) -> RectF {
         match self.renderer_frame {
             Some(frame) => frame,
             None if crate::extensions::component_renderer(&self.component).is_some() => {
@@ -2181,8 +1926,10 @@ impl RNNodeView {
         }
     }
 
-    /// `refresh_inherited` runs while `ViewStore` is being updated, so the inset
-    /// is passed in instead of read back from the global.
+    pub(crate) fn own_layout_frame_cached(&self) -> RectF {
+        self.renderer_frame.unwrap_or(self.frame)
+    }
+
     pub(crate) fn transition_state(&self) -> Option<crate::extensions::TransitionState> {
         let (transition, started_at) = self.transition?;
         Some(crate::extensions::TransitionState {
@@ -2230,24 +1977,8 @@ impl RNNodeView {
             .unwrap_or(self.frame)
     }
 
-    /// Whether this node is the first child of a masked view, which only
-    /// shapes what its siblings show.
-    fn is_mask(&self, cx: &App) -> bool {
-        self.parent
-            .as_ref()
-            .and_then(|parent| parent.upgrade())
-            .is_some_and(|parent| {
-                let parent = parent.read(cx);
-                parent.mask_children
-                    && parent
-                        .children
-                        .first()
-                        .is_some_and(|(tag, _)| *tag == self.tag)
-            })
-    }
-
     fn is_mask_in(&self, tree: &crate::extensions::TreeView) -> bool {
-        self.parent_tag_cache.get().is_some_and(|parent| {
+        self.parent.is_some_and(|parent| {
             tree.nodes.get(&parent).is_some_and(|parent| {
                 parent.mask_children && parent.children.first() == Some(&self.tag)
             })
@@ -2287,8 +2018,6 @@ impl RNNodeView {
         }
     }
 
-    /// How far the window's own coordinates are from this node's: the menu bar
-    /// and the frame the window draws around its content.
     pub(crate) fn window_offset(&self) -> (f32, f32) {
         if self.surface_is_placed() {
             return (0.0, 0.0);
@@ -2301,7 +2030,7 @@ impl RNNodeView {
         )
     }
 
-    pub fn absolute_origin(&self, _cx: &App) -> Point<Pixels> {
+    pub fn absolute_origin(&self) -> Point<Pixels> {
         let (mut x, mut y) = self.inherited.origin_unscrolled;
         for link in self.inherited.scrollers.iter() {
             let offset = link.position.get();
@@ -2312,9 +2041,8 @@ impl RNNodeView {
         point(px(x + surface_x), px(y + surface_y))
     }
 
-    /// A window position in this node's own box.
-    pub(crate) fn window_to_local(&self, position: Point<Pixels>, cx: &App) -> Point<Pixels> {
-        let origin = self.absolute_origin(cx);
+    pub(crate) fn window_to_local(&self, position: Point<Pixels>) -> Point<Pixels> {
+        let origin = self.absolute_origin();
         let (offset_x, offset_y) = self.window_offset();
         point(
             position.x - origin.x - px(offset_x),
@@ -2322,146 +2050,30 @@ impl RNNodeView {
         )
     }
 
-    /// Whether a window position is inside this node's box.
-    pub(crate) fn contains_window_point(&self, position: Point<Pixels>, cx: &App) -> bool {
-        let local = self.window_to_local(position, cx);
+    pub(crate) fn contains_window_point(&self, position: Point<Pixels>) -> bool {
+        let local = self.window_to_local(position);
         let width = px(self.frame.w * self.inherited.scale.0.abs());
         let height = px(self.frame.h * self.inherited.scale.1.abs());
         local.x >= px(0.0) && local.y >= px(0.0) && local.x < width && local.y < height
     }
 
-    /// Whether GPUI placed this node's surface, so its frames are window
-    /// coordinates.
     pub(crate) fn surface_is_placed(&self) -> bool {
         self.surface_origin.is_placed()
     }
 
-    /// Shares `origin` with the other nodes of this node's surface.
     pub(crate) fn with_surface_origin(mut self, origin: crate::surface::SurfaceOrigin) -> Self {
         self.surface_origin = origin;
         self
     }
 
-    #[cfg(any(test, debug_assertions))]
-    pub fn absolute_origin_walked(&self, cx: &App) -> Point<Pixels> {
-        let mut chain = vec![OriginStep {
-            frame: self.origin_frame(cx),
-            transform: self.local_transform(),
-            scroll: (self.scroll_offset().x, self.scroll_offset().y),
-            is_scroll: self.scroll.is_some(),
-        }];
-        let mut parent = self.parent.clone();
-        while let Some(weak) = parent {
-            let Some(node) = weak.upgrade() else { break };
-            let node = node.read(cx);
-            chain.push(OriginStep {
-                frame: node.origin_frame(cx),
-                transform: node.local_transform(),
-                scroll: (node.scroll_offset().x, node.scroll_offset().y),
-                is_scroll: node.scroll.is_some(),
-            });
-            parent = node.parent.clone();
-        }
-        chain.reverse();
-        let (x, y) = accumulate_origin(&chain);
-        let (surface_x, surface_y) = self.surface_origin.get();
-        point(px(x + surface_x), px(y + surface_y))
-    }
-
-    /// The inverse of every matrix GPUI draws this node under, outermost
-    /// first, each about its node's origin. Applying them in order maps a point
-    /// of the window into the space the layout (and `absolute_origin`) uses.
-    pub(crate) fn transform_inverses(&self, cx: &App) -> Vec<gpui::TransformationMatrix> {
-        let mut inverses = Vec::new();
-        let mut push = |node: &RNNodeView| {
-            if let Some(matrix) = node.gpui_transform(node.inherited.parent_scale) {
-                let origin = node.absolute_origin(cx);
-                let about = gpui::TransformationMatrix::about(
-                    f32::from(origin.x),
-                    f32::from(origin.y),
-                    matrix,
-                );
-                if let Some(inverse) = about.inverse() {
-                    inverses.push(inverse);
-                }
-            }
-        };
-        push(self);
-        let mut parent = self.parent.clone();
-        while let Some(weak) = parent {
-            let Some(node) = weak.upgrade() else { break };
-            let node = node.read(cx);
-            push(node);
-            parent = node.parent.clone();
-        }
-        inverses.reverse();
-        inverses
-    }
-
-    /// Where the window shows `rect` (in layout space): the bounds of its
-    /// corners under every matrix GPUI draws this node under.
-    pub(crate) fn transformed_bounds(
-        &self,
-        cx: &App,
-        rect: (f32, f32, f32, f32),
-    ) -> (f32, f32, f32, f32) {
-        let inverses = self.transform_inverses(cx);
-        if inverses.is_empty() {
-            return rect;
-        }
-        let forwards: Vec<_> = inverses
-            .iter()
-            .rev()
-            .filter_map(|inverse| inverse.inverse())
-            .collect();
-        let (x, y, w, h) = rect;
-        let corners = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)].map(|(cx_, cy)| {
-            forwards
-                .iter()
-                .fold(point(px(cx_), px(cy)), |p, m| m.transform_logical_point(p))
-        });
-        let xs = corners.map(|p| f32::from(p.x));
-        let ys = corners.map(|p| f32::from(p.y));
-        let (min_x, max_x) = xs
-            .iter()
-            .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-        let (min_y, max_y) = ys
-            .iter()
-            .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-        (min_x, min_y, max_x - min_x, max_y - min_y)
-    }
-
-    pub(crate) fn cumulative_scale(&self, _cx: &App) -> (f32, f32) {
+    pub(crate) fn cumulative_scale(&self) -> (f32, f32) {
         (self.inherited.scale.0.abs(), self.inherited.scale.1.abs())
     }
 
-    #[cfg(any(test, debug_assertions))]
-    pub(crate) fn cumulative_scale_walked(&self, cx: &App) -> (f32, f32) {
-        let mut sx = 1.0;
-        let mut sy = 1.0;
-        let mut parent = self.parent.clone();
-        let mut chain = Vec::new();
-        while let Some(weak) = parent {
-            let Some(node) = weak.upgrade() else { break };
-            let node = node.read(cx);
-            chain.push(node.local_transform());
-            parent = node.parent.clone();
-        }
-        chain.reverse();
-        chain.push(self.local_transform());
-        for (local_sx, local_sy, _, _) in chain {
-            sx *= local_sx;
-            sy *= local_sy;
-        }
-        (sx.abs(), sy.abs())
-    }
-
-    /// `RN_GPUI_VERIFY_INHERITED=1`: checks the cached `Inherited` against the
-    /// walking versions.
     #[cfg(debug_assertions)]
-    fn verify_inherited(&self, cx: &App) {
-        let walked = self.absolute_origin_walked(cx);
-        let cached = self.absolute_origin(cx);
+    pub(crate) fn verify_inherited(&self, tree: &NodeTree, cx: &App) {
+        let walked = tree.absolute_origin_walked(self.tag, cx);
+        let cached = self.absolute_origin();
         for (field, walked, cached) in [
             ("origin.x", f32::from(walked.x), f32::from(cached.x)),
             ("origin.y", f32::from(walked.y), f32::from(cached.y)),
@@ -2473,44 +2085,762 @@ impl RNNodeView {
                 );
             }
         }
-        let (walked_scale_x, walked_scale_y) = self.cumulative_scale_walked(cx);
-        let (cached_scale_x, cached_scale_y) = self.cumulative_scale(cx);
-        for (field, walked, cached) in [
-            ("scale.x", walked_scale_x, cached_scale_x),
-            ("scale.y", walked_scale_y, cached_scale_y),
-            (
-                "hidden_by_accessible_ancestor",
-                f32::from(self.hidden_by_accessible_ancestor_walked(cx)),
-                f32::from(self.inherited.hidden_by_accessible_ancestor),
-            ),
-            (
-                "hidden_by_hidden_ancestor",
-                f32::from(self.hidden_by_hidden_ancestor_walked(cx)),
-                f32::from(self.inherited.hidden_by_hidden_ancestor),
-            ),
-            (
-                "hidden_by_modal_sibling",
-                f32::from(self.hidden_by_modal_sibling_walked(cx)),
-                f32::from(self.inherited.hidden_by_modal_sibling),
-            ),
-            (
-                "hidden_by_hiding_ancestor",
-                f32::from(self.hidden_by_hiding_ancestor_walked(cx)),
-                f32::from(self.inherited.hidden_by_hiding_ancestor),
-            ),
-        ] {
-            if (walked - cached).abs() > 0.01 {
-                log::error!(
-                    "[inherited] mismatch tag={} field={field} cached={cached} walked={walked}",
-                    self.tag
-                );
+    }
+
+    pub(crate) fn sync_input_paragraph(&mut self) {
+        let Some(input) = self.text_input.as_deref_mut() else {
+            return;
+        };
+        let show_placeholder = input.text.is_empty();
+        let visible = if show_placeholder {
+            &input.placeholder
+        } else {
+            &input.text
+        };
+        let Some(paragraph) = self.paragraph.as_mut() else {
+            return;
+        };
+        if paragraph.fragments.is_empty() {
+            if visible.is_empty() {
+                return;
             }
+            paragraph
+                .fragments
+                .push(rn_gpui_sys::ffi::TextFragmentFlat {
+                    text: visible.clone(),
+                    font_family: String::new(),
+                    font_size: 14.0,
+                    font_weight: 400,
+                    italic: false,
+                    color: if show_placeholder {
+                        input.placeholder_color
+                    } else {
+                        input.text_color
+                    },
+                    line_height: 0.0,
+                    letter_spacing: 0.0,
+                    underline: false,
+                    strikethrough: false,
+                    text_transform: 0,
+                    font_variant: 0,
+                    background_color: 0,
+                });
+        } else {
+            paragraph.fragments[0].text.clone_from(visible);
+            if show_placeholder && !input.placeholder_mode {
+                input.text_color = paragraph.fragments[0].color;
+            }
+            paragraph.fragments[0].color = if show_placeholder {
+                input.placeholder_color
+            } else if input.placeholder_mode {
+                input.text_color
+            } else {
+                paragraph.fragments[0].color
+            };
+            paragraph.fragments.truncate(1);
+        }
+        input.placeholder_mode = show_placeholder;
+    }
+
+    pub(crate) fn pointer_handlers(
+        &mut self,
+        control_area: Option<gpui::WindowControlArea>,
+        os_owns_press: bool,
+    ) -> Rc<PointerHandlers> {
+        if self.inherited.ignores_pointer {
+            return Rc::default();
+        }
+        let cacheable = crate::extensions::component_renderer(&self.component).is_none();
+        let key = PointerHandlersKey {
+            role: self.window_control_role(),
+            inherited_area: self.inherited.window_control_area,
+            pointer_events: self.view.pointer_events,
+            drags: control_area == Some(gpui::WindowControlArea::Drag),
+            os_owns_press,
+        };
+        if let Some((cached, handlers)) = &self.pointer_handlers {
+            if cacheable && *cached == key {
+                return handlers.clone();
+            }
+        }
+        if cacheable {
+            let shared = SHARED_POINTER_HANDLERS.with_borrow(|shared| {
+                shared
+                    .iter()
+                    .find(|(shared_key, _)| *shared_key == key)
+                    .map(|(_, handlers)| handlers.clone())
+            });
+            if let Some(handlers) = shared {
+                self.pointer_handlers = Some((key, handlers.clone()));
+                return handlers;
+            }
+        }
+        let mut handlers = PointerHandlers::default();
+        let input_spec = crate::extensions::component_renderer(&self.component).map(|renderer| {
+            let node = self.component_node_shallow();
+            let spec = renderer.input(&node);
+            (spec, node)
+        });
+        let claims_press = input_spec.is_some()
+            && crate::extensions::component_renderer(&self.component)
+                .is_some_and(|renderer| renderer.claims_press(&self.component_node_shallow()));
+        let mut late_left_down: Vec<crate::pointer_area::PointerHandler<MouseDownEvent>> =
+            Vec::new();
+        let mut late_left_up: Vec<crate::pointer_area::PointerHandler<MouseUpEvent>> = Vec::new();
+        if let Some((spec, node)) = input_spec {
+            let node_tag = self.tag;
+            for button in [
+                crate::events::Button::Left,
+                crate::events::Button::Middle,
+                crate::events::Button::Right,
+                crate::events::Button::Back,
+                crate::events::Button::Forward,
+            ] {
+                let wants_hook = spec.mouse_buttons.contains(button);
+                let begins_drag = spec.drag && button == crate::events::Button::Left;
+                if !wants_hook && !begins_drag {
+                    continue;
+                }
+                let down_component = node.clone();
+                let handler: crate::pointer_area::PointerHandler<MouseDownEvent> =
+                    Rc::new(move |_: &Node, event: &MouseDownEvent, window, cx| {
+                        let captured = wants_hook
+                            && run_component_hook(
+                                node_tag,
+                                &down_component,
+                                window,
+                                cx,
+                                event.position,
+                                button,
+                                event.click_count,
+                                event.modifiers,
+                                ComponentHook::Down,
+                            );
+                        if begins_drag {
+                            crate::component_drag::press(
+                                window,
+                                cx,
+                                node_tag,
+                                event.position,
+                                captured,
+                            );
+                        }
+                    });
+                match button {
+                    crate::events::Button::Left if claims_press => late_left_down.push(handler),
+                    crate::events::Button::Left => handlers.left_down.push(handler),
+                    crate::events::Button::Middle => handlers.middle_down.push(handler),
+                    crate::events::Button::Right => handlers.right_down.push(handler),
+                    crate::events::Button::Back => handlers.back_down.push(handler),
+                    crate::events::Button::Forward => handlers.forward_down.push(handler),
+                }
+                if !wants_hook {
+                    continue;
+                }
+                let up_component = node.clone();
+                let handler: crate::pointer_area::PointerHandler<MouseUpEvent> =
+                    Rc::new(move |_: &Node, event: &MouseUpEvent, window, cx| {
+                        run_component_hook(
+                            node_tag,
+                            &up_component,
+                            window,
+                            cx,
+                            event.position,
+                            button,
+                            event.click_count,
+                            event.modifiers,
+                            ComponentHook::Up,
+                        );
+                    });
+                match button {
+                    crate::events::Button::Left if claims_press => late_left_up.push(handler),
+                    crate::events::Button::Left => handlers.left_up.push(handler),
+                    crate::events::Button::Middle => handlers.middle_up.push(handler),
+                    crate::events::Button::Right => handlers.right_up.push(handler),
+                    crate::events::Button::Back => handlers.back_up.push(handler),
+                    crate::events::Button::Forward => handlers.forward_up.push(handler),
+                }
+            }
+            if spec.hover {
+                let hover_component = node;
+                handlers
+                    .hover
+                    .push(Rc::new(move |_: &Node, hovered: bool, window, cx| {
+                        let Some(store) = crate::store::store_from(cx) else {
+                            return;
+                        };
+                        let resolved = {
+                            let mut tree = store.read(cx).tree.borrow_mut();
+                            let Some(node) = tree.nodes.get_mut(&node_tag) else {
+                                return;
+                            };
+                            if node.hovered == hovered {
+                                return;
+                            }
+                            node.hovered = hovered;
+                            let component = node.component.clone();
+                            crate::extensions::component_renderer(&component).map(|renderer| {
+                                let fresh = tree
+                                    .renderer_node(node_tag, &*renderer)
+                                    .unwrap_or_else(|| hover_component.clone());
+                                (renderer, fresh)
+                            })
+                        };
+                        let Some((renderer, fresh)) = resolved else {
+                            return;
+                        };
+                        let mut context = crate::extensions::input::InputContext {
+                            node: &fresh,
+                            window,
+                            cx,
+                            captured: false,
+                        };
+                        renderer.on_hover(&fresh, hovered, &mut context);
+                    }));
+            }
+        }
+        let inside_caption_button = !cfg!(target_os = "windows")
+            && matches!(self.window_control_role(), WindowControlRole::Passive)
+            && matches!(
+                self.inherited.window_control_area,
+                Some(
+                    gpui::WindowControlArea::Min
+                        | gpui::WindowControlArea::Max
+                        | gpui::WindowControlArea::Close
+                )
+            );
+        if !inside_caption_button
+            && !matches!(
+                self.view.pointer_events,
+                crate::events::POINTER_EVENTS_NONE | crate::events::POINTER_EVENTS_BOX_NONE
+            )
+        {
+            handlers.left_down.push(Rc::new(
+                move |down_tag: &Node, event: &MouseDownEvent, window, cx| {
+                    if ctrl_click_context_menu(down_tag, event, os_owns_press, window, cx) {
+                        return;
+                    }
+                    if os_owns_press {
+                        crate::events::hand_press_to_window();
+                        return;
+                    }
+                    if crate::events::press_belongs_to_window() || crate::events::press_claimed() {
+                        return;
+                    }
+                    let tag = *down_tag;
+                    let Some(store) = crate::store::store_from(cx) else {
+                        return;
+                    };
+                    let (tree, focus_registry) = {
+                        let s = store.read(cx);
+                        (s.tree.clone(), s.focus_registry.downgrade())
+                    };
+                    let (shares_native, target, is_text_input, selectable_text) = {
+                        let tree_ref = tree.borrow();
+                        let Some(this) = tree_ref.nodes.get(&tag) else {
+                            return;
+                        };
+                        (
+                            tree_ref.shares_pointer_with_native(tag),
+                            crate::events::target(&tree_ref, tag),
+                            this.component == "TextInput",
+                            crate::builtins::text_select::is_selectable(this),
+                        )
+                    };
+                    if shares_native {
+                        crate::events::mark_native_press();
+                    }
+                    if selectable_text {
+                        crate::builtins::text_select::begin(
+                            tag,
+                            event.position,
+                            event.click_count,
+                            cx,
+                        );
+                    } else {
+                        crate::builtins::text_select::clear_for_press_on(tag, cx);
+                    }
+                    let Some(target) = target else {
+                        return;
+                    };
+                    if let Some(handle) = crate::node_tree::press_focus_handle(
+                        &tree,
+                        &focus_registry,
+                        tag,
+                        window,
+                        cx,
+                    ) {
+                        window.focus(&handle, cx);
+                    }
+                    if is_text_input {
+                        match event.click_count {
+                            0 | 1 => crate::builtins::textinput::input::begin_selection_by_tag(
+                                &tree,
+                                tag,
+                                event.position,
+                                window,
+                                cx,
+                            ),
+                            2 => crate::builtins::textinput::input::select_word_at_point_by_tag(
+                                &tree,
+                                tag,
+                                event.position,
+                                window,
+                                cx,
+                            ),
+                            _ => {
+                                crate::builtins::textinput::input::select_paragraph_at_point_by_tag(
+                                    &tree,
+                                    tag,
+                                    event.position,
+                                    window,
+                                    cx,
+                                )
+                            }
+                        }
+                    }
+                    crate::events::send(
+                        window,
+                        cx,
+                        &target,
+                        event.position,
+                        crate::events::Phase::Start,
+                        Some(crate::events::Button::Left),
+                        modifier_state(event.modifiers),
+                    );
+                    crate::drag_drop::press(cx, &target, event.position);
+                    let shares_native = tree.borrow().shares_pointer_with_native(tag);
+                    if shares_native {
+                        crate::events::claim_press();
+                    } else if !crate::events::native_press() {
+                        cx.stop_propagation();
+                    }
+                },
+            ));
+            handlers.middle_down.push(Rc::new(
+                move |middle_tag: &Node, event: &MouseDownEvent, window, cx| {
+                    dispatch_pointer_button(
+                        middle_tag,
+                        event,
+                        crate::events::Button::Middle,
+                        window,
+                        cx,
+                    );
+                },
+            ));
+            handlers.middle_up.push(Rc::new(
+                move |middle_up_tag: &Node, event: &MouseUpEvent, window, cx| {
+                    dispatch_pointer_release(
+                        middle_up_tag,
+                        event,
+                        crate::events::Button::Middle,
+                        window,
+                        cx,
+                    );
+                },
+            ));
+            handlers.right_up.push(Rc::new(
+                move |right_up_tag: &Node, event: &MouseUpEvent, window, cx| {
+                    dispatch_pointer_release(
+                        right_up_tag,
+                        event,
+                        crate::events::Button::Right,
+                        window,
+                        cx,
+                    );
+                },
+            ));
+            handlers.right_down.push(Rc::new(
+                move |right_tag: &Node, event: &MouseDownEvent, window, cx| {
+                    dispatch_right_press(right_tag, event, window, cx);
+                },
+            ));
+            handlers.mouse_move.push(Rc::new(
+                move |move_tag: &Node, event: &MouseMoveEvent, window, cx| {
+                    let Some(store) = crate::store::store_from(cx) else {
+                        return;
+                    };
+                    let hit_target = {
+                        let tree = store.read(cx).tree.borrow();
+                        if !tree.nodes.contains_key(move_tag) {
+                            return;
+                        }
+                        crate::events::target(&tree, *move_tag)
+                    };
+                    if crate::drag_drop::tracking() {
+                        crate::drag_drop::moved(
+                            window,
+                            cx,
+                            hit_target.as_ref(),
+                            event.position,
+                            event.pressed_button.is_some(),
+                        );
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if crate::file_drop::active() {
+                        crate::file_drop::over(window, cx, hit_target.as_ref(), event.position);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if event.pressed_button.is_some() {
+                        crate::events::move_pressed(
+                            window,
+                            cx,
+                            hit_target.as_ref(),
+                            event.position,
+                            modifier_state(event.modifiers),
+                        );
+                    } else {
+                        crate::events::hover(window, cx, hit_target.as_ref(), event.position);
+                        crate::events::move_hovered(
+                            window,
+                            cx,
+                            hit_target.as_ref(),
+                            event.position,
+                            modifier_state(event.modifiers),
+                        );
+                    }
+                    let active_target = crate::events::active_touch_target(cx);
+                    let native_press = crate::events::native_press()
+                        || active_target.as_ref().is_some_and(|target| {
+                            store
+                                .read(cx)
+                                .tree
+                                .borrow()
+                                .shares_pointer_with_native(target.tag)
+                        });
+                    if (hit_target.is_some() || active_target.is_some())
+                        && !(native_press && event.pressed_button.is_some())
+                    {
+                        cx.stop_propagation();
+                    }
+                },
+            ));
+            handlers.left_up.push(Rc::new(
+                move |up_tag: &Node, event: &MouseUpEvent, window, cx| {
+                    if os_owns_press {
+                        crate::events::hand_press_to_window();
+                        return;
+                    }
+                    if crate::events::press_belongs_to_window() || crate::events::press_claimed() {
+                        return;
+                    }
+                    let Some(store) = crate::store::store_from(cx) else {
+                        return;
+                    };
+                    let (target, in_host) = {
+                        let tree = store.read(cx).tree.borrow();
+                        if !tree.nodes.contains_key(up_tag) {
+                            return;
+                        }
+                        (
+                            crate::events::target(&tree, *up_tag),
+                            tree.in_host_container(*up_tag),
+                        )
+                    };
+                    if crate::drag_drop::tracking() {
+                        if crate::drag_drop::released(window, cx, target.as_ref(), event.position) {
+                            return;
+                        }
+                    }
+                    if crate::file_drop::active() {
+                        crate::file_drop::landing(target, event.position);
+                        return;
+                    }
+                    let active_target = crate::events::active_touch_target(cx);
+                    if let Some(target) = active_target.as_ref() {
+                        crate::events::send(
+                            window,
+                            cx,
+                            target,
+                            event.position,
+                            crate::events::Phase::End,
+                            Some(crate::events::Button::Left),
+                            modifier_state(event.modifiers),
+                        );
+                    }
+                    if active_target.is_some() || target.is_some() {
+                        if in_host {
+                            crate::events::claim_press();
+                        } else if !crate::events::native_press() {
+                            cx.stop_propagation();
+                        }
+                    }
+                },
+            ));
+        }
+        if control_area == Some(gpui::WindowControlArea::Drag) && !os_owns_press {
+            handlers.left_down.push(Rc::new(
+                move |_: &Node, event: &MouseDownEvent, window, cx| {
+                    handle_drag_region_press(window, event.click_count, cfg!(target_os = "linux"));
+                    cx.stop_propagation();
+                },
+            ));
+        }
+        handlers.left_down.extend(late_left_down);
+        handlers.left_up.extend(late_left_up);
+        if os_owns_press {
+            handlers.left_down = handlers
+                .left_down
+                .into_iter()
+                .map(
+                    |handler| -> crate::pointer_area::PointerHandler<MouseDownEvent> {
+                        Rc::new(move |node: &Node, event: &MouseDownEvent, window, cx| {
+                            handler(node, event, window, cx);
+                            cx.propagate();
+                        })
+                    },
+                )
+                .collect();
+            handlers.left_up = handlers
+                .left_up
+                .into_iter()
+                .map(
+                    |handler| -> crate::pointer_area::PointerHandler<MouseUpEvent> {
+                        Rc::new(move |node: &Node, event: &MouseUpEvent, window, cx| {
+                            handler(node, event, window, cx);
+                            cx.propagate();
+                        })
+                    },
+                )
+                .collect();
+        }
+        let handlers = Rc::new(handlers);
+        if cacheable {
+            SHARED_POINTER_HANDLERS.with_borrow_mut(|shared| shared.push((key, handlers.clone())));
+            self.pointer_handlers = Some((key, handlers.clone()));
+        }
+        handlers
+    }
+
+    pub fn intrinsic_size(&self) -> Option<(f32, f32)> {
+        self.intrinsic_size
+    }
+
+    pub(crate) fn set_intrinsic_size(&mut self, width: f32, height: f32) {
+        self.intrinsic_size = Some((width, height));
+    }
+
+    pub(crate) fn host_reports(&self) -> crate::store::HostReportQueue {
+        self.host_reports.clone()
+    }
+
+    pub(crate) fn host_context(&self) -> crate::host_component::HostContext {
+        crate::host_component::HostContext::queued(self.tag, self.host_reports.clone())
+            .on_surface(self.surface_id)
+    }
+
+    pub fn scroll_offset(&self) -> Point<f32> {
+        self.scroll_parts
+            .as_ref()
+            .map_or_else(Point::default, |parts| parts.position.get())
+    }
+
+    pub(crate) fn maintain_visible(&self) -> Option<(usize, Option<f32>)> {
+        self.scroll.as_ref()?;
+        let min = self.extension_props.get("maintainMinIndex")?.as_i64()?;
+        let threshold = self
+            .extension_props
+            .get("maintainAutoscrollThreshold")
+            .and_then(serde_json::Value::as_f64)
+            .map(|value| value as f32);
+        Some((min.max(0) as usize, threshold))
+    }
+
+    pub(crate) fn max_scroll(&self) -> (f32, f32) {
+        let content = self.scroll.as_ref().map_or((0.0, 0.0), |s| s.content_size);
+        (
+            (content.0 - self.frame.w).max(0.0),
+            (content.1 - self.frame.h).max(0.0),
+        )
+    }
+
+    pub(crate) fn scroll_indicator_shown(&self, cx: &App) -> bool {
+        self.scroll_parts
+            .as_ref()
+            .and_then(|parts| parts.indicator.as_ref())
+            .is_some_and(|indicator| indicator.read(cx).shown())
+    }
+
+    pub(crate) fn scroll_strategy_name(&self) -> Option<&'static str> {
+        self.scroll.as_ref()?;
+        Some(
+            match crate::scroll_layers::scroll_strategy(
+                self.subtree_renders_native_surface() || self.subtree_forms_effect_group(),
+            ) {
+                crate::scroll_layers::ScrollStrategy::GpuiLayer => "GpuiLayer",
+                crate::scroll_layers::ScrollStrategy::ManualOffset => "ManualOffset",
+            },
+        )
+    }
+
+    pub(crate) fn extension_props(&self) -> &serde_json::Value {
+        &self.extension_props
+    }
+
+    pub(crate) fn has_extension_props_json(&self, json: &str) -> bool {
+        self.extension_props_hash == json_hash(json)
+    }
+
+    pub(crate) fn is_scroll_echo(&self, op: &MountOp) -> bool {
+        let without_offset = |props: &serde_json::Value| {
+            let mut props = props.clone();
+            if let Some(props) = props.as_object_mut() {
+                props.remove("offsetX");
+                props.remove("offsetY");
+            }
+            props
+        };
+        self.scroll.is_some()
+            && !op.has_paragraph
+            && !op.layout_changed
+            && op.layout_patch == 0
+            && op.host_changed == 0
+            && op.host_changed_more.iter().all(|word| *word == 0)
+            && op.host_props_handle == 0
+            && op.host_emitter_handle == 0
+            && self.frame == op.frame
+            && format!("{:?}", self.view) == format!("{:?}", ViewProps::from(&op.view))
+            && without_offset(&self.extension_props)
+                == without_offset(&crate::extensions::parse_extension_props(
+                    &op.extension_props_json,
+                ))
+    }
+
+    pub(crate) fn window_control_area(&self) -> Option<gpui::WindowControlArea> {
+        if self.inherited.ignores_pointer
+            || self.view.pointer_events == crate::events::POINTER_EVENTS_BOX_NONE
+        {
+            return None;
+        }
+        match self.window_control_role() {
+            WindowControlRole::Claims(area) => Some(area),
+            WindowControlRole::TakesPress => None,
+            WindowControlRole::Passive => self.inherited.window_control_area,
+        }
+    }
+
+    pub(crate) fn window_control_role(&self) -> WindowControlRole {
+        if let Some(area) = self.own_window_control_area() {
+            WindowControlRole::Claims(area)
+        } else if self.takes_own_press() {
+            WindowControlRole::TakesPress
+        } else {
+            WindowControlRole::Passive
+        }
+    }
+
+    fn takes_own_press(&self) -> bool {
+        if matches!(
+            self.view.pointer_events,
+            crate::events::POINTER_EVENTS_BOX_NONE | crate::events::POINTER_EVENTS_NONE
+        ) {
+            return false;
+        }
+        if self.focusable
+            || self.view.accessibility_has_tap_listener
+            || self.view.on_context_menu
+            || self.scroll.as_ref().is_some_and(|s| s.enabled)
+        {
+            return true;
+        }
+        crate::extensions::component_renderer(&self.component).is_some_and(|renderer| {
+            let spec = renderer.input(&self.component_node_shallow());
+            spec.hover
+                || spec.drag
+                || spec.mouse_buttons != crate::extensions::input::ButtonSet::NONE
+        })
+    }
+
+    fn own_window_control_area(&self) -> Option<gpui::WindowControlArea> {
+        let claimed = crate::extensions::component_renderer(&self.component)
+            .and_then(|renderer| renderer.window_control(&self.component_node_shallow()));
+        match claimed {
+            Some(crate::extensions::input::WindowControl::Minimize) => {
+                Some(gpui::WindowControlArea::Min)
+            }
+            Some(crate::extensions::input::WindowControl::Maximize) => {
+                Some(gpui::WindowControlArea::Max)
+            }
+            Some(crate::extensions::input::WindowControl::Close) => {
+                Some(gpui::WindowControlArea::Close)
+            }
+            Some(crate::extensions::input::WindowControl::Drag) => {
+                Some(gpui::WindowControlArea::Drag)
+            }
+            None if self.view.desktop_drag_region => Some(gpui::WindowControlArea::Drag),
+            None => None,
+        }
+    }
+
+    pub(crate) fn component_node_shallow(&self) -> crate::extensions::ComponentNode {
+        crate::extensions::ComponentNode {
+            component: self.component.to_string(),
+            tag: self.tag,
+            frame: self.frame,
+            scale: (self.inherited.scale.0.abs(), self.inherited.scale.1.abs()),
+            props: self.extension_props.clone(),
+            parent: self.parent,
+            children: Vec::new(),
+        }
+    }
+
+    pub(crate) fn child_tags(&self) -> Vec<i32> {
+        self.children.clone()
+    }
+
+    pub(crate) fn snapshot(&self) -> crate::extensions::NodeSnapshot {
+        #[cfg(test)]
+        SNAPSHOT_COUNT.with(|count| count.set(count.get() + 1));
+        self.snapshot_inner()
+    }
+
+    fn snapshot_inner(&self) -> crate::extensions::NodeSnapshot {
+        crate::extensions::NodeSnapshot {
+            component: self.component.clone(),
+            tag: self.tag,
+            frame: self.frame,
+            scale: (self.inherited.scale.0.abs(), self.inherited.scale.1.abs()),
+            props: self.extension_props.clone(),
+            parent: self.parent,
+            children: self.children.clone(),
+            mask_children: self.mask_children,
+            surface_id: self.surface_id,
+            transition: self.transition_state(),
+        }
+    }
+
+    pub(crate) fn parts_mut(&mut self) -> &mut ScrollParts {
+        self.scroll_parts
+            .get_or_insert_with(|| Box::new(ScrollParts::at(Point::default())))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatch_host_command_direct(
+        &mut self,
+        command: u32,
+        args: &[crate::host_component::HostArg],
+        window: Option<&mut Window>,
+        cx: &mut gpui::App,
+    ) {
+        let host = self.host_context();
+        if let Some(component) = self.host_component.as_mut() {
+            let (host, _scope) = host.enter(&mut *cx);
+            let (host, _window_scope) = match window {
+                Some(window) => {
+                    let (host, scope) = host.enter_window(window);
+                    (host, Some(scope))
+                }
+                None => (host, None),
+            };
+            component.command(command, args, host);
         }
     }
 }
 
 #[cfg(debug_assertions)]
-fn verify_inherited_enabled() -> bool {
+pub(crate) fn verify_inherited_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("RN_GPUI_VERIFY_INHERITED").is_some())
 }
@@ -2530,8 +2860,6 @@ pub(crate) fn role_for_accessibility_role(role: &str, accessible: bool) -> Optio
         "radiogroup" => Role::RadioGroup,
         "switch" => Role::Switch,
         "search" => Role::SearchInput,
-        // AccessKit maps Label to the platform's static-text role; TextInput
-        // would incorrectly announce read-only RN text as an editable field.
         "text" => Role::Label,
         "summary" => Role::Note,
         "toolbar" => Role::Toolbar,
@@ -2597,7 +2925,7 @@ pub(crate) fn role_for_accessibility_role(role: &str, accessible: bool) -> Optio
     })
 }
 
-fn accessibility_action_for_name(name: &str) -> Option<gpui::AccessibleAction> {
+pub(crate) fn accessibility_action_for_name(name: &str) -> Option<gpui::AccessibleAction> {
     Some(match name {
         "activate" => gpui::AccessibleAction::Click,
         "increment" => gpui::AccessibleAction::Increment,
@@ -2609,7 +2937,7 @@ fn accessibility_action_for_name(name: &str) -> Option<gpui::AccessibleAction> {
     })
 }
 
-fn dispatch_accessibility_event(
+pub(crate) fn dispatch_accessibility_event(
     tag: i32,
     event: &str,
     payload: &serde_json::Value,
@@ -2627,64 +2955,1226 @@ fn dispatch_accessibility_event(
     frame_hook.arm(window);
 }
 
-fn focus_adjacent_semantic_sibling(
-    view: &RNNodeView,
+pub(crate) fn focus_adjacent_semantic_sibling(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
     key: &str,
     window: &mut Window,
-    cx: &mut App,
+    _cx: &mut App,
 ) -> bool {
-    let Some(role @ (Role::RadioButton | Role::Tab)) = view.accessibility_role() else {
-        return false;
-    };
     let direction = match key {
         "left" | "up" => -1,
         "right" | "down" => 1,
         _ => return false,
     };
-    let Some(parent) = view.parent.as_ref().and_then(WeakEntity::upgrade) else {
-        return false;
-    };
-    let parent = parent.read(cx);
-    let mut siblings = Vec::new();
-    for (tag, entity) in &parent.children {
-        if *tag == view.tag {
-            if let Some(focus) = view.focus_handle.clone() {
-                siblings.push((*tag, focus));
+    let target = {
+        let tree_ref = tree.borrow();
+        let Some(view) = tree_ref.nodes.get(&tag) else {
+            return false;
+        };
+        let Some(role @ (Role::RadioButton | Role::Tab)) = view.accessibility_role() else {
+            return false;
+        };
+        let Some(parent_tag) = view.parent else {
+            return false;
+        };
+        let Some(parent) = tree_ref.nodes.get(&parent_tag) else {
+            return false;
+        };
+        let mut siblings = Vec::new();
+        for &child_tag in &parent.children {
+            if child_tag == tag {
+                if let Some(focus) = view.focus_handle.clone() {
+                    siblings.push((child_tag, focus));
+                }
+                continue;
             }
-            continue;
-        }
-        let sibling = entity.read(cx);
-        if sibling.accessibility_role() == Some(role)
-            && sibling.focusable
-            && sibling.view.accessibility_responds_to_interaction
-            && !sibling.view.accessibility_disabled
-            && !sibling.view.accessibility_hidden
-            && !sibling.view.display_none
-        {
-            if let Some(focus) = sibling.focus_handle.clone() {
-                siblings.push((*tag, focus));
+            if let Some(sibling) = tree_ref.nodes.get(&child_tag) {
+                if sibling.accessibility_role() == Some(role)
+                    && sibling.focusable
+                    && sibling.view.accessibility_responds_to_interaction
+                    && !sibling.view.accessibility_disabled
+                    && !sibling.view.accessibility_hidden
+                    && !sibling.view.display_none
+                {
+                    if let Some(focus) = sibling.focus_handle.clone() {
+                        siblings.push((child_tag, focus));
+                    }
+                }
             }
         }
-    }
-    let Some(current_index) = siblings.iter().position(|(tag, _)| *tag == view.tag) else {
-        return false;
+        let Some(current_index) = siblings.iter().position(|(t, _)| *t == tag) else {
+            return false;
+        };
+        if siblings.len() < 2 {
+            return false;
+        }
+        let next_index = if direction > 0 {
+            (current_index + 1) % siblings.len()
+        } else {
+            (current_index + siblings.len() - 1) % siblings.len()
+        };
+        siblings[next_index].clone()
     };
-    if siblings.len() < 2 {
-        return false;
-    }
-    let next_index = if direction > 0 {
-        (current_index + 1) % siblings.len()
-    } else {
-        (current_index + siblings.len() - 1) % siblings.len()
-    };
-    let (tag, focus_handle) = &siblings[next_index];
-    let tag = *tag;
-    let focus_handle = focus_handle.clone();
+    let (next_tag, focus_handle) = target;
     window.on_next_frame(move |window, cx| {
         focus_handle.focus(window, cx);
-        dispatch_accessibility_event(tag, "click", &serde_json::json!({}), window, cx);
+        dispatch_accessibility_event(next_tag, "click", &serde_json::json!({}), window, cx);
     });
     true
+}
+
+#[derive(Clone)]
+pub(crate) struct ScrollLink {
+    pub(crate) position: Rc<Cell<Point<f32>>>,
+    pub(crate) scale: (f32, f32),
+}
+
+fn json_hash(json: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    json.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn intern_component(name: &str) -> gpui::SharedString {
+    thread_local! {
+        static NAMES: std::cell::RefCell<std::collections::HashSet<gpui::SharedString>> =
+            std::cell::RefCell::default();
+    }
+    NAMES.with_borrow_mut(|names| {
+        if let Some(name) = names.get(name) {
+            return name.clone();
+        }
+        let name = gpui::SharedString::from(name.to_string());
+        names.insert(name.clone());
+        name
+    })
+}
+
+fn shared_extension_props(props: serde_json::Value) -> std::sync::Arc<serde_json::Value> {
+    static NULL: std::sync::LazyLock<std::sync::Arc<serde_json::Value>> =
+        std::sync::LazyLock::new(|| std::sync::Arc::new(serde_json::Value::Null));
+    if props.is_null() {
+        NULL.clone()
+    } else {
+        std::sync::Arc::new(props)
+    }
+}
+
+thread_local! {
+    static SHARED_POINTER_HANDLERS: std::cell::RefCell<Vec<(PointerHandlersKey, Rc<PointerHandlers>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PointerHandlersKey {
+    role: WindowControlRole,
+    inherited_area: Option<gpui::WindowControlArea>,
+    pointer_events: u8,
+    drags: bool,
+    os_owns_press: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowControlRole {
+    Claims(gpui::WindowControlArea),
+    TakesPress,
+    Passive,
+}
+
+#[derive(Clone)]
+pub(crate) struct Inherited {
+    pub(crate) window_control_area: Option<gpui::WindowControlArea>,
+    pub(crate) ignores_pointer: bool,
+    pub(crate) window_top_inset: f32,
+    pub(crate) hides_subtree_self: bool,
+    pub(crate) parent_scale: (f32, f32),
+    pub(crate) scale: (f32, f32),
+    pub(crate) origin_unscrolled: (f32, f32),
+    pub(crate) scrollers: Rc<[ScrollLink]>,
+    pub(crate) accessible_ancestor: bool,
+    pub(crate) hidden_by_accessible_ancestor: bool,
+    pub(crate) hidden_by_hidden_ancestor: bool,
+    pub(crate) hidden_by_modal_sibling: bool,
+    pub(crate) hidden_by_hiding_ancestor: bool,
+}
+
+impl Default for Inherited {
+    fn default() -> Self {
+        Self {
+            window_control_area: None,
+            ignores_pointer: false,
+            window_top_inset: 0.0,
+            parent_scale: (1.0, 1.0),
+            scale: (1.0, 1.0),
+            origin_unscrolled: (0.0, 0.0),
+            scrollers: Rc::from(Vec::new()),
+            accessible_ancestor: false,
+            hidden_by_accessible_ancestor: false,
+            hidden_by_hidden_ancestor: false,
+            hidden_by_modal_sibling: false,
+            hidden_by_hiding_ancestor: false,
+            hides_subtree_self: false,
+        }
+    }
+}
+
+impl Inherited {
+    pub(crate) fn same(&self, other: &Inherited) -> bool {
+        self.same_render_affecting(other)
+            && self.origin_unscrolled == other.origin_unscrolled
+            && self.scrollers.len() == other.scrollers.len()
+            && self
+                .scrollers
+                .iter()
+                .zip(other.scrollers.iter())
+                .all(|(left, right)| {
+                    Rc::ptr_eq(&left.position, &right.position) && left.scale == right.scale
+                })
+    }
+
+    pub(crate) fn same_render_affecting(&self, other: &Inherited) -> bool {
+        self.window_control_area == other.window_control_area
+            && self.ignores_pointer == other.ignores_pointer
+            && self.parent_scale == other.parent_scale
+            && self.scale == other.scale
+            && self.accessible_ancestor == other.accessible_ancestor
+            && self.hidden_by_accessible_ancestor == other.hidden_by_accessible_ancestor
+            && self.hidden_by_hidden_ancestor == other.hidden_by_hidden_ancestor
+            && self.hidden_by_modal_sibling == other.hidden_by_modal_sibling
+            && self.hidden_by_hiding_ancestor == other.hidden_by_hiding_ancestor
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct InheritInput {
+    pub(crate) origin_frame: (f32, f32),
+    pub(crate) transform: (f32, f32, f32, f32),
+    pub(crate) scroll: Option<Rc<Cell<Point<f32>>>>,
+    pub(crate) slot_shift: Option<Rc<Cell<Point<f32>>>>,
+    pub(crate) accessible: bool,
+    pub(crate) hides_descendants: bool,
+    pub(crate) hides_subtree: bool,
+    pub(crate) other_modal_child: bool,
+    pub(crate) focusable_or_accessible: bool,
+    pub(crate) window_control: WindowControlRole,
+    pub(crate) ignores_pointer: bool,
+}
+
+pub(crate) fn inherit(
+    parent: Option<(&Inherited, &InheritInput)>,
+    own: &InheritInput,
+) -> Inherited {
+    let mut inherited = Inherited {
+        parent_scale: parent.map_or((1.0, 1.0), |(parent, _)| parent.scale),
+        ignores_pointer: own.ignores_pointer
+            || parent.is_some_and(|(parent, _)| parent.ignores_pointer),
+        ..Inherited::default()
+    };
+    match parent {
+        Some((parent, input)) => {
+            inherited.origin_unscrolled = (
+                parent.origin_unscrolled.0
+                    + inherited.parent_scale.0 * (own.origin_frame.0 + own.transform.2),
+                parent.origin_unscrolled.1
+                    + inherited.parent_scale.1 * (own.origin_frame.1 + own.transform.3),
+            );
+            inherited.scrollers = match &input.scroll {
+                Some(position) => {
+                    let mut links = parent.scrollers.to_vec();
+                    links.push(ScrollLink {
+                        position: position.clone(),
+                        scale: inherited.parent_scale,
+                    });
+                    Rc::from(links)
+                }
+                None => parent.scrollers.clone(),
+            };
+            if let Some(shift) = &own.slot_shift {
+                let mut links = inherited.scrollers.to_vec();
+                links.push(ScrollLink {
+                    position: shift.clone(),
+                    scale: inherited.parent_scale,
+                });
+                inherited.scrollers = Rc::from(links);
+            }
+            inherited.accessible_ancestor = parent.accessible_ancestor || input.accessible;
+            inherited.hidden_by_hidden_ancestor =
+                parent.hidden_by_hidden_ancestor || input.hides_descendants;
+            inherited.hidden_by_modal_sibling =
+                parent.hidden_by_modal_sibling || input.other_modal_child;
+            inherited.hidden_by_hiding_ancestor =
+                parent.hidden_by_hiding_ancestor || input.hides_subtree;
+            inherited.window_control_area = match input.window_control {
+                WindowControlRole::Claims(area) => Some(area),
+                WindowControlRole::TakesPress => None,
+                WindowControlRole::Passive => parent.window_control_area,
+            };
+        }
+        None => {
+            inherited.origin_unscrolled = (
+                own.origin_frame.0 + own.transform.2,
+                own.origin_frame.1 + own.transform.3,
+            );
+        }
+    }
+    inherited.scale = (
+        inherited.parent_scale.0 * own.transform.0,
+        inherited.parent_scale.1 * own.transform.1,
+    );
+    inherited.hidden_by_accessible_ancestor =
+        !own.focusable_or_accessible && inherited.accessible_ancestor;
+    inherited
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OriginStep {
+    pub(crate) frame: (f32, f32),
+    pub(crate) transform: (f32, f32, f32, f32),
+    pub(crate) scroll: (f32, f32),
+    pub(crate) is_scroll: bool,
+}
+
+pub(crate) fn accumulate_origin(chain: &[OriginStep]) -> (f32, f32) {
+    let (mut x, mut y, mut scale_x, mut scale_y) = (0.0f32, 0.0f32, 1.0f32, 1.0f32);
+    let mut parent_scroll = (0.0f32, 0.0f32);
+    for step in chain {
+        let (local_scale_x, local_scale_y, translate_x, translate_y) = step.transform;
+        x += scale_x * (step.frame.0 - parent_scroll.0 + translate_x);
+        y += scale_y * (step.frame.1 - parent_scroll.1 + translate_y);
+        scale_x *= local_scale_x;
+        scale_y *= local_scale_y;
+        parent_scroll = if step.is_scroll {
+            step.scroll
+        } else {
+            (0.0, 0.0)
+        };
+    }
+    (x, y)
+}
+
+thread_local! {
+    #[cfg(test)]
+    static SNAPSHOT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_snapshot_count() {
+    SNAPSHOT_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_count() -> usize {
+    SNAPSHOT_COUNT.with(|count| count.get())
+}
+
+pub(crate) fn dispatch_key(
+    tag: i32,
+    event_type: &str,
+    key: &gpui::Keystroke,
+    repeat: bool,
+    cx: &App,
+) {
+    report_key(
+        tag,
+        event_type,
+        &KeyName {
+            key: crate::desktop::keymap::normalise_web_key(&key.key, key.modifiers.shift),
+            gpui_key: key.key.as_str(),
+            code: crate::desktop::keymap::web_code(&key.key),
+            key_code: crate::desktop::keymap::key_code(&key.key),
+        },
+        repeat,
+        &key.modifiers,
+        cx,
+    );
+}
+
+pub(crate) fn dispatch_modifier(
+    tag: i32,
+    change: crate::modifier_keys::Change,
+    modifiers: &gpui::Modifiers,
+    cx: &App,
+) {
+    let key = change.key;
+    report_key(
+        tag,
+        if change.pressed {
+            "topKeyDown"
+        } else {
+            "topKeyUp"
+        },
+        &KeyName {
+            key: key.key().to_owned(),
+            gpui_key: key.gpui_key(),
+            code: key.code().to_owned(),
+            key_code: key.key_code(),
+        },
+        false,
+        modifiers,
+        cx,
+    );
+}
+
+struct KeyName<'a> {
+    key: String,
+    gpui_key: &'a str,
+    code: String,
+    key_code: u32,
+}
+
+fn report_key(
+    tag: i32,
+    event_type: &str,
+    name: &KeyName,
+    repeat: bool,
+    modifiers: &gpui::Modifiers,
+    cx: &App,
+) {
+    let Some(store) = cx.try_global::<crate::store::StoreGlobal>() else {
+        return;
+    };
+    let host = store.0.read(cx).host.clone();
+    host.dispatch_event(
+        tag,
+        event_type,
+        &serde_json::json!({
+            "key": name.key,
+            "gpuiKey": name.gpui_key,
+            "code": name.code,
+            "keyCode": name.key_code,
+            "repeat": repeat,
+            "shiftKey": modifiers.shift,
+            "ctrlKey": modifiers.control,
+            "altKey": modifiers.alt,
+            "metaKey": modifiers.platform,
+        }),
+    );
+}
+
+pub(crate) static RENDER_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Queues one delivery of the host reports made during this frame's renders.
+pub(crate) fn schedule_frame_host_report_flush(
+    reports: &crate::store::HostReportQueue,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if reports.is_empty() || reports.claim_flush() {
+        return;
+    }
+    let reports = reports.clone();
+    window.defer(cx, move |_window, cx| {
+        reports.release_flush();
+        match crate::store::store_from(cx) {
+            Some(store) => crate::store::flush_host_reports(&store, cx),
+            None => {
+                let _ = reports.take();
+            }
+        }
+    });
+}
+
+pub(crate) fn rounded_ring(
+    width: f32,
+    height: f32,
+    offset: f32,
+    ring: f32,
+    argb: u32,
+    radii: [f32; 4],
+    scale: f32,
+) -> gpui::Div {
+    let reach = (offset + ring) * scale;
+    let mut element = div()
+        .absolute()
+        .left(px(-reach))
+        .top(px(-reach))
+        .w(px(width + 2.0 * reach))
+        .h(px(height + 2.0 * reach))
+        .border(px(ring * scale))
+        .border_color(style::color(argb));
+    let corners = &mut element.style().corner_radii;
+    let outer = |radius: f32| {
+        if radius > 0.0 {
+            px(((radius + offset).max(0.0) + ring) * scale).into()
+        } else {
+            px(0.0).into()
+        }
+    };
+    corners.top_left = Some(outer(radii[0]));
+    corners.top_right = Some(outer(radii[1]));
+    corners.bottom_right = Some(outer(radii[2]));
+    corners.bottom_left = Some(outer(radii[3]));
+    element
+}
+
+pub(crate) fn rule_segments(
+    x: f32,
+    y: f32,
+    length: f32,
+    thickness: f32,
+    horizontal: bool,
+    argb: u32,
+    style: u8,
+) -> Vec<gpui::Div> {
+    let mut rules = Vec::new();
+    for (offset, painted) in rule_segment_spans(length, thickness, style) {
+        let (left, top, width, height) = if horizontal {
+            (x + offset, y, painted, thickness)
+        } else {
+            (x, y + offset, thickness, painted)
+        };
+        rules.push(
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(width))
+                .h(px(height))
+                .bg(style::color(argb)),
+        );
+    }
+    rules
+}
+
+fn rule_segment_spans(length: f32, thickness: f32, style: u8) -> Vec<(f32, f32)> {
+    if !length.is_finite() || !thickness.is_finite() || length <= 0.0 || thickness <= 0.0 {
+        return Vec::new();
+    }
+    let (segment, gap) = match style {
+        1 => (thickness, thickness),
+        2 => (thickness * 3.0, thickness * 2.0),
+        _ => (length, 0.0),
+    };
+    let mut spans = Vec::new();
+    let mut offset = 0.0;
+    while offset < length {
+        let painted = segment.min(length - offset);
+        spans.push((offset, painted));
+        offset += painted + gap;
+    }
+    spans
+}
+
+struct GradientCache {
+    json: String,
+    size: (u32, u32),
+    image: Option<std::sync::Arc<gpui::RenderImage>>,
+}
+
+const GRADIENT_RASTER_LIMIT: u32 = 512;
+
+/// What a scroll view keeps besides its spec.
+pub(crate) struct ScrollParts {
+    pub(crate) position: Rc<Cell<Point<f32>>>,
+    pub(crate) indicator: Option<Entity<crate::scroll_indicator::ScrollIndicator>>,
+    pub(crate) indicator_horizontal: bool,
+    pub(crate) indicator_config_key: Option<(
+        crate::scroll_indicator::ScrollbarSpec,
+        Option<i32>,
+        (f32, f32),
+        (f32, f32),
+        (f32, f32),
+    )>,
+    pub(crate) programmatic: Rc<Cell<bool>>,
+    pub(crate) scrollbar: crate::scroll_indicator::ScrollbarSpec,
+    pub(crate) scrollbar_tag: Option<i32>,
+    pub(crate) sync_generation: Rc<Cell<u64>>,
+    pub(crate) sync_pending: Rc<Cell<bool>>,
+    pub(crate) emit: Rc<ScrollEmit>,
+    pub(crate) handle: gpui::ScrollHandle,
+    pub(crate) handle_stale: bool,
+    pub(crate) gesture: Rc<std::cell::RefCell<ScrollGesture>>,
+}
+
+impl ScrollParts {
+    pub(crate) fn at(position: Point<f32>) -> Self {
+        Self {
+            position: Rc::new(Cell::new(position)),
+            indicator: None,
+            indicator_horizontal: false,
+            indicator_config_key: None,
+            programmatic: Rc::new(Cell::new(false)),
+            scrollbar: crate::scroll_indicator::ScrollbarSpec::default(),
+            scrollbar_tag: None,
+            sync_generation: Rc::new(Cell::new(0)),
+            sync_pending: Rc::new(Cell::new(false)),
+            emit: Rc::default(),
+            handle: gpui::ScrollHandle::new(),
+            handle_stale: true,
+            gesture: Rc::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ScrollGesture {
+    dragging: bool,
+    after_drag: bool,
+    momentum: bool,
+    wheel: bool,
+    generation: u64,
+    drag_start: Option<f32>,
+    samples: Vec<(std::time::Instant, f32)>,
+}
+
+pub(crate) fn is_translucent(opacity: f32) -> bool {
+    opacity > 0.0 && opacity < 1.0
+}
+
+#[derive(Default)]
+pub(crate) struct ScrollEmit {
+    last: Cell<Option<std::time::Instant>>,
+    waiting: Cell<bool>,
+    frame: Cell<u64>,
+    sent_this_frame: Cell<bool>,
+    held: Cell<bool>,
+}
+
+const FRAME: std::time::Duration = std::time::Duration::from_millis(17);
+const NO_FRAME: std::time::Duration = std::time::Duration::from_millis(34);
+const SCROLL_STATE_SYNC_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+const SCROLL_REST_REPORT_DELAY: Duration = Duration::from_millis(150);
+const SCROLL_IDLE: std::time::Duration = std::time::Duration::from_millis(120);
+#[cfg(not(target_os = "macos"))]
+const FLICK_IDLE: std::time::Duration = std::time::Duration::from_millis(40);
+
+fn scroll_payload(
+    offset: Point<f32>,
+    content: (f32, f32),
+    viewport: (f32, f32),
+) -> serde_json::Value {
+    serde_json::json!({
+        "contentOffset": {"x": offset.x, "y": offset.y},
+        "contentSize": {"width": content.0, "height": content.1},
+        "layoutMeasurement": {"width": viewport.0, "height": viewport.1},
+        "zoomScale": 1
+    })
+}
+
+fn report_rest(
+    cx: &App,
+    generation: Rc<Cell<u64>>,
+    position: Rc<Cell<Point<f32>>>,
+    send: impl FnOnce(Point<f32>) + 'static,
+) {
+    let expected = generation.get();
+    let executor = cx.background_executor().clone();
+    cx.foreground_executor()
+        .spawn(async move {
+            executor.timer(SCROLL_REST_REPORT_DELAY).await;
+            if generation.get() == expected {
+                send(position.get());
+            }
+        })
+        .detach();
+}
+
+fn send_once_a_frame(emit: &Rc<ScrollEmit>, send: Rc<dyn Fn()>, window: &mut Window, cx: &mut App) {
+    if emit.sent_this_frame.replace(true) {
+        emit.held.set(true);
+        return;
+    }
+    send();
+    let frame = emit.frame.get() + 1;
+    emit.frame.set(frame);
+    let end = {
+        let emit = emit.clone();
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            if emit.frame.get() != frame || !emit.sent_this_frame.replace(false) {
+                return;
+            }
+            if emit.held.replace(false) {
+                send_once_a_frame(&emit, send.clone(), window, cx);
+            }
+        })
+    };
+    let on_frame = end.clone();
+    window.on_next_frame(move |window, cx| on_frame(window, cx));
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(NO_FRAME).await;
+            let _ = cx.update(|window, cx| end(window, cx));
+        })
+        .detach();
+}
+
+fn follow_user_scroll(tree: &Rc<RefCell<NodeTree>>, tag: i32, offset: Point<f32>, cx: &mut App) {
+    if tree.borrow().nodes.contains_key(&tag) {
+        crate::live_scroll::publish(tag, offset.x, offset.y);
+    }
+    crate::events::retarget_hover_after_scroll(cx);
+}
+
+/// Unified direct-offset scroller: computes bounds from Yoga content/viewport
+/// dimensions, chains unhandled wheel events at edges, and notifies only its
+/// owning `RNBoundaryView`.
+pub(crate) struct DirectScroller {
+    tag: i32,
+    position: Rc<Cell<Point<f32>>>,
+    handle: gpui::ScrollHandle,
+    sync_generation: Rc<Cell<u64>>,
+    sync_pending: Rc<Cell<bool>>,
+    emit: Rc<ScrollEmit>,
+    event_throttle: std::time::Duration,
+    content_size: (f32, f32),
+    viewport: (f32, f32),
+    scale: (f32, f32),
+    event: Option<String>,
+    horizontal: bool,
+    snap: Option<crate::scroll_snap::SnapSpec>,
+    gesture: Rc<std::cell::RefCell<ScrollGesture>>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    deceleration: f32,
+    redraws: Option<WeakEntity<RNBoundaryView>>,
+    tree: Rc<RefCell<NodeTree>>,
+}
+
+impl DirectScroller {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        tag: i32,
+        position: Rc<Cell<Point<f32>>>,
+        handle: gpui::ScrollHandle,
+        sync_generation: Rc<Cell<u64>>,
+        sync_pending: Rc<Cell<bool>>,
+        emit: Rc<ScrollEmit>,
+        event_throttle: std::time::Duration,
+        content_size: (f32, f32),
+        viewport: (f32, f32),
+        scale: (f32, f32),
+        event: Option<String>,
+        horizontal: bool,
+        snap: Option<crate::scroll_snap::SnapSpec>,
+        gesture: Rc<std::cell::RefCell<ScrollGesture>>,
+        deceleration: f32,
+        redraws: Option<WeakEntity<RNBoundaryView>>,
+        tree: Rc<RefCell<NodeTree>>,
+    ) -> Self {
+        Self {
+            tag,
+            position,
+            handle,
+            sync_generation,
+            sync_pending,
+            emit,
+            event_throttle,
+            content_size,
+            viewport,
+            scale,
+            event,
+            horizontal,
+            snap,
+            gesture,
+            deceleration,
+            redraws,
+            tree,
+        }
+    }
+
+    fn max_scroll(&self) -> (f32, f32) {
+        (
+            (self.content_size.0 - self.viewport.0).max(0.0),
+            (self.content_size.1 - self.viewport.1).max(0.0),
+        )
+    }
+
+    fn payload(&self) -> serde_json::Value {
+        let offset = self.position.get();
+        serde_json::json!({
+            "contentOffset": {"x": offset.x, "y": offset.y},
+            "contentSize": {"width": self.content_size.0, "height": self.content_size.1},
+            "layoutMeasurement": {"width": self.viewport.0, "height": self.viewport.1},
+            "velocity": {"x": 0, "y": 0},
+            "zoomScale": 1
+        })
+    }
+
+    fn emit(&self, event: &str, cx: &App) {
+        if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
+            store
+                .0
+                .read(cx)
+                .host
+                .dispatch_event(self.tag, event, &self.payload());
+        }
+    }
+
+    fn wheel_along(&self, event: &gpui::ScrollEvent) -> f32 {
+        let delta = event.delta.pixel_delta(px(20.));
+        if !self.horizontal {
+            f32::from(delta.y)
+        } else if f32::from(delta.x) == 0.0 && event.modifiers.shift {
+            f32::from(delta.y)
+        } else {
+            f32::from(delta.x)
+        }
+    }
+
+    fn main_offset(&self) -> f32 {
+        let offset = self.position.get();
+        if self.horizontal {
+            offset.x
+        } else {
+            offset.y
+        }
+    }
+
+    /// Handles a wheel/trackpad event directly against Yoga content/viewport
+    /// extents. Only stops propagation when this scroll view actually moved or
+    /// is actively tracking a drag gesture, allowing nested scroll views to
+    /// chain at edges.
+    pub(crate) fn handle_wheel_event(
+        self: &Rc<Self>,
+        event: &gpui::ScrollEvent,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let at = std::time::Instant::now();
+        let along_px = self.wheel_along(event);
+        let max = self.max_scroll();
+        let old = self.position.get();
+        let next = if self.horizontal {
+            point(
+                (old.x - along_px / self.scale.0.max(f32::EPSILON)).clamp(0.0, max.0),
+                old.y,
+            )
+        } else {
+            point(
+                old.x,
+                (old.y - along_px / self.scale.1.max(f32::EPSILON)).clamp(0.0, max.1),
+            )
+        };
+        let moved = (next.x - old.x).abs() >= 0.01 || (next.y - old.y).abs() >= 0.01;
+        let is_gesture_active = {
+            let g = self.gesture.borrow();
+            g.dragging || g.after_drag || g.momentum
+        };
+
+        if moved {
+            self.position.set(next);
+            self.handle.set_offset(point(
+                px(-next.x * self.scale.0),
+                px(-next.y * self.scale.1),
+            ));
+            self.on_wheel(event, window, cx);
+            self.sample_flick(event, at, true);
+            self.sync_direct(next, window, cx);
+            cx.stop_propagation();
+        } else {
+            if event.touch_phase != gpui::TouchPhase::Moved || is_gesture_active {
+                self.on_wheel(event, window, cx);
+            }
+            self.sample_flick(event, at, false);
+            if self.gesture.borrow().dragging {
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    /// Applies an offset chosen by `ScrollIndicator` thumb drag or track page.
+    pub(crate) fn apply_handle_offset(
+        &self,
+        offset: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let max = self.max_scroll();
+        let next = point(
+            (-f32::from(offset.x) / self.scale.0.max(f32::EPSILON)).clamp(0.0, max.0),
+            (-f32::from(offset.y) / self.scale.1.max(f32::EPSILON)).clamp(0.0, max.1),
+        );
+        let old = self.position.get();
+        if (next.x - old.x).abs() < 0.01 && (next.y - old.y).abs() < 0.01 {
+            return;
+        }
+        self.position.set(next);
+        self.handle.set_offset(point(
+            px(-next.x * self.scale.0),
+            px(-next.y * self.scale.1),
+        ));
+        self.sync_direct(next, window, cx);
+    }
+
+    fn sample_flick(&self, event: &gpui::ScrollEvent, at: std::time::Instant, moved: bool) {
+        let mut gesture = self.gesture.borrow_mut();
+        if !gesture.wheel || event.touch_phase != gpui::TouchPhase::Moved {
+            return;
+        }
+        if matches!(event.delta, gpui::ScrollDelta::Pixels(_)) && moved {
+            crate::scroll_momentum::push_sample(&mut gesture.samples, at, self.wheel_along(event));
+        } else {
+            gesture.samples.clear();
+        }
+    }
+
+    fn on_wheel(self: &Rc<Self>, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut App) {
+        let generation = {
+            let mut gesture = self.gesture.borrow_mut();
+            gesture.generation += 1;
+            match event.touch_phase {
+                gpui::TouchPhase::Started => {
+                    if gesture.momentum {
+                        gesture.momentum = false;
+                        self.emit("topMomentumScrollEnd", cx);
+                    }
+                    gesture.dragging = true;
+                    gesture.after_drag = false;
+                    gesture.wheel = false;
+                    gesture.drag_start = Some(self.main_offset());
+                    self.emit("topScrollBeginDrag", cx);
+                }
+                gpui::TouchPhase::Moved => {
+                    if gesture.dragging {
+                    } else if gesture.after_drag {
+                        if !gesture.momentum {
+                            gesture.momentum = true;
+                            self.emit("topMomentumScrollBegin", cx);
+                        }
+                    } else {
+                        gesture.wheel = true;
+                    }
+                }
+                _ => {
+                    if gesture.dragging {
+                        gesture.dragging = false;
+                        gesture.after_drag = true;
+                        self.emit("topScrollEndDrag", cx);
+                    }
+                }
+            }
+            gesture.generation
+        };
+        let handle = window.window_handle();
+        #[cfg(not(target_os = "macos"))]
+        {
+            let scroller = self.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(FLICK_IDLE).await;
+                let _ = cx.update_window(handle, |_, window, cx| {
+                    scroller.carry_on(generation, window, cx)
+                });
+            })
+            .detach();
+        }
+        let scroller = self.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(SCROLL_IDLE).await;
+            let _ = cx.update_window(handle, |_, window, cx| {
+                scroller.settle(generation, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn carry_on(self: &Rc<Self>, generation: u64, window: &mut Window, cx: &mut App) {
+        let speed = {
+            let mut gesture = self.gesture.borrow_mut();
+            if gesture.generation != generation || gesture.dragging || !gesture.wheel {
+                return;
+            }
+            let samples = std::mem::take(&mut gesture.samples);
+            let Some(speed) = crate::scroll_momentum::flick_speed(&samples) else {
+                return;
+            };
+            gesture.momentum = true;
+            speed
+        };
+        self.emit("topMomentumScrollBegin", cx);
+        let handle = window.window_handle();
+        let scroller = self.clone();
+        cx.spawn(async move |cx| {
+            const TICK: u64 = 16;
+            let mut speed = speed;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(TICK))
+                    .await;
+                let (distance, next) =
+                    crate::scroll_momentum::step(speed, scroller.deceleration, TICK as f32);
+                speed = next;
+                let carried = cx
+                    .update_window(handle, |_, window, cx| {
+                        if scroller.gesture.borrow().generation != generation {
+                            return false;
+                        }
+                        if let Some(next_offset) = scroller.shift_by(distance) {
+                            scroller.sync_direct(next_offset, window, cx);
+                            !crate::scroll_momentum::stopped(speed)
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !carried {
+                    break;
+                }
+            }
+            let _ = cx.update_window(handle, |_, window, cx| {
+                scroller.settle(generation, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn shift_by(&self, distance: f32) -> Option<Point<f32>> {
+        let old = self.position.get();
+        let max = self.max_scroll();
+        let next = if self.horizontal {
+            point(
+                (old.x - distance / self.scale.0.max(f32::EPSILON)).clamp(0.0, max.0),
+                old.y,
+            )
+        } else {
+            point(
+                old.x,
+                (old.y - distance / self.scale.1.max(f32::EPSILON)).clamp(0.0, max.1),
+            )
+        };
+        if (next.x - old.x).abs() < 0.01 && (next.y - old.y).abs() < 0.01 {
+            return None;
+        }
+        self.position.set(next);
+        self.handle.set_offset(point(
+            px(-next.x * self.scale.0),
+            px(-next.y * self.scale.1),
+        ));
+        Some(next)
+    }
+
+    fn settle(self: &Rc<Self>, generation: u64, window: &mut Window, cx: &mut App) {
+        let (moved_by_wheel, drag_start) = {
+            let mut gesture = self.gesture.borrow_mut();
+            if gesture.generation != generation || gesture.dragging {
+                return;
+            }
+            if gesture.momentum {
+                gesture.momentum = false;
+                self.emit("topMomentumScrollEnd", cx);
+                if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
+                    store.0.read(cx).frame_hook.arm(window);
+                }
+            }
+            let result = (gesture.wheel, gesture.drag_start.take());
+            gesture.after_drag = false;
+            gesture.wheel = false;
+            result
+        };
+        let _ = moved_by_wheel;
+        let Some(snap) = self.snap.as_ref() else {
+            return;
+        };
+        let (viewport, content) = if self.horizontal {
+            (self.viewport.0, self.content_size.0)
+        } else {
+            (self.viewport.1, self.content_size.1)
+        };
+        let from = self.main_offset();
+        let target = snap.target(from, drag_start, viewport, content);
+        if (target - from).abs() < 0.5 {
+            return;
+        }
+        self.animate_to(from, target, window, cx);
+    }
+
+    fn animate_to(self: &Rc<Self>, from: f32, to: f32, window: &mut Window, cx: &mut App) {
+        const STEPS: u32 = 10;
+        let handle = window.window_handle();
+        let scroller = self.clone();
+        let generation = self.gesture.borrow().generation;
+        cx.spawn(async move |cx| {
+            for step in 1..=STEPS {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(15))
+                    .await;
+                if scroller.gesture.borrow().generation != generation {
+                    return;
+                }
+                let t = step as f32 / STEPS as f32;
+                let eased = 1.0 - (1.0 - t) * (1.0 - t);
+                let value = from + (to - from) * eased;
+                let _ = cx.update_window(handle, |_, window, cx| {
+                    let old = scroller.position.get();
+                    let max = scroller.max_scroll();
+                    let next = if scroller.horizontal {
+                        point(value.clamp(0.0, max.0), old.y)
+                    } else {
+                        point(old.x, value.clamp(0.0, max.1))
+                    };
+                    if (next.x - old.x).abs() < 0.01 && (next.y - old.y).abs() < 0.01 {
+                        return;
+                    }
+                    scroller.position.set(next);
+                    scroller.handle.set_offset(point(
+                        px(-next.x * scroller.scale.0),
+                        px(-next.y * scroller.scale.1),
+                    ));
+                    scroller.sync_direct(next, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn sync_direct(&self, offset: Point<f32>, window: &mut Window, cx: &mut App) {
+        if let Some(view) = &self.redraws {
+            let _ = view.update(cx, |_, cx| cx.notify());
+        }
+        follow_user_scroll(&self.tree, self.tag, offset, cx);
+        let Some(store) = cx.try_global::<crate::store::StoreGlobal>() else {
+            return;
+        };
+        let (host, frame_hook) = {
+            let store = store.0.read(cx);
+            (store.host.clone(), store.frame_hook.clone())
+        };
+        if let Some(event) = &self.event {
+            let send: Rc<dyn Fn()> = {
+                let (position, host, event, tag) =
+                    (self.position.clone(), host.clone(), event.clone(), self.tag);
+                let (content, viewport) = (self.content_size, self.viewport);
+                Rc::new(move || {
+                    let payload = scroll_payload(position.get(), content, viewport);
+                    host.dispatch_event(tag, &event, &payload);
+                })
+            };
+            let since = self.emit.last.get().map(|at| at.elapsed());
+            match since {
+                _ if self.event_throttle.is_zero() => send(),
+                _ if self.event_throttle <= FRAME => {
+                    send_once_a_frame(&self.emit, send, window, cx)
+                }
+                Some(since) if since < self.event_throttle => {
+                    if !self.emit.waiting.replace(true) {
+                        let emit = self.emit.clone();
+                        let wait = self.event_throttle - since;
+                        let sent_before = self.emit.last.get();
+                        cx.spawn(async move |cx| {
+                            cx.background_executor().timer(wait).await;
+                            emit.waiting.set(false);
+                            if emit.last.get() != sent_before {
+                                return;
+                            }
+                            emit.last.set(Some(std::time::Instant::now()));
+                            send();
+                        })
+                        .detach();
+                    }
+                }
+                _ => {
+                    self.emit.last.set(Some(std::time::Instant::now()));
+                    send();
+                }
+            }
+        }
+        crate::virtual_view::update(cx);
+        frame_hook.arm(window);
+        let generation = self.sync_generation.get() + 1;
+        self.sync_generation.set(generation);
+        self.sync_pending.set(true);
+        if let Some(event) = self.event.clone() {
+            let (host, tag) = (host.clone(), self.tag);
+            let (content, viewport) = (self.content_size, self.viewport);
+            report_rest(
+                cx,
+                self.sync_generation.clone(),
+                self.position.clone(),
+                move |offset| {
+                    host.dispatch_event(tag, &event, &scroll_payload(offset, content, viewport))
+                },
+            );
+        }
+        let (tag, position, sync_generation, pending) = (
+            self.tag,
+            self.position.clone(),
+            self.sync_generation.clone(),
+            self.sync_pending.clone(),
+        );
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(SCROLL_STATE_SYNC_DELAY)
+                .await;
+            if sync_generation.get() == generation && pending.replace(false) {
+                let offset = position.get();
+                host.set_scroll_offset(tag, offset.x, offset.y);
+            }
+        })
+        .detach();
+    }
+}
+
+pub(crate) fn decode_data_image(data: &str) -> Option<gpui::Image> {
+    use base64::Engine;
+    let (metadata, payload) = data.split_once(',')?;
+    if !metadata.ends_with(";base64") {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .ok()?;
+    let mime = metadata.strip_prefix("image/")?.trim_end_matches(";base64");
+    let format = match mime {
+        "png" => gpui::ImageFormat::Png,
+        "jpeg" | "jpg" => gpui::ImageFormat::Jpeg,
+        "webp" => gpui::ImageFormat::Webp,
+        "gif" => gpui::ImageFormat::Gif,
+        "svg+xml" | "svg" => gpui::ImageFormat::Svg,
+        "bmp" => gpui::ImageFormat::Bmp,
+        "tiff" | "tif" => gpui::ImageFormat::Tiff,
+        "ico" => gpui::ImageFormat::Ico,
+        _ => return None,
+    };
+    Some(gpui::Image::from_bytes(format, bytes))
+}
+
+pub(crate) fn scaled_font_size(font_size: f32, scale: f32) -> f32 {
+    if scale == 1.0 {
+        return font_size;
+    }
+    (font_size * scale * 4.0).round() / 4.0
+}
+
+trait DragRegionWindow {
+    fn is_resizable(&self) -> bool;
+    fn start_window_move(&self);
+    fn titlebar_double_click(&self);
+    fn zoom_window(&self);
+}
+
+impl DragRegionWindow for Window {
+    fn is_resizable(&self) -> bool {
+        Window::is_resizable(self)
+    }
+
+    fn start_window_move(&self) {
+        Window::start_window_move(self);
+    }
+
+    fn titlebar_double_click(&self) {
+        Window::titlebar_double_click(self);
+    }
+
+    fn zoom_window(&self) {
+        Window::zoom_window(self);
+    }
+}
+
+fn handle_drag_region_press(window: &impl DragRegionWindow, click_count: usize, is_linux: bool) {
+    if click_count >= 2 {
+        if is_linux {
+            if window.is_resizable() {
+                window.zoom_window();
+            }
+        } else {
+            window.titlebar_double_click();
+        }
+    } else {
+        window.start_window_move();
+    }
 }
 
 #[cfg(test)]
@@ -2764,270 +4254,6 @@ mod accessibility_role_tests {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct ScrollLink {
-    pub(crate) position: Rc<Cell<Point<f32>>>,
-    pub(crate) scale: (f32, f32),
-}
-
-fn json_hash(json: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    json.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// The component name `name`, shared with every node of that component.
-fn intern_component(name: &str) -> gpui::SharedString {
-    thread_local! {
-        static NAMES: std::cell::RefCell<std::collections::HashSet<gpui::SharedString>> =
-            std::cell::RefCell::default();
-    }
-    NAMES.with_borrow_mut(|names| {
-        if let Some(name) = names.get(name) {
-            return name.clone();
-        }
-        let name = gpui::SharedString::from(name.to_string());
-        names.insert(name.clone());
-        name
-    })
-}
-
-/// A node's parsed extension props, every node without any sharing one `null`.
-fn shared_extension_props(props: serde_json::Value) -> std::sync::Arc<serde_json::Value> {
-    static NULL: std::sync::LazyLock<std::sync::Arc<serde_json::Value>> =
-        std::sync::LazyLock::new(|| std::sync::Arc::new(serde_json::Value::Null));
-    if props.is_null() {
-        NULL.clone()
-    } else {
-        std::sync::Arc::new(props)
-    }
-}
-
-thread_local! {
-    /// The listeners of nodes without a component renderer, one set for each
-    /// key: they take the node they run for, so nodes alike share them.
-    static SHARED_POINTER_HANDLERS: std::cell::RefCell<Vec<(PointerHandlersKey, Rc<PointerHandlers>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// What a node's pointer listeners are built from, besides the node itself.
-#[derive(Clone, Copy, PartialEq)]
-struct PointerHandlersKey {
-    role: WindowControlRole,
-    inherited_area: Option<gpui::WindowControlArea>,
-    pointer_events: u8,
-    drags: bool,
-    os_owns_press: bool,
-}
-
-/// What a node does with a press, as far as the window's own controls go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WindowControlRole {
-    /// A drag region or a caption button: the press is the window's.
-    Claims(gpui::WindowControlArea),
-    /// A button, a text input, a scroll view: the press is the node's.
-    TakesPress,
-    /// Neither: the press belongs to whatever area contains the node.
-    Passive,
-}
-
-#[derive(Clone)]
-pub(crate) struct Inherited {
-    /// The window-control area a passive node falls inside, from its nearest
-    /// ancestor that either claims one or takes the press itself.
-    pub(crate) window_control_area: Option<gpui::WindowControlArea>,
-    /// The node or an ancestor is `pointerEvents: 'none'`.
-    pub(crate) ignores_pointer: bool,
-    pub(crate) window_top_inset: f32,
-    pub(crate) hides_subtree_self: bool,
-    pub(crate) parent_scale: (f32, f32),
-    pub(crate) scale: (f32, f32),
-    pub(crate) origin_unscrolled: (f32, f32),
-    pub(crate) scrollers: Rc<[ScrollLink]>,
-    pub(crate) accessible_ancestor: bool,
-    pub(crate) hidden_by_accessible_ancestor: bool,
-    pub(crate) hidden_by_hidden_ancestor: bool,
-    pub(crate) hidden_by_modal_sibling: bool,
-    pub(crate) hidden_by_hiding_ancestor: bool,
-}
-
-impl Default for Inherited {
-    fn default() -> Self {
-        Self {
-            window_control_area: None,
-            ignores_pointer: false,
-            window_top_inset: 0.0,
-            parent_scale: (1.0, 1.0),
-            scale: (1.0, 1.0),
-            origin_unscrolled: (0.0, 0.0),
-            scrollers: Rc::from(Vec::new()),
-            accessible_ancestor: false,
-            hidden_by_accessible_ancestor: false,
-            hidden_by_hidden_ancestor: false,
-            hidden_by_modal_sibling: false,
-            hidden_by_hiding_ancestor: false,
-            hides_subtree_self: false,
-        }
-    }
-}
-
-impl Inherited {
-    pub(crate) fn same(&self, other: &Inherited) -> bool {
-        self.same_render_affecting(other)
-            && self.origin_unscrolled == other.origin_unscrolled
-            && self.scrollers.len() == other.scrollers.len()
-            && self
-                .scrollers
-                .iter()
-                .zip(other.scrollers.iter())
-                .all(|(left, right)| {
-                    Rc::ptr_eq(&left.position, &right.position) && left.scale == right.scale
-                })
-    }
-
-    pub(crate) fn same_render_affecting(&self, other: &Inherited) -> bool {
-        self.window_control_area == other.window_control_area
-            && self.ignores_pointer == other.ignores_pointer
-            && self.parent_scale == other.parent_scale
-            && self.scale == other.scale
-            && self.accessible_ancestor == other.accessible_ancestor
-            && self.hidden_by_accessible_ancestor == other.hidden_by_accessible_ancestor
-            && self.hidden_by_hidden_ancestor == other.hidden_by_hidden_ancestor
-            && self.hidden_by_modal_sibling == other.hidden_by_modal_sibling
-            && self.hidden_by_hiding_ancestor == other.hidden_by_hiding_ancestor
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct InheritInput {
-    pub(crate) origin_frame: (f32, f32),
-    pub(crate) transform: (f32, f32, f32, f32),
-    pub(crate) scroll: Option<Rc<Cell<Point<f32>>>>,
-    /// For a native slot: how far its content is moved from where layout put it.
-    pub(crate) slot_shift: Option<Rc<Cell<Point<f32>>>>,
-    pub(crate) accessible: bool,
-    pub(crate) hides_descendants: bool,
-    pub(crate) hides_subtree: bool,
-    pub(crate) other_modal_child: bool,
-    pub(crate) focusable_or_accessible: bool,
-    pub(crate) window_control: WindowControlRole,
-    pub(crate) ignores_pointer: bool,
-}
-
-pub(crate) fn inherit(
-    parent: Option<(&Inherited, &InheritInput)>,
-    own: &InheritInput,
-) -> Inherited {
-    let mut inherited = Inherited {
-        parent_scale: parent.map_or((1.0, 1.0), |(parent, _)| parent.scale),
-        ignores_pointer: own.ignores_pointer
-            || parent.is_some_and(|(parent, _)| parent.ignores_pointer),
-        ..Inherited::default()
-    };
-    match parent {
-        Some((parent, input)) => {
-            // This is `accumulate_origin` with the parent's scroll forced to
-            // zero, so the offset stays a live value the input path subtracts.
-            inherited.origin_unscrolled = (
-                parent.origin_unscrolled.0
-                    + inherited.parent_scale.0 * (own.origin_frame.0 + own.transform.2),
-                parent.origin_unscrolled.1
-                    + inherited.parent_scale.1 * (own.origin_frame.1 + own.transform.3),
-            );
-            inherited.scrollers = match &input.scroll {
-                Some(position) => {
-                    let mut links = parent.scrollers.to_vec();
-                    links.push(ScrollLink {
-                        position: position.clone(),
-                        scale: inherited.parent_scale,
-                    });
-                    Rc::from(links)
-                }
-                None => parent.scrollers.clone(),
-            };
-            if let Some(shift) = &own.slot_shift {
-                let mut links = inherited.scrollers.to_vec();
-                links.push(ScrollLink {
-                    position: shift.clone(),
-                    scale: inherited.parent_scale,
-                });
-                inherited.scrollers = Rc::from(links);
-            }
-            inherited.accessible_ancestor = parent.accessible_ancestor || input.accessible;
-            inherited.hidden_by_hidden_ancestor =
-                parent.hidden_by_hidden_ancestor || input.hides_descendants;
-            inherited.hidden_by_modal_sibling =
-                parent.hidden_by_modal_sibling || input.other_modal_child;
-            inherited.hidden_by_hiding_ancestor =
-                parent.hidden_by_hiding_ancestor || input.hides_subtree;
-            inherited.window_control_area = match input.window_control {
-                WindowControlRole::Claims(area) => Some(area),
-                WindowControlRole::TakesPress => None,
-                WindowControlRole::Passive => parent.window_control_area,
-            };
-        }
-        None => {
-            inherited.origin_unscrolled = (
-                own.origin_frame.0 + own.transform.2,
-                own.origin_frame.1 + own.transform.3,
-            );
-        }
-    }
-    inherited.scale = (
-        inherited.parent_scale.0 * own.transform.0,
-        inherited.parent_scale.1 * own.transform.1,
-    );
-    inherited.hidden_by_accessible_ancestor =
-        !own.focusable_or_accessible && inherited.accessible_ancestor;
-    inherited
-}
-
-#[derive(Clone, Copy)]
-struct OriginStep {
-    frame: (f32, f32),
-    transform: (f32, f32, f32, f32),
-    scroll: (f32, f32),
-    is_scroll: bool,
-}
-
-fn accumulate_origin(chain: &[OriginStep]) -> (f32, f32) {
-    let (mut x, mut y, mut scale_x, mut scale_y) = (0.0f32, 0.0f32, 1.0f32, 1.0f32);
-    let mut parent_scroll = (0.0f32, 0.0f32);
-    for step in chain {
-        let (local_scale_x, local_scale_y, translate_x, translate_y) = step.transform;
-        x += scale_x * (step.frame.0 - parent_scroll.0 + translate_x);
-        y += scale_y * (step.frame.1 - parent_scroll.1 + translate_y);
-        scale_x *= local_scale_x;
-        scale_y *= local_scale_y;
-        parent_scroll = if step.is_scroll {
-            step.scroll
-        } else {
-            (0.0, 0.0)
-        };
-    }
-    (x, y)
-}
-
-thread_local! {
-    /// How many node copies a `TreeView` has taken, for the test that guards
-    /// against copying the whole tree once per mount operation.
-    #[cfg(test)]
-    static SNAPSHOT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Starts counting node copies from zero.
-#[cfg(test)]
-pub(crate) fn reset_snapshot_count() {
-    SNAPSHOT_COUNT.with(|count| count.set(0));
-}
-
-/// How many node copies have been taken since the last reset.
-#[cfg(test)]
-pub(crate) fn snapshot_count() -> usize {
-    SNAPSHOT_COUNT.with(|count| count.get())
-}
-
 #[cfg(test)]
 mod transform_matrix_tests {
     use super::{accumulate_origin, OriginStep};
@@ -3087,8 +4313,6 @@ mod inherited_tests {
 
     #[test]
     fn a_passive_node_falls_inside_the_drag_region_around_it() {
-        // A title bar's spacer and its title text sit in front of the bar, so
-        // unless they answer for it the window cannot be dragged by them.
         let inherited = inherited(&[
             with_role(WindowControlRole::Claims(gpui::WindowControlArea::Drag)),
             plain(),
@@ -3102,8 +4326,6 @@ mod inherited_tests {
 
     #[test]
     fn a_node_inside_a_button_belongs_to_the_button() {
-        // The label inside a Pressable in the title bar must press the button,
-        // not drag the window.
         let inherited = inherited(&[
             with_role(WindowControlRole::Claims(gpui::WindowControlArea::Drag)),
             with_role(WindowControlRole::TakesPress),
@@ -3315,1965 +4537,6 @@ mod inherited_tests {
     }
 }
 
-impl RNNodeView {
-    pub(crate) fn sync_input_paragraph(&mut self) {
-        let Some(input) = self.text_input.as_deref_mut() else {
-            return;
-        };
-        let show_placeholder = input.text.is_empty();
-        let visible = if show_placeholder {
-            &input.placeholder
-        } else {
-            &input.text
-        };
-        let Some(paragraph) = self.paragraph.as_mut() else {
-            return;
-        };
-        if paragraph.fragments.is_empty() {
-            if visible.is_empty() {
-                return;
-            }
-            paragraph
-                .fragments
-                .push(rn_gpui_sys::ffi::TextFragmentFlat {
-                    text: visible.clone(),
-                    font_family: String::new(),
-                    font_size: 14.0,
-                    font_weight: 400,
-                    italic: false,
-                    color: if show_placeholder {
-                        input.placeholder_color
-                    } else {
-                        input.text_color
-                    },
-                    line_height: 0.0,
-                    letter_spacing: 0.0,
-                    underline: false,
-                    strikethrough: false,
-                    text_transform: 0,
-                    font_variant: 0,
-                    background_color: 0,
-                });
-        } else {
-            paragraph.fragments[0].text.clone_from(visible);
-            if show_placeholder && !input.placeholder_mode {
-                input.text_color = paragraph.fragments[0].color;
-            }
-            paragraph.fragments[0].color = if show_placeholder {
-                input.placeholder_color
-            } else if input.placeholder_mode {
-                input.text_color
-            } else {
-                paragraph.fragments[0].color
-            };
-            paragraph.fragments.truncate(1);
-        }
-        input.placeholder_mode = show_placeholder;
-    }
-}
-
-/// Reports a key to JS with the names the DOM uses.
-///
-/// `key` is the DOM's `KeyboardEvent.key`: `ArrowLeft`, `Enter`, `Escape`, a
-/// single printable character, or `" "` for space. `code` is the physical key
-/// (`KeyA`, `Digit4`, `ArrowLeft`) and `keyCode` the legacy number. Before this,
-/// only six keys were translated and everything else went out as GPUI's own
-/// spelling with `keyCode: 0`, so JS could not tell `ArrowLeft` from an unknown
-/// key.
-///
-/// The GPUI spelling is kept in `gpuiKey` for anything that still matches on it.
-/// Nothing in core reads the payload back — the internal handling matches on
-/// `event.keystroke.key` before this runs — so this is purely what JS sees.
-fn dispatch_key(tag: i32, event_type: &str, key: &gpui::Keystroke, repeat: bool, cx: &App) {
-    report_key(
-        tag,
-        event_type,
-        &KeyName {
-            key: crate::desktop::keymap::normalise_web_key(&key.key, key.modifiers.shift),
-            gpui_key: key.key.as_str(),
-            code: crate::desktop::keymap::web_code(&key.key),
-            key_code: crate::desktop::keymap::key_code(&key.key),
-        },
-        repeat,
-        &key.modifiers,
-        cx,
-    );
-}
-
-/// Reports a modifier key going down or up, which GPUI reports as a change to
-/// the set of held modifiers rather than as a key.
-fn dispatch_modifier(
-    tag: i32,
-    change: crate::modifier_keys::Change,
-    modifiers: &gpui::Modifiers,
-    cx: &App,
-) {
-    let key = change.key;
-    report_key(
-        tag,
-        if change.pressed {
-            "topKeyDown"
-        } else {
-            "topKeyUp"
-        },
-        &KeyName {
-            key: key.key().to_owned(),
-            gpui_key: key.gpui_key(),
-            code: key.code().to_owned(),
-            key_code: key.key_code(),
-        },
-        false,
-        modifiers,
-        cx,
-    );
-}
-
-/// The names a key goes by.
-struct KeyName<'a> {
-    key: String,
-    gpui_key: &'a str,
-    code: String,
-    key_code: u32,
-}
-
-fn report_key(
-    tag: i32,
-    event_type: &str,
-    name: &KeyName,
-    repeat: bool,
-    modifiers: &gpui::Modifiers,
-    cx: &App,
-) {
-    let Some(store) = cx.try_global::<crate::store::StoreGlobal>() else {
-        return;
-    };
-    let host = store.0.read(cx).host.clone();
-    host.dispatch_event(
-        tag,
-        event_type,
-        &serde_json::json!({
-            "key": name.key,
-            "gpuiKey": name.gpui_key,
-            "code": name.code,
-            "keyCode": name.key_code,
-            "repeat": repeat,
-            "shiftKey": modifiers.shift,
-            "ctrlKey": modifiers.control,
-            "altKey": modifiers.alt,
-            "metaKey": modifiers.platform,
-        }),
-    );
-}
-
-pub(crate) static RENDER_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Queues one delivery of the host reports made during this frame's renders.
-fn schedule_frame_host_report_flush(
-    reports: &crate::store::HostReportQueue,
-    window: &mut Window,
-    cx: &mut Context<RNNodeView>,
-) {
-    if reports.is_empty() || reports.claim_flush() {
-        return;
-    }
-    let reports = reports.clone();
-    window.defer(cx, move |_window, cx| {
-        reports.release_flush();
-        match crate::store::store_from(cx) {
-            Some(store) => crate::store::flush_host_reports(&store, cx),
-            None => {
-                let _ = reports.take();
-            }
-        }
-    });
-}
-
-impl RNNodeView {
-    /// A `ScrollBar` styles the nearest scroll view above it. It renders when it
-    /// mounts and when its props change, which is when the scroll view needs to
-    /// hear about it.
-    fn hand_scrollbar_to_scroll_view(&self, cx: &mut Context<Self>) {
-        let spec = crate::scroll_indicator::ScrollbarSpec::from_props(&self.extension_props);
-        let (bar, tag) = (cx.entity(), self.tag);
-        let mut ancestor = self.parent.clone();
-        while let Some(node) = ancestor.and_then(|weak| weak.upgrade()) {
-            if node.read(cx).scroll.is_some() {
-                node.update(cx, |scroll_view, cx| {
-                    scroll_view.take_scrollbar(spec, &bar, tag, cx)
-                });
-                return;
-            }
-            ancestor = node.read(cx).parent.clone();
-        }
-    }
-
-    fn take_scrollbar(
-        &mut self,
-        spec: crate::scroll_indicator::ScrollbarSpec,
-        bar: &Entity<RNNodeView>,
-        tag: i32,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .parts_mut()
-            .scrollbar_release
-            .as_ref()
-            .map(|(id, _)| *id)
-            != Some(bar.entity_id())
-        {
-            let release = cx.observe_release(bar, |scroll_view, _, cx| {
-                scroll_view.parts_mut().scrollbar = Default::default();
-                scroll_view.parts_mut().scrollbar_tag = None;
-                scroll_view.parts_mut().scrollbar_release = None;
-                cx.notify();
-            });
-            self.parts_mut().scrollbar_release = Some((bar.entity_id(), release));
-        }
-        if self.parts_mut().scrollbar != spec || self.parts_mut().scrollbar_tag != Some(tag) {
-            self.parts_mut().scrollbar = spec;
-            self.parts_mut().scrollbar_tag = Some(tag);
-            cx.notify();
-        }
-    }
-}
-
-impl Render for RNNodeView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        RENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.render_count += 1;
-        if self.component == crate::builtins::desktop_scroll_bar::COMPONENT {
-            self.hand_scrollbar_to_scroll_view(cx);
-        }
-        let accessibility_active = window.is_a11y_active();
-        let was_initialized = ACCESSIBILITY_ACTIVE_INITIALIZED.swap(true, Ordering::Relaxed);
-        let previous_accessibility_active =
-            ACCESSIBILITY_ACTIVE.swap(accessibility_active, Ordering::Relaxed);
-        if cfg!(not(target_os = "macos"))
-            && was_initialized
-            && previous_accessibility_active != accessibility_active
-        {
-            if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-                store
-                    .0
-                    .read(cx)
-                    .host
-                    .emit_device_event_bool("screenReaderChanged", accessibility_active);
-            }
-        }
-        if std::env::var_os("RN_GPUI_DEBUG_A11Y_TREE").is_some()
-            && !A11Y_TREE_DUMP_COMPLETE.load(Ordering::Relaxed)
-            && A11Y_TREE_DUMP_SCHEDULED
-                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            window.on_next_frame(|window, _cx| {
-                #[cfg(all(target_os = "macos", feature = "visual-capture"))]
-                let attempts = A11Y_TREE_DUMP_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-                if let Some(tree) = window.debug_a11y_tree_json() {
-                    log::info!("[a11y-tree] {tree}");
-                    A11Y_TREE_DUMP_COMPLETE.store(true, Ordering::Relaxed);
-                } else {
-                    #[cfg(all(target_os = "macos", feature = "visual-capture"))]
-                    {
-                        if attempts >= 10 {
-                            log::error!("[a11y-tree] provider did not activate after 10 frames");
-                            A11Y_TREE_DUMP_COMPLETE.store(true, Ordering::Relaxed);
-                            return;
-                        }
-                        crate::native_view::activate_accessibility_probe(window);
-                        A11Y_TREE_DUMP_SCHEDULED.store(false, Ordering::Relaxed);
-                        window.refresh();
-                    }
-                    #[cfg(not(all(target_os = "macos", feature = "visual-capture")))]
-                    {
-                        log::info!("[a11y-tree] unavailable (no active AccessKit client)");
-                        A11Y_TREE_DUMP_COMPLETE.store(true, Ordering::Relaxed);
-                    }
-                }
-            });
-        }
-        if debug_render_counts_enabled() {
-            log::info!(
-                "[retention] RNNodeView::render elapsed_ms={} tag={} component={} count={}",
-                elapsed_since_first_render_ms(),
-                self.tag,
-                self.component,
-                self.render_count
-            );
-        }
-        let hidden_portal =
-            crate::extensions::component_portal(&self.component, &self.extension_props)
-                .is_some_and(|portal| !portal.visible);
-        let hidden = self.view.display_none || hidden_portal || self.backface_hidden();
-        self.show_native_surface(!hidden, window, cx);
-        if hidden {
-            return div().id(self.tag).size_0().into_any_element();
-        }
-        let frame = self.own_layout_frame(cx);
-        let (scale_x, scale_y) = self.cumulative_scale(cx);
-        // Yoga's child frames are relative to the parent's border box, and the
-        // element has no GPUI border widths of its own (borders are painted as
-        // rules), so GPUI's origin for absolute children is that box as well.
-        let (parent_scale_x, parent_scale_y) = self.inherited.parent_scale;
-        let (origin_x, origin_y) = (frame.x, frame.y);
-        let (_, _, translate_x, translate_y) = self.local_transform();
-        // No parent scroll offset here: the ScrollView moves all its children at once
-        // through its content wrapper.
-        let base_left = parent_scale_x * (origin_x + translate_x);
-        let base_top = parent_scale_y * (origin_y + translate_y);
-        #[cfg(debug_assertions)]
-        if verify_inherited_enabled() {
-            self.verify_inherited(cx);
-        }
-        let transition = if cx.reduce_motion() || crate::animation_policy::animations_disabled() {
-            None
-        } else {
-            self.transition
-        };
-        let transition_started_at = transition.map(|(_, started_at)| started_at);
-        let transition_progress =
-            transition.map(|(transition, started_at)| transition.progress_now(started_at));
-        if let (Some((_transition, started_at)), Some(progress)) = (transition, transition_progress)
-        {
-            let sample = (started_at, progress);
-            if self.transition_progress_sent != Some(sample) {
-                self.transition_progress_sent = Some(sample);
-                if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-                    let handle = crate::extensions::StoreHandle::new(store.0.downgrade());
-                    for observer in crate::extensions::store_observers() {
-                        observer.on_transition_frame(self.tag, progress, &handle, cx);
-                    }
-                }
-            }
-        }
-        if transition_progress.is_some_and(|progress| progress < 1.0) {
-            let node = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = node.update(cx, |_, cx| cx.notify());
-            });
-            window.request_animation_frame();
-        } else if let Some(started) = transition_started_at {
-            if self.transition_end_refreshed != Some(started) {
-                self.transition_end_refreshed = Some(started);
-                let surface_id = self.surface_id;
-                cx.defer(move |cx| {
-                    if let Some(store) = crate::store::store_from(cx) {
-                        store.update(cx, |store, cx| {
-                            store.refresh_inherited(surface_id, cx);
-                        });
-                    }
-                });
-            }
-        }
-        let scroll = self.scroll.clone();
-        let is_scroll = scroll.is_some();
-        let ordered_children = self.children.clone();
-        let has_native = self.native_surface_descendants > 0;
-        if let Some(renderer) = crate::extensions::component_renderer(&self.component) {
-            let node = self.renderer_node(&*renderer, cx);
-            let handle = crate::extensions::NodeHandle::new(cx.entity().downgrade());
-            let painted =
-                crate::extensions::render_with_node(handle, || renderer.render(&node, window, cx));
-            if let Some(painted) = painted {
-                // The renderer paints the node's whole appearance, but core still
-                // owns where the node is: without this box the element is an
-                // unpositioned flow child of the parent, and a `size_full()`
-                // image fills the parent instead of the node's frame.
-                let mut placed = div().id(self.tag);
-                *placed.style() = {
-                    let mut style = style::to_refinement(&self.view);
-                    style.position = Some(Position::Absolute);
-                    style.inset.left = Some(px(base_left).into());
-                    style.inset.top = Some(px(base_top).into());
-                    style.size.width = Some(px(frame.w * scale_x).into());
-                    style.size.height = Some(px(frame.h * scale_y).into());
-                    style
-                };
-                return placed.child(painted).into_any_element();
-            }
-        }
-        let mut element = div().id(self.tag);
-        // Everything that puts this node into keymap resolution goes through one
-        // `KeyContext`, because `Div::key_context` *assigns*: a second call would
-        // silently replace the first. Building one context and merging into it
-        // means a node that is both a scope and a text input keeps both markers,
-        // instead of one vanishing with no warning.
-        //
-        // This is also the only place a context can go: GPUI keeps it on the
-        // element and pushes it onto the dispatch tree at paint, which is what
-        // makes the focus path's context stack — and so the scope precedence —
-        // real.
-        let key_context = {
-            let mut context = gpui::KeyContext::default();
-            let mut claimed = false;
-            if let Some(renderer) = crate::extensions::component_renderer(&self.component) {
-                let node = self.component_node_shallow();
-                if let Some(declared) = renderer.key_context(&node) {
-                    match gpui::KeyContext::parse(&declared) {
-                        Ok(parsed) => {
-                            context.extend(&parsed);
-                            claimed = true;
-                        }
-                        Err(error) => {
-                            log::warn!(
-                                "[shortcut] {} has an invalid key context {declared:?}: {error}",
-                                self.component
-                            );
-                        }
-                    }
-                }
-            }
-            // A `TextInput` marks itself so a shortcut that did not ask for
-            // `allowInTextInput` can exclude itself with `!rn-text-input`. The
-            // marker is on the node's own element, so it is on the focus path of
-            // every key the input handles.
-            if self.component == "TextInput" {
-                if let Ok(marker) =
-                    gpui::KeyContext::parse(crate::desktop::keymap::TEXT_INPUT_CONTEXT)
-                {
-                    context.extend(&marker);
-                    claimed = true;
-                }
-            }
-            claimed.then_some(context)
-        };
-        if let Some(context) = key_context {
-            element = element.key_context(context);
-        }
-        // A shortcut scope owns the `ShortcutAction`s whose ids it registered.
-        // The listener is in the bubble phase, innermost node first, so the
-        // deepest scope on the focus path claims the action and an outer one
-        // never sees it — which is the "innermost wins" rule. A scope that does
-        // not own the id propagates, so an outer scope, or the app-wide handler,
-        // still gets its turn.
-        if self.component == crate::builtins::shortcut_scope::COMPONENT {
-            let tag = self.tag;
-            let scope = crate::builtins::shortcut_scope::scope_name(&self.component_node_shallow());
-            element = element.on_action(cx.listener(
-                move |_this, action: &crate::desktop::keymap::ShortcutAction, window, cx| {
-                    if !crate::desktop::keymap::scope_owns(cx, &scope, &action.id) {
-                        cx.propagate();
-                        return;
-                    }
-                    crate::desktop::keymap::dispatch_to(cx, tag, &action.id, Some(window));
-                },
-            ));
-        }
-        let decoration = self.decoration(cx);
-        if decoration.clip {
-            element = element.overflow_hidden().overflow_clips_corners();
-        }
-        if let Some(background) = decoration.background {
-            element = element.bg(gpui::rgb(background));
-        }
-        // One helper decides the area, so a `View` drag region and a component
-        // that claims a caption button cannot disagree — and the component wins
-        // its own box, which is what makes a `WindowControl` inside a title bar
-        // act as a button rather than drag the window.
-        if let Some(area) = self.window_control_area(cx) {
-            element = element.window_control_area(area);
-        }
-        let accessibility_id = if self.view.accessibility_native_id.is_empty() {
-            &self.view.test_id
-        } else {
-            &self.view.accessibility_native_id
-        };
-        if !accessibility_id.is_empty() {
-            element = element.accessibility_id(accessibility_id.clone());
-        }
-        if !self.view.accessibility_label.is_empty() {
-            element = element.aria_label(self.view.accessibility_label.clone());
-        }
-        if self.view.accessibility_hint.is_empty() && !self.view.tooltip.is_empty() {
-            element = element.aria_description(self.view.tooltip.clone());
-        } else if !self.view.accessibility_hint.is_empty() {
-            element = element.aria_description(self.view.accessibility_hint.clone());
-        }
-        if self.view.accessibility_label.is_empty() {
-            let labelled_by = if accessibility_active {
-                self.accessibility_labelled_by_text(cx)
-            } else {
-                String::new()
-            };
-            let label = if !labelled_by.is_empty() {
-                labelled_by
-            } else if self.view.accessible && accessibility_active {
-                self.accessible_group_text(cx)
-            } else {
-                String::new()
-            };
-            if !label.is_empty() {
-                element = element.aria_label(label);
-            }
-        }
-        if self.component == "Paragraph" && self.view.accessibility_label.is_empty() {
-            if let Some(paragraph) = &self.paragraph {
-                let text = paragraph
-                    .fragments
-                    .iter()
-                    .map(|fragment| fragment.text.as_str())
-                    .collect::<String>();
-                if !text.is_empty() {
-                    element = element.aria_value(text);
-                }
-            }
-        }
-        if !self.view.accessibility_value_text.is_empty() {
-            element = element.aria_value(self.view.accessibility_value_text.clone());
-        }
-        if self.view.accessibility_has_value_min {
-            element = element.aria_min_numeric_value(f64::from(self.view.accessibility_value_min));
-        }
-        if self.view.accessibility_has_value_max {
-            element = element.aria_max_numeric_value(f64::from(self.view.accessibility_value_max));
-        }
-        if self.view.accessibility_has_value_now {
-            element = element.aria_numeric_value(f64::from(self.view.accessibility_value_now));
-        }
-        if self.component == "TextInput" {
-            if !self.input().placeholder.is_empty() {
-                element = element.aria_placeholder(self.input().placeholder.clone());
-            }
-            if !self.input().secure_text && !self.input().text.is_empty() {
-                element = element.aria_value(self.input().text.clone());
-            }
-        }
-        if let Some(role) = self.accessibility_role() {
-            element = element.role(role);
-        } else if accessibility_active && !self.view.tooltip.is_empty() {
-            element = element.role(Role::Group);
-        }
-        if accessibility_active && self.accessibility_role() == Some(Role::ListItem) {
-            if let Some(parent) = self.parent.as_ref().and_then(|parent| parent.upgrade()) {
-                let parent = parent.read(cx);
-                let mut position = None;
-                let mut size = 0;
-                for (tag, sibling) in &parent.children {
-                    // Render already leases self. Never read it through Entity.
-                    let is_item = *tag == self.tag
-                        || sibling.read(cx).accessibility_role() == Some(Role::ListItem);
-                    if is_item {
-                        size += 1;
-                        if *tag == self.tag {
-                            position = Some(size);
-                        }
-                    }
-                }
-                if let Some(position) = position {
-                    element = element
-                        .aria_position_in_set(position)
-                        .aria_size_of_set(size);
-                }
-            }
-        }
-        let hidden_image = self.component == "Image"
-            && self.view.accessibility_label.is_empty()
-            && self.view.accessibility_role.is_empty()
-            && !self.view.accessible;
-        let hidden_by_accessible_ancestor = self.inherited.hidden_by_accessible_ancestor;
-        let hidden_by_hidden_ancestor = self.inherited.hidden_by_hidden_ancestor;
-        let hidden_by_modal_sibling = self.inherited.hidden_by_modal_sibling;
-        let hidden_by_active_modal = crate::accessibility::hidden_by_active_modal(self.tag, cx);
-        let hidden_by_hiding_ancestor = self.inherited.hidden_by_hiding_ancestor;
-        let hidden_by_decoration = decoration.a11y_hidden || self.is_mask(cx);
-        let hidden_display_none = self.view.display_none;
-        let accessibility = self.view.clone();
-        #[cfg(feature = "visual-capture")]
-        let accessibility_tag = self.tag;
-        let input_editable = self.input().editable;
-        let input_secure_text = self.input().secure_text;
-        let is_text_input = self.component == "TextInput";
-        let input_text = self.input().text.clone();
-        let input_placeholder = self.input().placeholder.clone();
-        element = element.a11y_synthetic_children(move |builder| {
-            let node = builder.parent_node();
-            if accessibility.accessibility_important == 3
-                || accessibility.accessibility_hidden
-                || hidden_image
-                || hidden_image
-                || hidden_by_accessible_ancestor
-                || hidden_by_hidden_ancestor
-                || hidden_by_modal_sibling
-                || hidden_by_active_modal
-                || hidden_by_hiding_ancestor
-                || hidden_by_decoration
-                || hidden_display_none
-            {
-                node.set_hidden();
-            }
-            if accessibility.accessibility_modal {
-                node.set_modal();
-            }
-            if accessibility.accessibility_busy {
-                node.set_busy();
-            }
-            if accessibility.accessibility_disabled
-                || !accessibility.accessibility_responds_to_interaction
-            {
-                node.set_disabled();
-            }
-            if accessibility.accessibility_selected {
-                node.set_selected(true);
-            }
-            if accessibility.accessibility_expanded >= 0 {
-                node.set_expanded(accessibility.accessibility_expanded != 0);
-            }
-            match accessibility.accessibility_checked {
-                1 => node.set_toggled(gpui::Toggled::False),
-                2 => node.set_toggled(gpui::Toggled::True),
-                3 => node.set_toggled(gpui::Toggled::Mixed),
-                _ => {}
-            }
-            if !accessibility.accessibility_language.is_empty() {
-                node.set_language(accessibility.accessibility_language.clone());
-            }
-            match accessibility.accessibility_live_region {
-                1 => node.set_live(gpui::accesskit::Live::Polite),
-                2 => node.set_live(gpui::accesskit::Live::Assertive),
-                _ => {}
-            }
-            if accessibility.accessibility_has_value_min {
-                node.set_min_numeric_value(f64::from(accessibility.accessibility_value_min));
-            }
-            if accessibility.accessibility_has_value_max {
-                node.set_max_numeric_value(f64::from(accessibility.accessibility_value_max));
-            }
-            if accessibility.accessibility_has_value_now {
-                node.set_numeric_value(f64::from(accessibility.accessibility_value_now));
-            }
-            let value = if is_text_input {
-                if input_secure_text || input_text.is_empty() {
-                    None
-                } else {
-                    Some(input_text.as_str())
-                }
-            } else if !accessibility.accessibility_value_text.is_empty() {
-                Some(accessibility.accessibility_value_text.as_str())
-            } else {
-                None
-            };
-            if let Some(value) = value {
-                node.set_value(value);
-            }
-            if is_text_input && !input_placeholder.is_empty() {
-                node.set_placeholder(input_placeholder);
-            }
-            if is_text_input {
-                if !input_editable {
-                    node.set_read_only();
-                }
-                if input_secure_text {
-                    node.set_value("");
-                }
-            }
-            node.set_custom_actions(
-                accessibility
-                    .accessibility_actions
-                    .iter()
-                    .filter(|action| accessibility_action_for_name(&action.name).is_none())
-                    .enumerate()
-                    .map(|(index, action)| gpui::accesskit::CustomAction {
-                        id: index as i32,
-                        description: if action.label.is_empty() {
-                            action.name.clone().into_boxed_str()
-                        } else {
-                            action.label.clone().into_boxed_str()
-                        },
-                    })
-                    .collect::<Vec<_>>(),
-            );
-            #[cfg(feature = "visual-capture")]
-            if std::env::var_os("RN_GPUI_DEBUG_A11Y_TREE").is_some() {
-                let snapshot = serde_json::json!({
-                    "tag": accessibility_tag,
-                    "id": accessibility.test_id,
-                    "role": format!("{:?}", node.role()),
-                    "label": node.label(),
-                    "value": node.value(),
-                    "hidden": node.is_hidden(),
-                    "disabled": node.is_disabled(),
-                    "modal": node.is_modal(),
-                    "escapeListener": accessibility.accessibility_has_escape_listener,
-                    "language": node.language(),
-                    "live": node.live().map(|value| format!("{value:?}")),
-                    "position": node.position_in_set(),
-                    "size": node.size_of_set(),
-                    "customActions": node.custom_actions().iter().map(|action| action.description.as_ref()).collect::<Vec<_>>(),
-                }).to_string();
-                static SNAPSHOTS: OnceLock<Mutex<HashMap<i32, String>>> = OnceLock::new();
-                let mut snapshots = SNAPSHOTS.get_or_init(Mutex::default).lock().unwrap();
-                if snapshots.get(&accessibility_tag) != Some(&snapshot) {
-                    log::info!("[a11y-node] {snapshot}");
-                    snapshots.insert(accessibility_tag, snapshot);
-                }
-            }
-        });
-        let has_accessibility_focus_target = self.has_accessibility_focus_target();
-        let deferred_focus =
-            self.focus_handle.is_none() && !accessibility_active && self.defers_focus_handle();
-        let mut focus_child = None;
-        if (self.focusable
-            || self.view.accessibility_has_escape_listener
-            || has_accessibility_focus_target)
-            && !deferred_focus
-        {
-            self.ensure_focus_handle(window, cx);
-            self.set_accessibility_tab_stop_allowed(
-                !hidden_by_active_modal
-                    && !hidden_by_modal_sibling
-                    && !hidden_by_hiding_ancestor
-                    && !self.inherited.hidden_by_hidden_ancestor
-                    && !self.inherited.hidden_by_accessible_ancestor,
-            );
-            if let Some(handle) = &self.focus_handle {
-                if accessibility_active || is_scroll || self.component == "TextInput" {
-                    // The accessibility tree needs the role, the label and the focus on one
-                    // element.
-                    element = element.track_focus(handle);
-                } else {
-                    // `track_focus` forces a div hitbox, and a div asks whether it is hovered
-                    // while painting; a zero-sized child's hitbox is never hovered.
-                    focus_child = Some(div().absolute().size_0().track_focus(handle));
-                }
-            }
-            element = element
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    // gpui offers a key to every focusable node on the path to the
-                    // focused one; React bubbles the event from the target itself,
-                    // so only the focused node sends it.
-                    let is_target = this
-                        .focus_handle
-                        .as_ref()
-                        .is_some_and(|handle| handle.is_focused(window));
-                    if is_target {
-                        dispatch_key(this.tag, "topKeyDown", &event.keystroke, event.is_held, cx);
-                        if this.component == "TextInput" {
-                            dispatch_key(
-                                this.tag,
-                                "topKeyPress",
-                                &event.keystroke,
-                                event.is_held,
-                                cx,
-                            );
-                        }
-                    }
-                    if !event.is_held
-                        && focus_adjacent_semantic_sibling(this, &event.keystroke.key, window, cx)
-                    {
-                        cx.stop_propagation();
-                    }
-                    if !event.is_held
-                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                        && this.component != "TextInput"
-                        && (this.view.accessible
-                            || matches!(
-                                this.accessibility_role(),
-                                Some(
-                                    Role::Button
-                                        | Role::DefaultButton
-                                        | Role::CheckBox
-                                        | Role::RadioButton
-                                        | Role::Switch
-                                        | Role::Link
-                                )
-                            ))
-                    {
-                        let activated = crate::extensions::component_renderer(&this.component)
-                            .zip(
-                                cx.try_global::<crate::store::StoreGlobal>()
-                                    .map(|s| s.0.clone()),
-                            )
-                            .is_some_and(|(renderer, store)| {
-                                let handle = crate::extensions::StoreHandle::new(store.downgrade());
-                                renderer.activate(
-                                    &this.component_node_shallow(),
-                                    &handle,
-                                    window,
-                                    cx,
-                                )
-                            });
-                        if !activated {
-                            dispatch_accessibility_event(
-                                this.tag,
-                                "click",
-                                &serde_json::json!({}),
-                                window,
-                                cx,
-                            );
-                        }
-                        cx.stop_propagation();
-                    }
-                    if event.keystroke.key == "escape" {
-                        #[cfg(feature = "visual-capture")]
-                        log::info!(
-                            "[accessibility] Escape tag={} target={:?}",
-                            this.tag,
-                            this.accessibility_escape_target(cx)
-                        );
-                        if let Some(tag) = this.accessibility_escape_target(cx) {
-                            dispatch_accessibility_event(
-                                tag,
-                                "accessibilityEscape",
-                                &serde_json::json!({}),
-                                window,
-                                cx,
-                            );
-                            cx.stop_propagation();
-                        }
-                    }
-                    let primary_modifier = if cfg!(target_os = "macos") {
-                        event.keystroke.modifiers.platform
-                    } else {
-                        event.keystroke.modifiers.control
-                    };
-                    if this.component == "TextInput"
-                        && primary_modifier
-                        && event.keystroke.key == "a"
-                        && !event.keystroke.modifiers.alt
-                    {
-                        crate::builtins::textinput::input::select_all(this, window, cx);
-                        cx.stop_propagation();
-                    }
-                    if this.component == "TextInput"
-                        && crate::builtins::textinput::input::handle_key(
-                            this,
-                            &event.keystroke.key,
-                            event.keystroke.modifiers,
-                            window,
-                            cx,
-                        )
-                    {
-                        cx.stop_propagation();
-                    }
-                    if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-                        store.0.read(cx).frame_hook.arm(window);
-                    }
-                    if event.keystroke.key == "tab" {
-                        if event.keystroke.modifiers.shift {
-                            window.focus_prev(cx);
-                        } else {
-                            window.focus_next(cx);
-                        }
-                        cx.stop_propagation();
-                    }
-                }))
-                .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
-                    if this
-                        .focus_handle
-                        .as_ref()
-                        .is_some_and(|handle| handle.is_focused(window))
-                    {
-                        dispatch_key(this.tag, "topKeyUp", &event.keystroke, false, cx);
-                    }
-                    if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-                        store.0.read(cx).frame_hook.arm(window);
-                    }
-                }))
-                // A bare modifier key is never a key press: only the set of
-                // held modifiers is reported, so its key events come from
-                // comparing reports.
-                .on_modifiers_changed(cx.listener(
-                    |this, event: &gpui::ModifiersChangedEvent, window, cx| {
-                        let is_target = this
-                            .focus_handle
-                            .as_ref()
-                            .is_some_and(|handle| handle.is_focused(window));
-                        if !is_target {
-                            return;
-                        }
-                        for change in crate::modifier_keys::changes(window, &event.modifiers, cx) {
-                            dispatch_modifier(this.tag, change, &event.modifiers, cx);
-                        }
-                        crate::modifier_keys::record(window, event.modifiers, cx);
-                        if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-                            store.0.read(cx).frame_hook.arm(window);
-                        }
-                    },
-                ));
-            if let Some(focus) = self.pending_text_input_focus.take() {
-                if let Some(handle) = self.focus_handle.as_ref() {
-                    if focus {
-                        handle.focus(window, cx);
-                    } else if handle.is_focused(window) {
-                        window.blur(cx);
-                    }
-                }
-            }
-        }
-        if self.view.accessibility_responds_to_interaction && !self.view.accessibility_disabled {
-            let tag = self.tag;
-            let actions = self.view.accessibility_actions.clone();
-            let has_activate_action = actions.iter().any(|action| action.name == "activate");
-            if !has_activate_action
-                && (self.focusable
-                    || self.view.accessibility_has_tap_listener
-                    || matches!(
-                        self.accessibility_role(),
-                        Some(
-                            Role::Button
-                                | Role::DefaultButton
-                                | Role::CheckBox
-                                | Role::RadioButton
-                                | Role::Switch
-                                | Role::Link
-                                | Role::Tab
-                                | Role::MenuItem
-                        )
-                    ))
-            {
-                let has_tap_listener = self.view.accessibility_has_tap_listener;
-                element = element.on_a11y_action(
-                    gpui::AccessibleAction::Click,
-                    move |_data, window, cx| {
-                        dispatch_accessibility_event(
-                            tag,
-                            "click",
-                            &serde_json::json!({}),
-                            window,
-                            cx,
-                        );
-                        if has_tap_listener {
-                            dispatch_accessibility_event(
-                                tag,
-                                "accessibilityTap",
-                                &serde_json::json!({}),
-                                window,
-                                cx,
-                            );
-                        }
-                    },
-                );
-            }
-            for action in actions.iter().filter_map(|action| {
-                accessibility_action_for_name(&action.name)
-                    .map(|native_action| (native_action, action.name.clone()))
-            }) {
-                let (native_action, name) = action;
-                let dispatch = self.view.accessibility_has_action_listener;
-                let tap = name == "activate" && self.view.accessibility_has_tap_listener;
-                element = element.on_a11y_action(native_action, move |_data, window, cx| {
-                    if name == "activate" {
-                        dispatch_accessibility_event(
-                            tag,
-                            "click",
-                            &serde_json::json!({}),
-                            window,
-                            cx,
-                        );
-                    }
-                    if dispatch {
-                        dispatch_accessibility_event(
-                            tag,
-                            "accessibilityAction",
-                            &serde_json::json!({"actionName": name}),
-                            window,
-                            cx,
-                        );
-                    }
-                    if tap {
-                        dispatch_accessibility_event(
-                            tag,
-                            "accessibilityTap",
-                            &serde_json::json!({}),
-                            window,
-                            cx,
-                        );
-                    }
-                });
-            }
-            let custom_actions = actions
-                .into_iter()
-                .filter(|action| accessibility_action_for_name(&action.name).is_none())
-                .collect::<Vec<_>>();
-            if !custom_actions.is_empty() && self.view.accessibility_has_action_listener {
-                let tag = self.tag;
-                element = element.on_a11y_action(
-                    gpui::AccessibleAction::CustomAction,
-                    move |data, window, cx| {
-                        let Some(gpui::accesskit::ActionData::CustomAction(id)) = data else {
-                            return;
-                        };
-                        let Some(action) = custom_actions.get(*id as usize) else {
-                            return;
-                        };
-                        dispatch_accessibility_event(
-                            tag,
-                            "accessibilityAction",
-                            &serde_json::json!({"actionName": action.name}),
-                            window,
-                            cx,
-                        );
-                    },
-                );
-            }
-        }
-        if let Some(close_event) =
-            crate::extensions::component_portal(&self.component, &self.extension_props)
-                .filter(|portal| portal.visible)
-                .and_then(|portal| portal.close_request_event)
-        {
-            element =
-                element.on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key != "escape" {
-                        return;
-                    }
-                    if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-                        let store = store.0.read(cx);
-                        store
-                            .host
-                            .dispatch_event(this.tag, &close_event, &serde_json::json!({}));
-                        store.frame_hook.arm(window);
-                    }
-                    cx.stop_propagation();
-                }));
-        }
-        if crate::extensions::component_renderer(&self.component)
-            .is_some_and(|renderer| renderer.handles_keys(&self.component_node_shallow()))
-        {
-            element = element.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let Some(renderer) = crate::extensions::component_renderer(&this.component) else {
-                    return;
-                };
-                let Some(store_entity) = cx
-                    .try_global::<crate::store::StoreGlobal>()
-                    .map(|store| store.0.clone())
-                else {
-                    return;
-                };
-                let (top_inset, animations_enabled) = {
-                    let store = store_entity.read(cx);
-                    (
-                        store.top_inset,
-                        !cx.reduce_motion() && !crate::animation_policy::animations_disabled(),
-                    )
-                };
-                let handle = crate::extensions::StoreHandle::new(store_entity.downgrade());
-                let node = this.component_node_shallow();
-                // `retained` is the only borrow left, so it is copied out too;
-                // every node is a snapshot, so the tree never touches an entity
-                // while the handler below holds the app mutably.
-                let self_tag = this.tag;
-                let (nodes, root_tags, retained) = store_entity.read_with(cx, |store, cx| {
-                    // This node is leased by the listener that is running, and
-                    // the tree already carries it as `current`, so it is skipped
-                    // here rather than read back through the entity map.
-                    let nodes: HashMap<i32, crate::extensions::NodeSnapshot> = store
-                        .nodes
-                        .iter()
-                        .filter(|(tag, _)| **tag != self_tag)
-                        .map(|(tag, entity)| (*tag, entity.read(cx).snapshot()))
-                        .collect();
-                    let root_tags = store
-                        .roots
-                        .values()
-                        .flat_map(|root| root.read(cx).children.iter().map(|(tag, _)| *tag))
-                        .collect();
-                    (nodes, root_tags, store.retained_subtrees.clone())
-                });
-                let tree = crate::extensions::TreeView {
-                    nodes: std::borrow::Cow::Owned(nodes),
-                    root_tags,
-                    top_inset,
-                    animations_enabled,
-                    current: Some((this.tag, this.snapshot())),
-                    retained: &retained,
-                };
-                let handled =
-                    renderer.on_key_down(&node, &event.keystroke.key, &tree, &handle, window, cx);
-                if handled {
-                    cx.stop_propagation();
-                }
-            }));
-        }
-        let mut group_opacity = None;
-        let mut blend = gpui::BlendMode::Normal;
-        let mut isolated = false;
-        *element.style() = {
-            let mut style = style::to_refinement(&self.view);
-            if let Some(color) = self.animated_background_color {
-                style.background = Some(Fill::from(style::color(color)));
-            }
-            let radius_scale = scale_x.min(scale_y);
-            style.corner_radii.top_left = Some(px(self.view.border_radii.tl * radius_scale).into());
-            style.corner_radii.top_right =
-                Some(px(self.view.border_radii.tr * radius_scale).into());
-            style.corner_radii.bottom_right =
-                Some(px(self.view.border_radii.br * radius_scale).into());
-            style.corner_radii.bottom_left =
-                Some(px(self.view.border_radii.bl * radius_scale).into());
-            if let Some(shadows) = style.box_shadow.as_mut() {
-                for shadow in shadows {
-                    shadow.offset.x = px(f32::from(shadow.offset.x) * scale_x);
-                    shadow.offset.y = px(f32::from(shadow.offset.y) * scale_y);
-                    shadow.blur_radius = px(f32::from(shadow.blur_radius) * radius_scale);
-                    shadow.spread_radius = px(f32::from(shadow.spread_radius) * radius_scale);
-                }
-            }
-            style.position = Some(Position::Absolute);
-            if decoration.display == Some(false) {
-                style.display = Some(Display::None);
-            }
-            let transitioning_out = transition.is_some_and(|(transition, _)| {
-                transition.to.opacity < 1.0
-                    && transition_progress.is_some_and(|progress| progress < 1.0)
-            });
-            let _ = transitioning_out;
-            let mut transition_offset_x = 0.0;
-            if let (Some((transition, _)), Some(progress)) = (transition, transition_progress) {
-                let pose = transition.pose_at(progress);
-                transition_offset_x = pose.offset_x * frame.w;
-                style.opacity = Some(style.opacity.unwrap_or(1.0) * pose.opacity);
-            }
-            style.inset.left = Some(px(base_left + transition_offset_x).into());
-            style.inset.top = Some(px(base_top).into());
-            style.size.width = Some(px(frame.w * scale_x).into());
-            style.size.height = Some(px(frame.h * scale_y).into());
-            // Content under a translucent node fades as one picture, not
-            // primitive by primitive. An invisible one needs no picture: its
-            // opacity reaches every primitive as nothing.
-            if !self.children.is_empty() && style.opacity.is_some_and(is_translucent) {
-                group_opacity = style.opacity.take();
-            }
-            // A blend mode combines the node's picture with what is beneath
-            // it; isolation keeps its content's blend modes to itself.
-            blend = crate::filter::blend_mode(self.view.mix_blend_mode);
-            isolated = self.view.isolate;
-            style
-        };
-        if self.state_styles.is_some() {
-            self.sync_focus(window, cx);
-        }
-        let resolved = self.resolved_state();
-        if let Some(state) = &resolved {
-            let animating = style::Animating {
-                background: self.animated_background_color.is_some(),
-                opacity: self.animated_opacity,
-            };
-            element
-                .style()
-                .refine(&state.refinement((scale_x, scale_y), animating));
-        }
-        // The listeners live on a `PointerArea` around the node's div, not on the div
-        // itself: a div with a hitbox records a hover read while painting, which makes
-        // a scroll under a still pointer rebuild every row. It shares the div's layout
-        // node and inserts its hitbox before the div's children insert theirs.
-        // The window-control area a press here lands in: the bar of a title bar,
-        // or one of its caption buttons. On Windows a left press there belongs to
-        // the OS: the hit-test answered `HTCAPTION` (or a caption button), and
-        // the window backend only lets `DefWindowProc` act on that — move the
-        // window, maximize it on a double click, snap it, press the button — when
-        // the app leaves the press unhandled. So nothing here may consume it.
-        let control_area = self.window_control_area(cx);
-        let os_owns_press = cfg!(target_os = "windows") && control_area.is_some();
-        let handlers = self.pointer_handlers(control_area, os_owns_press, cx);
-        let claims_area = control_area.is_some();
-        let node = cx.entity().downgrade();
-        if is_scroll || claims_area {
-            // The direct-listener path needs one registration per button, and
-            // the middle and side buttons go through it too, so a scroll
-            // container reports them the same way a pointer area does.
-            for (button, down, up) in [
-                (
-                    MouseButton::Right,
-                    handlers.right_down.clone(),
-                    handlers.right_up.clone(),
-                ),
-                (
-                    MouseButton::Left,
-                    handlers.left_down.clone(),
-                    handlers.left_up.clone(),
-                ),
-                (
-                    MouseButton::Middle,
-                    handlers.middle_down.clone(),
-                    handlers.middle_up.clone(),
-                ),
-            ] {
-                for handler in down {
-                    let node = node.clone();
-                    element = element.on_mouse_down(button, move |event, window, cx| {
-                        handler(&node, event, window, cx)
-                    });
-                }
-                for handler in up {
-                    let node = node.clone();
-                    element = element.on_mouse_up(button, move |event, window, cx| {
-                        handler(&node, event, window, cx)
-                    });
-                }
-            }
-            for handler in handlers.mouse_move.iter().cloned() {
-                let node = node.clone();
-                element = element
-                    .on_mouse_move(move |event, window, cx| handler(&node, event, window, cx));
-            }
-            // GPUI's own `on_hover` reports an edge by tracking the hovered state
-            // itself, so this path needs no bookkeeping of its own — and it takes
-            // only one listener, so the handlers are chained rather than added.
-            if !handlers.hover.is_empty() {
-                let chained = handlers.hover.clone();
-                let node = node.clone();
-                element = element.on_hover(move |hovered: &bool, window, cx| {
-                    for handler in &chained {
-                        handler(&node, *hovered, window, cx);
-                    }
-                });
-            }
-        }
-        let pointer_area = (!is_scroll && !claims_area && !handlers.is_empty()).then_some(handlers);
-        // Not for a scroll container, which never had one: its content is
-        // re-parented into the scrolling child and a focus handle here would sit
-        // outside it.
-        if !is_scroll {
-            if let Some(focus_child) = focus_child {
-                element = element.child(focus_child);
-            }
-        }
-        if let Some(surface) = &self.native_surface {
-            element = element.child(crate::native_surface::NativeSurfaceElement {
-                surface: surface.clone(),
-            });
-        }
-        if let Some(gradient) = self.gradient_element(frame, (scale_x, scale_y)) {
-            element = element.child(gradient);
-        }
-        let mut text_overlay = None;
-        if let Some(paragraph) = &self.paragraph {
-            let mut scaled_paragraph = paragraph.clone();
-            scaled_paragraph.shadow_dx *= scale_x;
-            scaled_paragraph.shadow_dy *= scale_y;
-            scaled_paragraph.shadow_radius *= scale_x;
-            for fragment in &mut scaled_paragraph.fragments {
-                fragment.font_size = scaled_font_size(fragment.font_size, scale_y);
-                fragment.line_height *= scale_y;
-                fragment.letter_spacing *= scale_x;
-                if let Some(color) = self.animated_text_color.or(self.state_text_color) {
-                    fragment.color = color;
-                }
-            }
-            // `core-private:` a text field paints its own paragraph, in its own
-            if self.component == "TextInput" {
-                element = crate::builtins::textinput::render::paragraph_content(
-                    self,
-                    element,
-                    &scaled_paragraph,
-                    (scale_x, scale_y),
-                    frame,
-                );
-            } else {
-                let prepared = self.prepared_paragraph.as_ref().filter(|_| {
-                    scale_x == 1.0
-                        && scale_y == 1.0
-                        && self.animated_text_color.or(self.state_text_color).is_none()
-                });
-                // Painted by a wrapper rather than a child canvas, so the text costs
-                // no layout node, unless the div does more to its children than the
-                // wrapper can: hide them, fade them, or clip them to rounded corners.
-                let radii = self.view.border_radii;
-                let clip = decoration.clip || self.view.overflow_hidden;
-                let overlay = (!clip
-                    || (radii.tl <= 0.0 && radii.tr <= 0.0 && radii.br <= 0.0 && radii.bl <= 0.0))
-                    && element.style().display != Some(Display::None)
-                    && element.style().opacity.is_none_or(|opacity| opacity >= 1.0);
-                let (with_text, overlay) = crate::builtins::textinput::render::plain_paragraph(
-                    self,
-                    element,
-                    &scaled_paragraph,
-                    (scale_x, scale_y),
-                    frame,
-                    overlay,
-                    prepared,
-                );
-                element = with_text;
-                text_overlay = overlay.map(|parts| (parts, clip));
-            }
-        }
-        // `core-private:` the caret and the selection are drawn from the
-        if self.component == "TextInput" {
-            element = crate::builtins::textinput::render::caret_canvas(
-                self,
-                element,
-                cx.entity(),
-                (scale_x, scale_y),
-            );
-        }
-        if let Some(scroll) = scroll {
-            let (content_width, content_height) = scroll.content_size;
-            let mut content = div()
-                .relative()
-                .flex_none()
-                .w(px(content_width.max(frame.w)))
-                .h(px(content_height.max(frame.h)));
-            content = content.children(Self::child_elements(&ordered_children, has_native, cx));
-            // The handle is only written when React or a layout change moved
-            // the offset. Writing it on every render would count as a scroll.
-            if std::mem::take(&mut self.parts_mut().handle_stale) {
-                let offset = self.scroll_offset();
-                self.parts_mut()
-                    .handle
-                    .set_offset(point(px(-offset.x * scale_x), px(-offset.y * scale_y)));
-            }
-            let strategy = crate::scroll_layers::scroll_strategy(
-                self.subtree_renders_native_surface() || self.subtree_forms_effect_group(),
-            );
-            let mut thumb_apply: Option<crate::scroll_indicator::ApplyOffset> = None;
-            let mut wheel = None;
-            let manual = matches!(strategy, crate::scroll_layers::ScrollStrategy::ManualOffset);
-            if scroll.enabled {
-                let scroller = Rc::new(Scroller {
-                    tag: self.tag,
-                    position: self.parts_mut().position.clone(),
-                    handle: self.parts_mut().handle.clone(),
-                    sync_generation: self.parts_mut().sync_generation.clone(),
-                    sync_pending: self.parts_mut().sync_pending.clone(),
-                    emit: self.parts_mut().emit.clone(),
-                    event_throttle: std::time::Duration::from_secs_f32(
-                        scroll.event_throttle_ms.max(0.0) / 1000.0,
-                    ),
-                    content_size: scroll.content_size,
-                    viewport: (frame.w, frame.h),
-                    scale: (scale_x, scale_y),
-                    event: scroll.event.clone(),
-                    horizontal: scroll.horizontal,
-                    snap: scroll.snap.clone(),
-                    gesture: self.parts_mut().gesture.clone(),
-                    deceleration: scroll.deceleration,
-                    redraws: manual.then(|| cx.entity().downgrade()),
-                });
-                let dragged = scroller.clone();
-                thumb_apply = Some(Rc::new(move |offset, window, cx| {
-                    dragged.handle.set_offset(offset);
-                    dragged.sync(window, cx);
-                }));
-                let mut handlers = PointerHandlers::<Rc<Scroller>>::default();
-                handlers.wheel.push(Rc::new(
-                    |scroller: &Rc<Scroller>, event: &gpui::ScrollEvent, window, cx| {
-                        // Heard before the scroll container has taken the event.
-                        let (at, before) = (std::time::Instant::now(), scroller.handle.offset());
-                        scroller.on_wheel(event, window, cx);
-                        let (scroller, event) = (scroller.clone(), event.clone());
-                        window.defer(cx, move |window, cx| {
-                            scroller.sample_flick(&event, at, before);
-                            scroller.sync(window, cx);
-                        });
-                    },
-                ));
-                wheel = Some((scroller, Rc::new(handlers)));
-            }
-            // Not a listener on the content `div`: gpui records whether a `div`
-            // with one is hovered as part of what it painted, so the layer
-            // would count every change of that as new content.
-            let listening = |content: gpui::Div| match wheel {
-                Some((scroller, handlers)) => {
-                    PointerArea::new(content, scroller, handlers, [0.0; 4], None).into_any_element()
-                }
-                None => content.into_any_element(),
-            };
-            // The scrolling container is a child filling this node, not the
-            // node's own element: whatever sits inside a scrolling container
-            // moves with its content, and the indicator must not.
-            let mut scroller = div().id("scroller").absolute().top_0().left_0().size_full();
-            scroller = if !scroll.enabled {
-                scroller.overflow_hidden()
-            } else if scroll.horizontal {
-                scroller.overflow_x_scroll().overflow_y_hidden()
-            } else {
-                scroller.overflow_y_scroll().overflow_x_hidden()
-            };
-            let scroller = scroller
-                .restrict_scroll_to_axis()
-                .track_scroll(&self.parts_mut().handle);
-            element = element.overflow_hidden().overflow_clips_corners();
-            element = match strategy {
-                crate::scroll_layers::ScrollStrategy::GpuiLayer => {
-                    element.child(scroller.child(listening(content)))
-                }
-                // The content is placed by hand, over a scrolling container that
-                // holds only its size: the wheel then reaches the one scroll view
-                // that can take it, as it does for any other.
-                crate::scroll_layers::ScrollStrategy::ManualOffset => {
-                    let offset = self.scroll_offset();
-                    let extent = div()
-                        .flex_none()
-                        .w(px(content_width.max(frame.w) * scale_x))
-                        .h(px(content_height.max(frame.h) * scale_y));
-                    let content = content
-                        .left(px(-offset.x * scale_x))
-                        .top(px(-offset.y * scale_y));
-                    element.child(scroller.child(extent)).child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .overflow_hidden()
-                            .child(listening(content)),
-                    )
-                }
-            };
-            if scroll.indicator && scroll.enabled {
-                let horizontal = scroll.horizontal;
-                if self
-                    .parts_mut()
-                    .indicator
-                    .as_ref()
-                    .is_none_or(|indicator| indicator.read(cx).horizontal() != horizontal)
-                {
-                    let handle = self.parts_mut().handle.clone();
-                    let programmatic = self.parts_mut().programmatic.clone();
-                    self.parts_mut().indicator = Some(cx.new(|_| {
-                        crate::scroll_indicator::ScrollIndicator::new(
-                            handle,
-                            horizontal,
-                            programmatic,
-                        )
-                    }));
-                }
-                let tag = self.tag;
-                let parts = self.parts_mut();
-                if let (Some(indicator), Some(apply)) = (parts.indicator.clone(), thumb_apply) {
-                    let (bar_tag, position) = (parts.scrollbar_tag, parts.position.clone());
-                    let emit: crate::scroll_indicator::EmitEvent = Rc::new(move |event, cx| {
-                        let Some(store) = cx.try_global::<crate::store::StoreGlobal>() else {
-                            return;
-                        };
-                        let offset = position.get();
-                        let payload = serde_json::json!({
-                            "contentOffset": {"x": offset.x, "y": offset.y},
-                        });
-                        let host = &store.0.read(cx).host;
-                        // The scroll view declares `onScrollBarDrag*`; a ScrollBar
-                        // child declares its own `onDrag*` under other event names.
-                        host.dispatch_event(tag, event, &payload);
-                        if let Some(bar_tag) = bar_tag {
-                            let thumb = event.replacen("topScrollBar", "topScrollBarThumb", 1);
-                            host.dispatch_event(bar_tag, &thumb, &payload);
-                        }
-                    });
-                    let spec = parts.scrollbar.clone();
-                    indicator.update(cx, |indicator, _| indicator.configure(spec, apply, emit));
-                }
-                element = element.children(self.parts_mut().indicator.clone());
-            } else {
-                self.parts_mut().indicator = None;
-            }
-        } else if self.host_component.is_some() {
-            let chrome_cx = self.host_context();
-            let overlay_cx = self.host_context();
-            let container = self.host_container;
-            let (chrome, overlay) = match self.host_component.as_mut() {
-                Some(component) => {
-                    let chrome = {
-                        let (chrome_cx, _scope) = chrome_cx.enter(&mut *cx);
-                        component.render(window, chrome_cx)
-                    };
-                    let overlay = if container {
-                        let (overlay_cx, _scope) = overlay_cx.enter(&mut *cx);
-                        component.render_overlay(window, overlay_cx)
-                    } else {
-                        None
-                    };
-                    (Some(chrome), overlay)
-                }
-                None => (None, None),
-            };
-            schedule_frame_host_report_flush(&self.host_reports, window, cx);
-            element = element
-                .children(chrome)
-                .children(Self::child_elements(&ordered_children, has_native, cx))
-                .children(overlay);
-        } else {
-            let renderer = crate::extensions::component_renderer(&self.component).map(|renderer| {
-                let node = self.renderer_node(&*renderer, cx);
-                (renderer, node)
-            });
-            let content = renderer
-                .as_ref()
-                .and_then(|(renderer, node)| renderer.content(node, window, cx));
-            // A transparent spinner asks for no frames. Reading its ancestors
-            // draws this view again when one of them changes.
-            if self.component == crate::builtins::activity_indicator::COMPONENT
-                && crate::builtins::activity_indicator::spins(&self.extension_props, cx)
-                && !self.in_transparent_subtree(cx)
-            {
-                window.request_animation_frame();
-            }
-            let painted: Vec<AnyElement> = content
-                .into_iter()
-                .chain(Self::child_elements(&ordered_children, has_native, cx))
-                .collect();
-            let painted = match &renderer {
-                Some((renderer, node)) => renderer.children(node, painted, window, cx),
-                None => painted,
-            };
-            if self.mask_children && !painted.is_empty() {
-                let mut painted = painted.into_iter();
-                let mask = painted.next().expect("a mask child");
-                element = element.child(crate::filter::Masked::new(mask, painted.collect()));
-            } else {
-                element = element.children(painted);
-            }
-            if self.component == "TextInput" && self.input().multiline {
-                element = element.on_scroll(cx.listener(
-                    |this, event: &gpui::ScrollEvent, _window, cx| {
-                        let delta = match &event.delta {
-                            gpui::ScrollDelta::Pixels(delta) => f32::from(delta.y),
-                            gpui::ScrollDelta::Lines(lines) => lines.y * 40.0,
-                        };
-                        let before = this.input().scroll_y;
-                        crate::builtins::textinput::input::scroll_input_to(
-                            this,
-                            before - delta,
-                            cx,
-                        );
-                        if this.input().scroll_y != before {
-                            cx.stop_propagation();
-                        }
-                    },
-                ));
-            }
-            if self.component == "TextInput" && !self.input().multiline {
-                element = element.on_scroll(cx.listener(
-                    |this, event: &gpui::ScrollEvent, _window, cx| {
-                        let delta = match &event.delta {
-                            gpui::ScrollDelta::Pixels(delta) => {
-                                let x = f32::from(delta.x);
-                                if x.abs() > 0.0 {
-                                    x
-                                } else {
-                                    f32::from(delta.y)
-                                }
-                            }
-                            gpui::ScrollDelta::Lines(lines) => {
-                                if lines.x.abs() > 0.0 {
-                                    lines.x * 40.0
-                                } else {
-                                    lines.y * 40.0
-                                }
-                            }
-                        };
-                        let viewport = (this.frame.w
-                            - this.view.content_insets.left
-                            - this.view.content_insets.right)
-                            .max(0.0);
-                        let natural_width = crate::builtins::textinput::input::natural_width(this);
-                        let max_offset = (natural_width - viewport).max(0.0);
-                        let next = (this.input().scroll_x - delta).clamp(0.0, max_offset);
-                        if (next - this.input().scroll_x).abs() > f32::EPSILON {
-                            this.input_mut().scroll_x = next;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                    },
-                ));
-            }
-        }
-        let width = frame.w * scale_x;
-        let height = frame.h * scale_y;
-        let edges = [
-            (
-                0,
-                0.0,
-                0.0,
-                height,
-                self.view.border_widths.left * scale_x,
-                false,
-            ),
-            (
-                1,
-                0.0,
-                0.0,
-                width,
-                self.view.border_widths.top * scale_y,
-                true,
-            ),
-            (
-                2,
-                width - self.view.border_widths.right * scale_x,
-                0.0,
-                height,
-                self.view.border_widths.right * scale_x,
-                false,
-            ),
-            (
-                3,
-                0.0,
-                height - self.view.border_widths.bottom * scale_y,
-                width,
-                self.view.border_widths.bottom * scale_y,
-                true,
-            ),
-        ];
-        let border_colors = resolved.as_ref().map_or(self.view.border_colors, |state| {
-            state.border_colors(self.view.border_colors)
-        });
-        let radii = self.view.border_radii;
-        let rounded = radii.tl > 0.0 || radii.tr > 0.0 || radii.br > 0.0 || radii.bl > 0.0;
-        let uniform_border = rounded
-            && border_colors[0] != 0
-            && border_colors.iter().all(|c| *c == border_colors[0])
-            && self.view.border_styles.iter().all(|s| *s == 0)
-            && self.view.border_widths.left > 0.0
-            && self.view.border_widths.left == self.view.border_widths.top
-            && self.view.border_widths.left == self.view.border_widths.right
-            && self.view.border_widths.left == self.view.border_widths.bottom;
-        let radius_scale = scale_x.min(scale_y);
-        let side_widths = crate::border_sides::Widths {
-            left: self.view.border_widths.left * scale_x,
-            top: self.view.border_widths.top * scale_y,
-            right: self.view.border_widths.right * scale_x,
-            bottom: self.view.border_widths.bottom * scale_y,
-        };
-        let side_radii = crate::border_sides::Radii {
-            tl: radii.tl * radius_scale,
-            tr: radii.tr * radius_scale,
-            br: radii.br * radius_scale,
-            bl: radii.bl * radius_scale,
-        };
-        let paints_sides = crate::border_sides::paints_sides(
-            border_colors,
-            side_widths,
-            side_radii,
-            self.view.border_styles.iter().all(|s| *s == 0),
-        );
-        let mut border_rules = Vec::new();
-        for (edge, x, y, length, thickness, horizontal) in edges {
-            if uniform_border || paints_sides {
-                break;
-            }
-            let color = border_colors[edge];
-            if color != 0 && thickness > 0.0 {
-                border_rules.extend(rule_segments(
-                    x,
-                    y,
-                    length,
-                    thickness,
-                    horizontal,
-                    color,
-                    self.view.border_styles[edge],
-                ));
-            }
-        }
-        if uniform_border {
-            // Strips cannot follow a rounded corner; GPUI paints a rounded border itself.
-            let mut ring = div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .border(px(self.view.border_widths.left * scale_x.min(scale_y)))
-                .border_color(style::color(border_colors[0]));
-            let radii = &mut ring.style().corner_radii;
-            let scale = scale_x.min(scale_y);
-            radii.top_left = Some(px(self.view.border_radii.tl * scale).into());
-            radii.top_right = Some(px(self.view.border_radii.tr * scale).into());
-            radii.bottom_right = Some(px(self.view.border_radii.br * scale).into());
-            radii.bottom_left = Some(px(self.view.border_radii.bl * scale).into());
-            element = element.child(ring);
-        }
-        if paints_sides {
-            // Rule strips are straight, so they cannot follow the ring around a
-            // corner, and they leave the rounded clip once rotated.
-            element = element.child(
-                gpui::canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        for (path, color) in crate::border_sides::side_paths(
-                            bounds,
-                            side_widths,
-                            side_radii,
-                            border_colors,
-                        ) {
-                            window.paint_path(path, style::color(color));
-                        }
-                    },
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            );
-        }
-        if !border_rules.is_empty() {
-            let mut border_clip = div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .overflow_hidden();
-            {
-                let radii = &mut border_clip.style().corner_radii;
-                radii.top_left = Some(px(self.view.border_radii.tl * scale_x.min(scale_y)).into());
-                radii.top_right = Some(px(self.view.border_radii.tr * scale_x.min(scale_y)).into());
-                radii.bottom_right =
-                    Some(px(self.view.border_radii.br * scale_x.min(scale_y)).into());
-                radii.bottom_left =
-                    Some(px(self.view.border_radii.bl * scale_x.min(scale_y)).into());
-            }
-            element = element.child(border_clip.children(border_rules));
-        }
-        let (outline_color, outline_width, outline_offset) = resolved.as_ref().map_or(
-            (
-                self.view.outline_color,
-                self.view.outline_width,
-                self.view.outline_offset,
-            ),
-            |state| {
-                state.outline((
-                    self.view.outline_color,
-                    self.view.outline_width,
-                    self.view.outline_offset,
-                ))
-            },
-        );
-        let mut outline_rules = Vec::new();
-        let outline_radii = [
-            self.view.border_radii.tl,
-            self.view.border_radii.tr,
-            self.view.border_radii.br,
-            self.view.border_radii.bl,
-        ];
-        let rounded_outline = self.view.outline_style == 0
-            && outline_color != 0
-            && outline_width > 0.0
-            && outline_radii.iter().any(|radius| *radius > 0.0);
-        if rounded_outline {
-            outline_rules.push(rounded_ring(
-                width,
-                height,
-                outline_offset,
-                outline_width,
-                outline_color,
-                outline_radii,
-                scale_x.min(scale_y),
-            ));
-        } else if outline_color != 0 && outline_width > 0.0 {
-            let outline_width_x = outline_width * scale_x;
-            let outline_width_y = outline_width * scale_y;
-            let offset_x = outline_offset * scale_x;
-            let offset_y = outline_offset * scale_y;
-            let x = -offset_x - outline_width_x;
-            let y = -offset_y - outline_width_y;
-            outline_rules.extend(rule_segments(
-                x,
-                y,
-                width + 2.0 * (offset_x + outline_width_x),
-                outline_width_y,
-                true,
-                outline_color,
-                self.view.outline_style,
-            ));
-            outline_rules.extend(rule_segments(
-                x,
-                height + offset_y,
-                width + 2.0 * (offset_x + outline_width_x),
-                outline_width_y,
-                true,
-                outline_color,
-                self.view.outline_style,
-            ));
-            outline_rules.extend(rule_segments(
-                x,
-                y + outline_width_y,
-                height + 2.0 * offset_y,
-                outline_width_x,
-                false,
-                outline_color,
-                self.view.outline_style,
-            ));
-            outline_rules.extend(rule_segments(
-                width + offset_x,
-                y + outline_width_y,
-                height + 2.0 * offset_y,
-                outline_width_x,
-                false,
-                outline_color,
-                self.view.outline_style,
-            ));
-        }
-        if self.shows_focus_ring(window, outline_color, outline_width) {
-            let focus_color = 0xff60a5fa;
-            let ring = 2.0;
-            let radii = [
-                self.view.border_radii.tl,
-                self.view.border_radii.tr,
-                self.view.border_radii.br,
-                self.view.border_radii.bl,
-            ];
-            if radii.iter().any(|radius| *radius > 0.0) {
-                outline_rules.push(rounded_ring(
-                    width,
-                    height,
-                    0.0,
-                    ring,
-                    focus_color,
-                    radii,
-                    scale_x.min(scale_y),
-                ));
-            } else {
-                outline_rules.extend(rule_segments(
-                    -ring,
-                    -ring,
-                    width + ring * 2.0,
-                    ring,
-                    true,
-                    focus_color,
-                    0,
-                ));
-                outline_rules.extend(rule_segments(
-                    -ring,
-                    height,
-                    width + ring * 2.0,
-                    ring,
-                    true,
-                    focus_color,
-                    0,
-                ));
-                outline_rules.extend(rule_segments(
-                    -ring,
-                    0.0,
-                    height,
-                    ring,
-                    false,
-                    focus_color,
-                    0,
-                ));
-                outline_rules.extend(rule_segments(
-                    width,
-                    0.0,
-                    height,
-                    ring,
-                    false,
-                    focus_color,
-                    0,
-                ));
-            }
-        }
-        let element = element.children(outline_rules);
-        let element = match text_overlay {
-            Some(((painter, offset, size), clip)) => {
-                crate::text::ParagraphOverlay::new(element, painter, offset, size, clip)
-                    .into_any_element()
-            }
-            None => element.into_any_element(),
-        };
-        let element = match pointer_area {
-            Some(handlers) => PointerArea::new(
-                element,
-                node,
-                handlers,
-                self.view.hit_slop,
-                crate::style::cursor_style(self.view.cursor),
-            )
-            .into_any_element(),
-            None => element.into_any_element(),
-        };
-        let element = match self.gpui_transform((scale_x, scale_y)) {
-            Some(matrix) => crate::transform::Transformed::new(element, matrix).into_any_element(),
-            None => element,
-        };
-        let element = crate::filter::parse(&self.view.filter_json)
-            .into_iter()
-            .fold(element, |element, step| match step {
-                crate::filter::Step::Color(filter) => {
-                    crate::filter::Filtered::new(element, filter).into_any_element()
-                }
-                step => crate::filter::Grouped::with_step(element, step).into_any_element(),
-            });
-        if group_opacity.is_some() || blend != gpui::BlendMode::Normal || isolated {
-            crate::filter::Grouped::blended(element, group_opacity.unwrap_or(1.0), blend, isolated)
-                .into_any_element()
-        } else {
-            element
-        }
-    }
-}
-
-fn rounded_ring(
-    width: f32,
-    height: f32,
-    offset: f32,
-    ring: f32,
-    argb: u32,
-    radii: [f32; 4],
-    scale: f32,
-) -> gpui::Div {
-    let reach = (offset + ring) * scale;
-    let mut element = div()
-        .absolute()
-        .left(px(-reach))
-        .top(px(-reach))
-        .w(px(width + 2.0 * reach))
-        .h(px(height + 2.0 * reach))
-        .border(px(ring * scale))
-        .border_color(style::color(argb));
-    let corners = &mut element.style().corner_radii;
-    let outer = |radius: f32| {
-        if radius > 0.0 {
-            px(((radius + offset).max(0.0) + ring) * scale).into()
-        } else {
-            px(0.0).into()
-        }
-    };
-    corners.top_left = Some(outer(radii[0]));
-    corners.top_right = Some(outer(radii[1]));
-    corners.bottom_right = Some(outer(radii[2]));
-    corners.bottom_left = Some(outer(radii[3]));
-    element
-}
-
-fn rule_segments(
-    x: f32,
-    y: f32,
-    length: f32,
-    thickness: f32,
-    horizontal: bool,
-    argb: u32,
-    style: u8,
-) -> Vec<gpui::Div> {
-    let mut rules = Vec::new();
-    for (offset, painted) in rule_segment_spans(length, thickness, style) {
-        let (left, top, width, height) = if horizontal {
-            (x + offset, y, painted, thickness)
-        } else {
-            (x, y + offset, thickness, painted)
-        };
-        rules.push(
-            div()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .w(px(width))
-                .h(px(height))
-                .bg(style::color(argb)),
-        );
-    }
-    rules
-}
-
-fn rule_segment_spans(length: f32, thickness: f32, style: u8) -> Vec<(f32, f32)> {
-    if !length.is_finite() || !thickness.is_finite() || length <= 0.0 || thickness <= 0.0 {
-        return Vec::new();
-    }
-    let (segment, gap) = match style {
-        1 => (thickness, thickness),
-        2 => (thickness * 3.0, thickness * 2.0),
-        _ => (length, 0.0),
-    };
-    let mut spans = Vec::new();
-    let mut offset = 0.0;
-    while offset < length {
-        let painted = segment.min(length - offset);
-        spans.push((offset, painted));
-        offset += painted + gap;
-    }
-    spans
-}
-
-/// The node's side of a host component: it is created from
-/// the registry index on its op, handed new props only when C++ sent a handle,
-/// and never looks the component up by name.
 #[cfg(test)]
 mod host_component_node_tests {
     use super::*;
@@ -5281,7 +4544,6 @@ mod host_component_node_tests {
         declare_host_component, register_component, EmitterHandle, HostArg, HostComponentOptions,
         HostComponentSpec, HostContext, HostObject, PropsHandle, TEST_HANDLE,
     };
-    use gpui::AppContext as _;
     use rn_gpui_sys::ffi::{MountKind, ParagraphFlat};
     use std::cell::RefCell;
 
@@ -5389,7 +4651,7 @@ mod host_component_node_tests {
         create.host_props_handle = TEST_HANDLE;
         create.host_emitter_handle = TEST_HANDLE;
         let reports = queue();
-        let node = RNNodeView::from_op(&create, 1, reports.clone(), None);
+        let node = RNNode::from_op(&create, 1, reports.clone(), None);
         assert!(node.host_component.is_some());
         assert!(
             node.host_container,
@@ -5402,7 +4664,7 @@ mod host_component_node_tests {
     #[test]
     fn an_op_without_a_host_index_never_touches_the_registry() {
         declare();
-        let node = RNNodeView::from_op(&op(MountKind::Create, -1), 1, queue(), None);
+        let node = RNNode::from_op(&op(MountKind::Create, -1), 1, queue(), None);
         assert!(node.host_component.is_none());
         assert!(!node.host_container);
     }
@@ -5413,7 +4675,7 @@ mod host_component_node_tests {
         let mut create = op(MountKind::Create, UNREGISTERED as i32);
         create.host_props_handle = TEST_HANDLE;
         create.host_emitter_handle = TEST_HANDLE;
-        let node = RNNodeView::from_op(&create, 1, queue(), None);
+        let node = RNNode::from_op(&create, 1, queue(), None);
         assert!(node.host_component.is_none());
     }
 
@@ -5424,7 +4686,7 @@ mod host_component_node_tests {
         let mut create = op(MountKind::Create, REGISTERED as i32);
         create.host_props_handle = TEST_HANDLE;
         create.host_emitter_handle = TEST_HANDLE;
-        let mut node = RNNodeView::from_op(&create, 1, queue(), None);
+        let mut node = RNNode::from_op(&create, 1, queue(), None);
 
         node.update_from_op(&op(MountKind::Update, REGISTERED as i32), None);
         assert_eq!(log(), vec!["create".to_string()]);
@@ -5517,13 +4779,13 @@ mod host_component_node_tests {
         create.host_props_handle = TEST_HANDLE;
         create.host_emitter_handle = TEST_HANDLE;
         let node = cx.update(|app| {
-            let mut node = RNNodeView::from_op(&create, 1, queue(), Some(app));
+            let mut node = RNNode::from_op(&create, 1, queue(), Some(app));
             let mut update = op(MountKind::Update, APP_PROBE as i32);
             update.host_props_handle = TEST_HANDLE;
             update.host_changed = 1;
             node.update_from_op(&update, Some(app));
-            node.dispatch_host_command(0, &[], None, app);
-            node.dispatch_host_command(0, &[], None, app);
+            node.dispatch_host_command_direct(0, &[], None, app);
+            node.dispatch_host_command_direct(0, &[], None, app);
             node
         });
         assert_eq!(
@@ -5556,11 +4818,11 @@ mod host_component_node_tests {
         let mut create = op(MountKind::Create, APP_PROBE as i32);
         create.host_props_handle = TEST_HANDLE;
         create.host_emitter_handle = TEST_HANDLE;
-        let mut node = cx.update(|app| RNNodeView::from_op(&create, 1, queue(), Some(app)));
+        let mut node = cx.update(|app| RNNode::from_op(&create, 1, queue(), Some(app)));
         cx.update(|app| {
             window
                 .update(app, |_, window, app| {
-                    node.dispatch_host_command(0, &[], Some(window), app);
+                    node.dispatch_host_command_direct(0, &[], Some(window), app);
                 })
                 .unwrap();
         });
@@ -5587,7 +4849,7 @@ mod host_component_node_tests {
         let mut create = op(MountKind::Create, APP_PROBE as i32);
         create.host_props_handle = TEST_HANDLE;
         create.host_emitter_handle = TEST_HANDLE;
-        let _node = RNNodeView::from_op(&create, 1, queue(), None);
+        let _node = RNNode::from_op(&create, 1, queue(), None);
         assert_eq!(log(), vec!["create app false window false".to_string()]);
     }
 }
@@ -5621,1697 +4883,6 @@ mod border_segment_tests {
     }
 }
 
-const SCROLL_STATE_SYNC_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
-
-fn scroll_payload(
-    offset: Point<f32>,
-    content: (f32, f32),
-    viewport: (f32, f32),
-) -> serde_json::Value {
-    serde_json::json!({
-        "contentOffset": {"x": offset.x, "y": offset.y},
-        "contentSize": {"width": content.0, "height": content.1},
-        "layoutMeasurement": {"width": viewport.0, "height": viewport.1},
-        "zoomScale": 1
-    })
-}
-
-/// How long an offset rests before `onScroll` hears it once more.
-const SCROLL_REST_REPORT_DELAY: Duration = Duration::from_millis(150);
-
-/// Sends the offset in `position` once more when nothing has moved it, as
-/// `generation` counts, for [`SCROLL_REST_REPORT_DELAY`]. A wheel or a
-/// scrollbar stops without the momentum events a fling ends with, so an offset
-/// a list ignored while it adjusted for items above it changing size would
-/// otherwise stay its last.
-fn report_rest(
-    cx: &App,
-    generation: Rc<Cell<u64>>,
-    position: Rc<Cell<Point<f32>>>,
-    send: impl FnOnce(Point<f32>) + 'static,
-) {
-    let expected = generation.get();
-    let executor = cx.background_executor().clone();
-    cx.foreground_executor()
-        .spawn(async move {
-            executor.timer(SCROLL_REST_REPORT_DELAY).await;
-            if generation.get() == expected {
-                send(position.get());
-            }
-        })
-        .detach();
-}
-
-impl RNNodeView {
-    /// The listeners this node's pointer area registers. Only a component's
-    /// input changes them from one render to the next, so for a node without a
-    /// component renderer they are built once and kept until what they depend
-    /// on changes.
-    fn pointer_handlers(
-        &mut self,
-        control_area: Option<gpui::WindowControlArea>,
-        os_owns_press: bool,
-        cx: &mut Context<Self>,
-    ) -> Rc<PointerHandlers> {
-        // Under `pointerEvents="none"` there is no pointer to hear. A listener
-        // here would still be asked about a move meant for what is behind it,
-        // and would report that nothing is hovered.
-        if self.inherited.ignores_pointer {
-            return Rc::default();
-        }
-        let cacheable = crate::extensions::component_renderer(&self.component).is_none();
-        let key = PointerHandlersKey {
-            role: self.window_control_role(),
-            inherited_area: self.inherited.window_control_area,
-            pointer_events: self.view.pointer_events,
-            drags: control_area == Some(gpui::WindowControlArea::Drag),
-            os_owns_press,
-        };
-        if let Some((cached, handlers)) = &self.pointer_handlers {
-            if cacheable && *cached == key {
-                return handlers.clone();
-            }
-        }
-        if cacheable {
-            let shared = SHARED_POINTER_HANDLERS.with_borrow(|shared| {
-                shared
-                    .iter()
-                    .find(|(shared_key, _)| *shared_key == key)
-                    .map(|(_, handlers)| handlers.clone())
-            });
-            if let Some(handlers) = shared {
-                self.pointer_handlers = Some((key, handlers.clone()));
-                return handlers;
-            }
-        }
-        let mut handlers = PointerHandlers::default();
-        // A component renderer that asked for input gets it through the same
-        // handlers the View props use, so ordering with RN's touch handling and
-        // the scroll-container case stays as it was.
-        let input_spec = crate::extensions::component_renderer(&self.component).map(|renderer| {
-            let node = self.renderer_node(&*renderer, cx);
-            let spec = renderer.input(&node);
-            (spec, node)
-        });
-        // A component that owns the press has its left-button hooks run before the
-        // ones that start a React Native touch, which would otherwise stop the
-        // press first: GPUI runs listeners in reverse order of registration.
-        let claims_press = input_spec.is_some()
-            && crate::extensions::component_renderer(&self.component)
-                .is_some_and(|renderer| renderer.claims_press(&self.component_node_shallow()));
-        let mut late_left_down: Vec<crate::pointer_area::PointerHandler<MouseDownEvent>> =
-            Vec::new();
-        let mut late_left_up: Vec<crate::pointer_area::PointerHandler<MouseUpEvent>> = Vec::new();
-        if let Some((spec, node)) = input_spec {
-            for button in [
-                crate::events::Button::Left,
-                crate::events::Button::Middle,
-                crate::events::Button::Right,
-                crate::events::Button::Back,
-                crate::events::Button::Forward,
-            ] {
-                let wants_hook = spec.mouse_buttons.contains(button);
-                // A drag starts from the left press, whether or not the
-                // component also wants to hear about the press itself.
-                let begins_drag = spec.drag && button == crate::events::Button::Left;
-                if !wants_hook && !begins_drag {
-                    continue;
-                }
-                let down_node = cx.entity().downgrade();
-                let down_component = node.clone();
-                let handler: crate::pointer_area::PointerHandler<MouseDownEvent> =
-                    Rc::new(move |_: &Node, event: &MouseDownEvent, window, cx| {
-                        let captured = wants_hook
-                            && run_component_hook(
-                                &down_node,
-                                &down_component,
-                                window,
-                                cx,
-                                event.position,
-                                button,
-                                event.click_count,
-                                event.modifiers,
-                                ComponentHook::Down,
-                            );
-                        if begins_drag {
-                            crate::component_drag::press(
-                                window,
-                                cx,
-                                down_component.tag,
-                                event.position,
-                                captured,
-                            );
-                        }
-                    });
-                match button {
-                    crate::events::Button::Left if claims_press => late_left_down.push(handler),
-                    crate::events::Button::Left => handlers.left_down.push(handler),
-                    crate::events::Button::Middle => handlers.middle_down.push(handler),
-                    crate::events::Button::Right => handlers.right_down.push(handler),
-                    crate::events::Button::Back => handlers.back_down.push(handler),
-                    crate::events::Button::Forward => handlers.forward_down.push(handler),
-                }
-                if !wants_hook {
-                    continue;
-                }
-                let up_node = cx.entity().downgrade();
-                let up_component = node.clone();
-                let handler: crate::pointer_area::PointerHandler<MouseUpEvent> =
-                    Rc::new(move |_: &Node, event: &MouseUpEvent, window, cx| {
-                        run_component_hook(
-                            &up_node,
-                            &up_component,
-                            window,
-                            cx,
-                            event.position,
-                            button,
-                            event.click_count,
-                            event.modifiers,
-                            ComponentHook::Up,
-                        );
-                    });
-                match button {
-                    crate::events::Button::Left if claims_press => late_left_up.push(handler),
-                    crate::events::Button::Left => handlers.left_up.push(handler),
-                    crate::events::Button::Middle => handlers.middle_up.push(handler),
-                    crate::events::Button::Right => handlers.right_up.push(handler),
-                    crate::events::Button::Back => handlers.back_up.push(handler),
-                    crate::events::Button::Forward => handlers.forward_up.push(handler),
-                }
-            }
-            if spec.hover {
-                // The edge is decided here, on the entity, because the listener
-                // that reports the sample is rebuilt on every paint.
-                let hover_node = cx.entity().downgrade();
-                let hover_component = node;
-                handlers
-                    .hover
-                    .push(Rc::new(move |_: &Node, hovered: bool, window, cx| {
-                        let Some(entity) = hover_node.upgrade() else {
-                            return;
-                        };
-                        let component = entity.read(cx).component.clone();
-                        let Some(renderer) = crate::extensions::component_renderer(&component)
-                        else {
-                            return;
-                        };
-                        let changed = entity.update(cx, |this, _| {
-                            if this.hovered == hovered {
-                                return false;
-                            }
-                            this.hovered = hovered;
-                            true
-                        });
-                        if !changed {
-                            return;
-                        }
-                        let mut context = crate::extensions::input::InputContext {
-                            node: &hover_component,
-                            window,
-                            cx,
-                            captured: false,
-                        };
-                        renderer.on_hover(&hover_component, hovered, &mut context);
-                    }));
-            }
-        }
-        // `none` and `box-none` never take a press for themselves: the press falls
-        // through to what is behind them, or to the nearest ancestor that takes it,
-        // and a child of a `box-none` view still takes its own.
-        // The glyph inside a caption button is part of the button: the press has
-        // to reach the button's own hook, so it must not start a touch and stop
-        // there. Windows hands these presses to the OS instead.
-        let inside_caption_button = !cfg!(target_os = "windows")
-            && matches!(self.window_control_role(), WindowControlRole::Passive)
-            && matches!(
-                self.inherited.window_control_area,
-                Some(
-                    gpui::WindowControlArea::Min
-                        | gpui::WindowControlArea::Max
-                        | gpui::WindowControlArea::Close
-                )
-            );
-        if !inside_caption_button
-            && !matches!(
-                self.view.pointer_events,
-                crate::events::POINTER_EVENTS_NONE | crate::events::POINTER_EVENTS_BOX_NONE
-            )
-        {
-            handlers.left_down.push(Rc::new(
-                move |down_node: &Node, event: &MouseDownEvent, window, cx| {
-                    // Ctrl + click is the macOS equivalent of a right click. It is a
-                    // left press, so it must not also start a touch, or a `Pressable`
-                    // would fire; the check happens before any touch dispatch.
-                    if ctrl_click_context_menu(down_node, event, os_owns_press, window, cx) {
-                        return;
-                    }
-                    // No touch either: the release never comes back once the OS
-                    // has taken the press into its move loop. The ancestors this
-                    // press bubbles to are told, so none of them starts one.
-                    if os_owns_press {
-                        crate::events::hand_press_to_window();
-                        return;
-                    }
-                    if crate::events::press_belongs_to_window() || crate::events::press_claimed() {
-                        return;
-                    }
-                    let Some(node) = down_node.upgrade() else {
-                        return;
-                    };
-                    if node.read(cx).shares_pointer_with_native(cx) {
-                        crate::events::mark_native_press();
-                    }
-                    let (target, is_text_input, selectable_text, tag) = {
-                        let this = node.read(cx);
-                        (
-                            crate::events::target(cx, this),
-                            this.component == "TextInput",
-                            crate::builtins::text_select::is_selectable(this),
-                            this.tag,
-                        )
-                    };
-                    if selectable_text {
-                        node.update(cx, |this, cx| {
-                            crate::builtins::text_select::begin(
-                                this,
-                                event.position,
-                                event.click_count,
-                                cx,
-                            );
-                        });
-                    } else {
-                        crate::builtins::text_select::clear_for_press_on(tag, cx);
-                    }
-                    let Some(target) = target else {
-                        return;
-                    };
-                    if let Some(handle) = RNNodeView::press_focus_handle(&node, window, cx) {
-                        window.focus(&handle, cx);
-                    }
-                    if is_text_input {
-                        node.update(cx, |this, cx| {
-                            let select = match event.click_count {
-                                0 | 1 => crate::builtins::textinput::input::begin_selection,
-                                2 => crate::builtins::textinput::input::select_word_at_point,
-                                _ => crate::builtins::textinput::input::select_paragraph_at_point,
-                            };
-                            select(this, event.position, window, cx);
-                        });
-                    }
-                    crate::events::send(
-                        window,
-                        cx,
-                        &target,
-                        event.position,
-                        crate::events::Phase::Start,
-                        Some(crate::events::Button::Left),
-                        modifier_state(event.modifiers),
-                    );
-                    crate::drag_drop::press(cx, &target, event.position);
-                    if node.read(cx).shares_pointer_with_native(cx) {
-                        crate::events::claim_press();
-                    } else if !crate::events::native_press() {
-                        cx.stop_propagation();
-                    }
-                },
-            ));
-            // Every other button reports the DOM pointer events only, with no
-            // touch or responder involvement, so `Pressable` never fires for a
-            // middle or right click. The right button is only wired here when the
-            // view has no `onContextMenu`, since that handler owns the press
-            // otherwise and stopping there would hide the pointer event too.
-            handlers.middle_down.push(Rc::new(
-                move |middle_node: &Node, event: &MouseDownEvent, window, cx| {
-                    dispatch_pointer_button(
-                        &middle_node,
-                        event,
-                        crate::events::Button::Middle,
-                        window,
-                        cx,
-                    );
-                },
-            ));
-            handlers.middle_up.push(Rc::new(
-                move |middle_up_node: &Node, event: &MouseUpEvent, window, cx| {
-                    dispatch_pointer_release(
-                        &middle_up_node,
-                        event,
-                        crate::events::Button::Middle,
-                        window,
-                        cx,
-                    );
-                },
-            ));
-            handlers.right_up.push(Rc::new(
-                move |right_up_node: &Node, event: &MouseUpEvent, window, cx| {
-                    dispatch_pointer_release(
-                        &right_up_node,
-                        event,
-                        crate::events::Button::Right,
-                        window,
-                        cx,
-                    );
-                },
-            ));
-            // Every node that takes pointer input handles the right button, whether
-            // or not it owns a context menu. One press must do both jobs: report
-            // `topPointerDown` for the innermost node, and open the nearest
-            // ancestor's menu. Splitting them across two nodes is what broke a
-            // right click on a `Text` inside a view with `onContextMenu` — the
-            // text's listener stopped the press before the parent's ran.
-            handlers.right_down.push(Rc::new(
-                move |right_node: &Node, event: &MouseDownEvent, window, cx| {
-                    dispatch_right_press(&right_node, event, window, cx);
-                },
-            ));
-            // Not `cx.listener`: a listener updates its entity every time it runs, and
-            // gpui-fast rebuilds any view that read an updated entity.
-            handlers.mouse_move.push(Rc::new(
-                move |move_node: &Node, event: &MouseMoveEvent, window, cx| {
-                    let Some(node) = move_node.upgrade() else {
-                        return;
-                    };
-                    let hit_target = crate::events::target(cx, node.read(cx));
-                    if crate::drag_drop::tracking() {
-                        crate::drag_drop::moved(
-                            window,
-                            cx,
-                            hit_target.as_ref(),
-                            event.position,
-                            event.pressed_button.is_some(),
-                        );
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if crate::file_drop::active() {
-                        crate::file_drop::over(window, cx, hit_target.as_ref(), event.position);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if event.pressed_button.is_some() {
-                        // RN keeps the touch target fixed from mouse-down to
-                        // release, including when the pointer leaves the view.
-                        crate::events::move_pressed(
-                            window,
-                            cx,
-                            hit_target.as_ref(),
-                            event.position,
-                            modifier_state(event.modifiers),
-                        );
-                    } else {
-                        crate::events::hover(window, cx, hit_target.as_ref(), event.position);
-                        crate::events::move_hovered(
-                            window,
-                            cx,
-                            hit_target.as_ref(),
-                            event.position,
-                            modifier_state(event.modifiers),
-                        );
-                    }
-                    let active_target = crate::events::active_touch_target(cx);
-                    // A press that began over native content keeps its moves
-                    // reaching the native elements (a text selection drag).
-                    let native_press = crate::events::native_press()
-                        || active_target.as_ref().is_some_and(|target| {
-                            crate::store::store_from(cx)
-                                .and_then(|store| store.read(cx).nodes.get(&target.tag).cloned())
-                                .is_some_and(|node| node.read(cx).shares_pointer_with_native(cx))
-                        });
-                    if (hit_target.is_some() || active_target.is_some())
-                        && !(native_press && event.pressed_button.is_some())
-                    {
-                        cx.stop_propagation();
-                    }
-                },
-            ));
-            handlers.left_up.push(Rc::new(
-                move |node: &Node, event: &MouseUpEvent, window, cx| {
-                    // The release of a caption button is what the OS acts on.
-                    if os_owns_press {
-                        crate::events::hand_press_to_window();
-                        return;
-                    }
-                    if crate::events::press_belongs_to_window() || crate::events::press_claimed() {
-                        return;
-                    }
-                    let Some(node) = node.upgrade() else {
-                        return;
-                    };
-                    if crate::drag_drop::tracking() {
-                        let target = crate::events::target(cx, node.read(cx));
-                        if crate::drag_drop::released(window, cx, target.as_ref(), event.position) {
-                            return;
-                        }
-                    }
-                    if crate::file_drop::active() {
-                        let target = crate::events::target(cx, node.read(cx));
-                        crate::file_drop::landing(target, event.position);
-                        return;
-                    }
-                    let active_target = crate::events::active_touch_target(cx);
-                    if let Some(target) = active_target.as_ref() {
-                        crate::events::send(
-                            window,
-                            cx,
-                            target,
-                            event.position,
-                            crate::events::Phase::End,
-                            Some(crate::events::Button::Left),
-                            modifier_state(event.modifiers),
-                        );
-                    }
-                    let is_touch_target = {
-                        let this = node.read(cx);
-                        crate::events::target(cx, this).is_some()
-                    };
-                    if active_target.is_some() || is_touch_target {
-                        if node.read(cx).in_host_container(cx) {
-                            crate::events::claim_press();
-                        } else if !crate::events::native_press() {
-                            cx.stop_propagation();
-                        }
-                    }
-                },
-            ));
-        }
-        // Registered after every other press handler, which GPUI runs in reverse
-        // order: this one has to see the press before a touch or a context menu
-        // consumes it.
-        // Anywhere in a drag area — the region itself, or a node inside it that
-        // does not take the press — moves the window, and a double click zooms.
-        // macOS and Linux do not consult the hit-test, so the move starts here.
-        // Windows moves the window itself from the `HTCAPTION` press.
-        if control_area == Some(gpui::WindowControlArea::Drag) && !os_owns_press {
-            handlers.left_down.push(Rc::new(
-                move |_: &Node, event: &MouseDownEvent, window, cx| {
-                    handle_drag_region_press(window, event.click_count, cfg!(target_os = "linux"));
-                    cx.stop_propagation();
-                },
-            ));
-        }
-        handlers.left_down.extend(late_left_down);
-        handlers.left_up.extend(late_left_up);
-        // A child of a scrolling container moves with its content, so a pointer area
-        // here would drift off the viewport. A node that claims a window-control
-        // area has the same problem for a different reason: the platform asks
-        // which element is under the pointer, and an overlay child sits in front
-        // of its own parent, so the area would never be consulted and the window
-        // could not be dragged by the node that asked to be draggable.
-        if os_owns_press {
-            // What is left is a component's own hook — a caption button reporting
-            // its pressed state — which may stop propagation; the press still has
-            // to reach the OS, which performs the button's action.
-            handlers.left_down = handlers
-                .left_down
-                .into_iter()
-                .map(
-                    |handler| -> crate::pointer_area::PointerHandler<MouseDownEvent> {
-                        Rc::new(move |node: &Node, event: &MouseDownEvent, window, cx| {
-                            handler(node, event, window, cx);
-                            cx.propagate();
-                        })
-                    },
-                )
-                .collect();
-            handlers.left_up = handlers
-                .left_up
-                .into_iter()
-                .map(
-                    |handler| -> crate::pointer_area::PointerHandler<MouseUpEvent> {
-                        Rc::new(move |node: &Node, event: &MouseUpEvent, window, cx| {
-                            handler(node, event, window, cx);
-                            cx.propagate();
-                        })
-                    },
-                )
-                .collect();
-        }
-        let handlers = Rc::new(handlers);
-        if cacheable {
-            SHARED_POINTER_HANDLERS.with_borrow_mut(|shared| shared.push((key, handlers.clone())));
-            self.pointer_handlers = Some((key, handlers.clone()));
-        }
-        handlers
-    }
-
-    /// The intrinsic size Fabric last reported, if the component measures.
-    pub fn intrinsic_size(&self) -> Option<(f32, f32)> {
-        self.intrinsic_size
-    }
-
-    /// Records the size the store just delivered, for the test driver and for
-    /// diagnostics. Yoga reads the shadow node's state, not this.
-    pub(crate) fn set_intrinsic_size(&mut self, width: f32, height: f32) {
-        self.intrinsic_size = Some((width, height));
-    }
-
-    /// A context whose reports go to the store's queue.
-    pub(crate) fn host_reports(&self) -> crate::store::HostReportQueue {
-        self.host_reports.clone()
-    }
-
-    fn host_context(&self) -> crate::host_component::HostContext {
-        crate::host_component::HostContext::queued(self.tag, self.host_reports.clone())
-            .on_surface(self.surface_id)
-    }
-
-    /// The same, with the store handle a command can act through.
-    fn host_context_with_handle(
-        &self,
-        handle: crate::extensions::StoreHandle,
-    ) -> crate::host_component::HostContext {
-        crate::host_component::HostContext::queued_with_handle(
-            self.tag,
-            self.host_reports.clone(),
-            handle,
-        )
-        .on_surface(self.surface_id)
-    }
-
-    pub fn scroll_offset(&self) -> Point<f32> {
-        self.scroll_parts
-            .as_ref()
-            .map_or_else(Point::default, |parts| parts.position.get())
-    }
-
-    /// `maintainVisibleContentPosition`: the first index kept in place, and the
-    /// distance from the start within which new items scroll into view.
-    pub(crate) fn maintain_visible(&self) -> Option<(usize, Option<f32>)> {
-        self.scroll.as_ref()?;
-        let min = self.extension_props.get("maintainMinIndex")?.as_i64()?;
-        let threshold = self
-            .extension_props
-            .get("maintainAutoscrollThreshold")
-            .and_then(serde_json::Value::as_f64)
-            .map(|value| value as f32);
-        Some((min.max(0) as usize, threshold))
-    }
-
-    /// The tag of the first item at or after `min_index` that reaches into the
-    /// viewport, with its start along the scroll axis.
-    pub(crate) fn visible_anchor(&self, min_index: usize, cx: &App) -> Option<(i32, f32)> {
-        let horizontal = self.scroll.as_ref()?.horizontal;
-        let offset = self.scroll_offset();
-        let start = if horizontal { offset.x } else { offset.y };
-        let (_, content) = self.children.first()?;
-        let content = content.read(cx);
-        content
-            .children
-            .iter()
-            .skip(min_index)
-            .find_map(|(tag, child)| {
-                let frame = child.read(cx).frame;
-                let (from, length) = if horizontal {
-                    (frame.x, frame.w)
-                } else {
-                    (frame.y, frame.h)
-                };
-                (from + length > start).then_some((*tag, from))
-            })
-    }
-
-    /// The start along the scroll axis of one of this node's items.
-    pub(crate) fn item_start(&self, tag: i32, cx: &App) -> Option<f32> {
-        let horizontal = self.scroll.as_ref()?.horizontal;
-        let (_, content) = self.children.first()?;
-        let content = content.read(cx);
-        let (_, child) = content.children.iter().find(|(child, _)| *child == tag)?;
-        let frame = child.read(cx).frame;
-        Some(if horizontal { frame.x } else { frame.y })
-    }
-
-    /// Moves the offset by what an item above the viewport's start moved.
-    pub(crate) fn keep_anchor(
-        &mut self,
-        anchor: i32,
-        before: f32,
-        threshold: Option<f32>,
-        host: &crate::host::Host,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(after) = self.item_start(anchor, cx) else {
-            return;
-        };
-        let delta = after - before;
-        if delta.abs() < 0.5 {
-            return;
-        }
-        let horizontal = self.scroll.as_ref().is_some_and(|scroll| scroll.horizontal);
-        let current = self.scroll_offset();
-        let along = if horizontal { current.x } else { current.y };
-        let max = self.max_scroll();
-        let max = if horizontal { max.0 } else { max.1 };
-        let next = if delta > 0.0 && threshold.is_some_and(|limit| along <= limit) {
-            0.0
-        } else {
-            (along + delta).clamp(0.0, max)
-        };
-        let target = if horizontal {
-            point(next, current.y)
-        } else {
-            point(current.x, next)
-        };
-        self.set_scroll_offset(target, host, cx);
-    }
-
-    /// The largest offset the scroll content allows.
-    fn max_scroll(&self) -> (f32, f32) {
-        let content = self.scroll.as_ref().map_or((0.0, 0.0), |s| s.content_size);
-        (
-            (content.0 - self.frame.w).max(0.0),
-            (content.1 - self.frame.h).max(0.0),
-        )
-    }
-
-    /// Whether this scroll view's thumb is shown right now, for the test driver.
-    pub(crate) fn scroll_indicator_shown(&self, cx: &App) -> bool {
-        self.scroll_parts
-            .as_ref()
-            .and_then(|parts| parts.indicator.as_ref())
-            .is_some_and(|indicator| indicator.read(cx).shown())
-    }
-
-    /// Runs `scrollTo`, `scrollToEnd` and `flashScrollIndicators`.
-    pub(crate) fn scroll_command(
-        &mut self,
-        name: &str,
-        args: &serde_json::Value,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(scroll) = self.scroll.as_ref() else {
-            return false;
-        };
-        let number = |index: usize| args.get(index).and_then(serde_json::Value::as_f64);
-        let flag = |index: usize| {
-            args.get(index)
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(true)
-        };
-        let current = self.scroll_offset();
-        let max = self.max_scroll();
-        let (target, animated) = match name {
-            "scrollTo" => (
-                point(
-                    number(0).map_or(current.x, |x| x as f32),
-                    number(1).map_or(current.y, |y| y as f32),
-                ),
-                flag(2),
-            ),
-            "scrollToEnd" => (
-                if scroll.horizontal {
-                    point(max.0, current.y)
-                } else {
-                    point(current.x, max.1)
-                },
-                flag(0),
-            ),
-            "flashScrollIndicators" => {
-                if let Some(indicator) = self.parts_mut().indicator.clone() {
-                    indicator.update(cx, |indicator, cx| indicator.flash(cx));
-                }
-                return true;
-            }
-            _ => return false,
-        };
-        let target = point(target.x.clamp(0.0, max.0), target.y.clamp(0.0, max.1));
-        let Some(host) = crate::store::store_from(cx).map(|store| store.read(cx).host.clone())
-        else {
-            return false;
-        };
-        self.scroll_to(target, animated, host, cx);
-        true
-    }
-
-    /// Moves the scroll offset the way `scrollTo` does: reported through
-    /// `onScroll`, and handed to Fabric once it settles.
-    pub(crate) fn scroll_to(
-        &mut self,
-        target: Point<f32>,
-        animated: bool,
-        host: crate::host::Host,
-        cx: &mut Context<Self>,
-    ) {
-        const STEPS: u32 = 10;
-        let generation = {
-            let mut gesture = self.parts_mut().gesture.borrow_mut();
-            gesture.generation += 1;
-            gesture.generation
-        };
-        let from = self.parts_mut().position.get();
-        if !animated || (from.x - target.x).abs() + (from.y - target.y).abs() < 0.5 {
-            self.parts_mut().programmatic.set(true);
-            self.set_scroll_offset(target, &host, cx);
-            return;
-        }
-        let programmatic = self.parts_mut().programmatic.clone();
-        let gesture = self.parts_mut().gesture.clone();
-        cx.spawn(async move |this, cx| {
-            for step in 1..=STEPS {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(15))
-                    .await;
-                if gesture.borrow().generation != generation {
-                    return;
-                }
-                let t = step as f32 / STEPS as f32;
-                let eased = 1.0 - (1.0 - t) * (1.0 - t);
-                let next = point(
-                    from.x + (target.x - from.x) * eased,
-                    from.y + (target.y - from.y) * eased,
-                );
-                programmatic.set(true);
-                if this
-                    .update(cx, |node, cx| node.set_scroll_offset(next, &host, cx))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn set_scroll_offset(
-        &mut self,
-        offset: Point<f32>,
-        host: &crate::host::Host,
-        cx: &mut Context<Self>,
-    ) {
-        self.parts_mut().position.set(offset);
-        crate::live_scroll::publish(self.tag, offset.x, offset.y);
-        self.parts_mut().handle_stale = true;
-        cx.notify();
-        let host = host.clone();
-        let content = self.scroll.as_ref().map_or((0.0, 0.0), |s| s.content_size);
-        if let Some(event) = self.scroll.as_ref().and_then(|s| s.event.as_ref()) {
-            host.dispatch_event(
-                self.tag,
-                event,
-                &serde_json::json!({
-                    "contentOffset": {"x": offset.x, "y": offset.y},
-                    "contentSize": {"width": content.0, "height": content.1},
-                    "layoutMeasurement": {"width": self.frame.w, "height": self.frame.h},
-                    "zoomScale": 1
-                }),
-            );
-        }
-        let generation = self.parts_mut().sync_generation.get() + 1;
-        self.parts_mut().sync_generation.set(generation);
-        self.parts_mut().sync_pending.set(true);
-        if let Some(event) = self.scroll.as_ref().and_then(|s| s.event.clone()) {
-            let (host, tag, viewport) = (host.clone(), self.tag, (self.frame.w, self.frame.h));
-            report_rest(
-                cx,
-                self.parts_mut().sync_generation.clone(),
-                self.parts_mut().position.clone(),
-                move |offset| {
-                    host.dispatch_event(tag, &event, &scroll_payload(offset, content, viewport))
-                },
-            );
-        }
-        let (tag, position, sync_generation, pending) = (
-            self.tag,
-            self.parts_mut().position.clone(),
-            self.parts_mut().sync_generation.clone(),
-            self.parts_mut().sync_pending.clone(),
-        );
-        cx.spawn(async move |_, cx| {
-            cx.background_executor()
-                .timer(SCROLL_STATE_SYNC_DELAY)
-                .await;
-            if sync_generation.get() == generation && pending.replace(false) {
-                let offset = position.get();
-                host.set_scroll_offset(tag, offset.x, offset.y);
-            }
-        })
-        .detach();
-    }
-
-    /// Runs a Fabric command on this node's host component.
-    pub(crate) fn dispatch_host_command(
-        &mut self,
-        command: u32,
-        args: &[crate::host_component::HostArg],
-        window: Option<&mut Window>,
-        cx: &mut gpui::App,
-    ) {
-        if self.host_component.is_none() {
-            log::debug!(
-                "[host-component] command {command} for tag {} with no component",
-                self.tag
-            );
-            return;
-        }
-        let handle = crate::store::store_from(cx)
-            .map(|store| crate::extensions::StoreHandle::new(store.downgrade()));
-        let host = match handle {
-            Some(handle) => self.host_context_with_handle(handle),
-            None => self.host_context(),
-        };
-        if let Some(component) = self.host_component.as_mut() {
-            let (host, _scope) = host.enter(&mut *cx);
-            let (host, _window_scope) = match window {
-                Some(window) => {
-                    let (host, scope) = host.enter_window(window);
-                    (host, Some(scope))
-                }
-                None => (host, None),
-            };
-            component.command(command, args, host);
-        }
-        if !self.host_reports.is_empty() {
-            if let Some(store) = crate::store::store_from(cx) {
-                cx.defer(move |cx| crate::store::flush_host_reports(&store, cx));
-            }
-        }
-    }
-
-    /// How this node scrolls its content, by name, if it scrolls.
-    pub(crate) fn scroll_strategy_name(&self) -> Option<&'static str> {
-        self.scroll.as_ref()?;
-        Some(
-            match crate::scroll_layers::scroll_strategy(
-                self.subtree_renders_native_surface() || self.subtree_forms_effect_group(),
-            ) {
-                crate::scroll_layers::ScrollStrategy::GpuiLayer => "GpuiLayer",
-                crate::scroll_layers::ScrollStrategy::ManualOffset => "ManualOffset",
-            },
-        )
-    }
-
-    pub(crate) fn extension_props(&self) -> &serde_json::Value {
-        &self.extension_props
-    }
-
-    /// Whether `json` is the extension props this node was last given.
-    pub(crate) fn has_extension_props_json(&self, json: &str) -> bool {
-        self.extension_props_hash == json_hash(json)
-    }
-
-    /// Whether this is a scroll view that already is as `op` describes it. An
-    /// update's scroll offset is not read: the node's own is the newer one.
-    pub(crate) fn is_scroll_echo(&self, op: &MountOp) -> bool {
-        let without_offset = |props: &serde_json::Value| {
-            let mut props = props.clone();
-            if let Some(props) = props.as_object_mut() {
-                props.remove("offsetX");
-                props.remove("offsetY");
-            }
-            props
-        };
-        self.scroll.is_some()
-            && !op.has_paragraph
-            && !op.layout_changed
-            && op.layout_patch == 0
-            && op.host_changed == 0
-            && op.host_changed_more.iter().all(|word| *word == 0)
-            // A handle has to be claimed, or what it points to leaks.
-            && op.host_props_handle == 0
-            && op.host_emitter_handle == 0
-            && self.frame == op.frame
-            // Compared as text so that a prop added later is compared too.
-            && format!("{:?}", self.view) == format!("{:?}", ViewProps::from(&op.view))
-            && without_offset(&self.extension_props)
-                == without_offset(&crate::extensions::parse_extension_props(
-                    &op.extension_props_json,
-                ))
-    }
-
-    /// The window-control area a press on this node lands in, if any.
-    ///
-    /// The node's own area when it claims one. Otherwise, a node that does not
-    /// take the press itself answers for the area around it: the platform asks
-    /// for the frontmost element under the pointer, and every node paints in
-    /// front of its parent, so a title bar's spacer, its title text, or the glyph
-    /// inside a caption button would otherwise answer "client" over the very
-    /// area that contains it — no drag, no double-click to maximize, and on
-    /// Windows no caption button either, since the OS performs those actions
-    /// from the hit-test. A node that does take the press (a `Pressable`, a text
-    /// input, a scroll view) stays client, so a button inside a title bar is
-    /// still a button, and so is everything inside it.
-    ///
-    /// A node the pointer passes through has no area of its own: nothing in a
-    /// `none` subtree does, nor the box of a `box-none` view.
-    pub(crate) fn window_control_area(&self, _cx: &gpui::App) -> Option<gpui::WindowControlArea> {
-        if self.inherited.ignores_pointer
-            || self.view.pointer_events == crate::events::POINTER_EVENTS_BOX_NONE
-        {
-            return None;
-        }
-        match self.window_control_role() {
-            WindowControlRole::Claims(area) => Some(area),
-            WindowControlRole::TakesPress => None,
-            // Inherited by the store's pass rather than walked here: this runs
-            // while rendering, when an ancestor may be the entity being updated,
-            // and reading it then panics.
-            WindowControlRole::Passive => self.inherited.window_control_area,
-        }
-    }
-
-    /// What this node does with a press, as far as window controls are concerned.
-    pub(crate) fn window_control_role(&self) -> WindowControlRole {
-        if let Some(area) = self.own_window_control_area() {
-            WindowControlRole::Claims(area)
-        } else if self.takes_own_press() {
-            WindowControlRole::TakesPress
-        } else {
-            WindowControlRole::Passive
-        }
-    }
-
-    /// Whether a press on this node belongs to it rather than to a window-control
-    /// area around it.
-    ///
-    /// `box-none` never takes a press for itself. Otherwise a node owns it when
-    /// it can act on it: focusable (what `Pressable` sets), a tap or context-menu
-    /// listener, an enabled scroll view, or a component that asked for mouse input.
-    /// `accessibilityRespondsToUserInteraction` is not a signal: Fabric defaults
-    /// it to true on every view, so it would make all of them take the press.
-    fn takes_own_press(&self) -> bool {
-        if matches!(
-            self.view.pointer_events,
-            crate::events::POINTER_EVENTS_BOX_NONE | crate::events::POINTER_EVENTS_NONE
-        ) {
-            return false;
-        }
-        if self.focusable
-            || self.view.accessibility_has_tap_listener
-            || self.view.on_context_menu
-            || self.scroll.as_ref().is_some_and(|s| s.enabled)
-        {
-            return true;
-        }
-        crate::extensions::component_renderer(&self.component).is_some_and(|renderer| {
-            let spec = renderer.input(&self.component_node_shallow());
-            spec.hover
-                || spec.drag
-                || spec.mouse_buttons != crate::extensions::input::ButtonSet::NONE
-        })
-    }
-
-    /// The area this node claims for itself: a caption button's, or a drag
-    /// region's.
-    ///
-    /// A component's `window_control()` hook is the only way to claim a caption
-    /// button now that `desktopWindowControl` is gone. `desktopDragRegion` still
-    /// marks a drag area, and a component that claimed a button overrides it so a
-    /// button inside a title bar acts as a button and does not drag the window.
-    fn own_window_control_area(&self) -> Option<gpui::WindowControlArea> {
-        let claimed = crate::extensions::component_renderer(&self.component)
-            .and_then(|renderer| renderer.window_control(&self.component_node_shallow()));
-        match claimed {
-            Some(crate::extensions::input::WindowControl::Minimize) => {
-                Some(gpui::WindowControlArea::Min)
-            }
-            Some(crate::extensions::input::WindowControl::Maximize) => {
-                Some(gpui::WindowControlArea::Max)
-            }
-            Some(crate::extensions::input::WindowControl::Close) => {
-                Some(gpui::WindowControlArea::Close)
-            }
-            Some(crate::extensions::input::WindowControl::Drag) => {
-                Some(gpui::WindowControlArea::Drag)
-            }
-            None if self.view.desktop_drag_region => Some(gpui::WindowControlArea::Drag),
-            None => None,
-        }
-    }
-
-    pub(crate) fn component_node_shallow(&self) -> crate::extensions::ComponentNode {
-        crate::extensions::ComponentNode {
-            component: self.component.to_string(),
-            tag: self.tag,
-            frame: self.frame,
-            scale: (self.inherited.scale.0.abs(), self.inherited.scale.1.abs()),
-            props: self.extension_props.clone(),
-            parent: self.parent_tag_cached(),
-            children: Vec::new(),
-        }
-    }
-
-    pub(crate) fn child_tags(&self) -> Vec<i32> {
-        self.children.iter().map(|(tag, _)| *tag).collect()
-    }
-
-    /// What a `TreeView` keeps about this node, copied so the tree never reads
-    /// an entity a hook may be updating.
-    pub(crate) fn snapshot(&self) -> crate::extensions::NodeSnapshot {
-        #[cfg(test)]
-        SNAPSHOT_COUNT.with(|count| count.set(count.get() + 1));
-        self.snapshot_inner()
-    }
-
-    fn snapshot_inner(&self) -> crate::extensions::NodeSnapshot {
-        crate::extensions::NodeSnapshot {
-            component: self.component.clone(),
-            tag: self.tag,
-            frame: self.frame,
-            scale: (self.inherited.scale.0.abs(), self.inherited.scale.1.abs()),
-            props: self.extension_props.clone(),
-            parent: self.parent_tag_cached(),
-            children: self.child_tags(),
-            mask_children: self.mask_children,
-            surface_id: self.surface_id,
-            transition: self.transition_state(),
-        }
-    }
-
-    /// The node handed to `renderer`'s hooks: with its subtree only when the
-    /// renderer reads it.
-    pub(crate) fn renderer_node(
-        &self,
-        renderer: &dyn crate::extensions::ComponentRenderer,
-        cx: &App,
-    ) -> crate::extensions::ComponentNode {
-        if renderer.reads_children() {
-            self.component_node(cx)
-        } else {
-            self.component_node_shallow()
-        }
-    }
-
-    pub(crate) fn component_node(&self, cx: &App) -> crate::extensions::ComponentNode {
-        crate::extensions::ComponentNode {
-            component: self.component.to_string(),
-            tag: self.tag,
-            frame: self.frame,
-            scale: (self.inherited.scale.0.abs(), self.inherited.scale.1.abs()),
-            props: self.extension_props.clone(),
-            parent: self.parent_tag_cached(),
-            children: self
-                .children
-                .iter()
-                .map(|(_, child)| child.read(cx).component_node(cx))
-                .collect(),
-        }
-    }
-
-    pub(crate) fn parent_tag_cached(&self) -> Option<i32> {
-        self.parent_tag_cache.get()
-    }
-}
-
-/// The `backgroundImage` of a node, drawn for one box size.
-struct GradientCache {
-    json: String,
-    size: (u32, u32),
-    image: Option<std::sync::Arc<gpui::RenderImage>>,
-}
-
-/// The longest side, in pixels, a gradient is drawn at before the renderer
-/// scales it up to the box.
-const GRADIENT_RASTER_LIMIT: u32 = 512;
-
-/// What a scroll view keeps besides its spec.
-struct ScrollParts {
-    /// Outside the entity so a scroll can move it without updating this view:
-    /// gpui-fast rebuilds every view that read an updated entity.
-    position: Rc<Cell<Point<f32>>>,
-    indicator: Option<Entity<crate::scroll_indicator::ScrollIndicator>>,
-    programmatic: Rc<Cell<bool>>,
-    /// The settings of the `ScrollBar` inside this scroll view and the tag its
-    /// events go out on, handed over by that node when it renders.
-    scrollbar: crate::scroll_indicator::ScrollbarSpec,
-    scrollbar_tag: Option<i32>,
-    scrollbar_release: Option<(gpui::EntityId, Subscription)>,
-    sync_generation: Rc<Cell<u64>>,
-    /// Whether Fabric's copy of the offset is behind the node's own.
-    sync_pending: Rc<Cell<bool>>,
-    /// When the last scroll event went out, and whether one is waiting for the
-    /// throttle to pass.
-    emit: Rc<ScrollEmit>,
-    handle: gpui::ScrollHandle,
-    handle_stale: bool,
-    gesture: Rc<std::cell::RefCell<ScrollGesture>>,
-}
-
-impl ScrollParts {
-    fn at(position: Point<f32>) -> Self {
-        Self {
-            position: Rc::new(Cell::new(position)),
-            indicator: None,
-            programmatic: Rc::new(Cell::new(false)),
-            scrollbar: crate::scroll_indicator::ScrollbarSpec::default(),
-            scrollbar_tag: None,
-            scrollbar_release: None,
-            sync_generation: Rc::new(Cell::new(0)),
-            sync_pending: Rc::new(Cell::new(false)),
-            emit: Rc::default(),
-            handle: gpui::ScrollHandle::new(),
-            handle_stale: true,
-            gesture: Rc::default(),
-        }
-    }
-}
-
-impl RNNodeView {
-    /// This node's scroll state, made at offset zero the first time a node
-    /// that was not a scroll view needs it.
-    fn parts_mut(&mut self) -> &mut ScrollParts {
-        self.scroll_parts
-            .get_or_insert_with(|| Box::new(ScrollParts::at(Point::default())))
-    }
-}
-
-/// What the pointer is doing to a scroll view, so drag and momentum can be
-/// reported. A trackpad sends `Started`, `Moved` and `Ended` while the fingers
-/// are down; the momentum that follows arrives as more `Moved` events with no
-/// `Started`. A mouse wheel sends `Moved` only.
-#[derive(Default)]
-pub(crate) struct ScrollGesture {
-    dragging: bool,
-    after_drag: bool,
-    momentum: bool,
-    wheel: bool,
-    generation: u64,
-    drag_start: Option<f32>,
-    /// Recent touchpad deltas along the scroll axis, for the speed of a flick.
-    samples: Vec<(std::time::Instant, f32)>,
-}
-
-/// Whether something this opaque shows what is under it and is itself seen.
-fn is_translucent(opacity: f32) -> bool {
-    opacity > 0.0 && opacity < 1.0
-}
-
-/// What `scrollEventThrottle` needs to remember between scroll events.
-#[derive(Default)]
-pub(crate) struct ScrollEmit {
-    last: Cell<Option<std::time::Instant>>,
-    waiting: Cell<bool>,
-    /// Which display frame an event last went out in, whether that frame is
-    /// still under way, and whether the offset has moved again since.
-    frame: Cell<u64>,
-    sent_this_frame: Cell<bool>,
-    held: Cell<bool>,
-}
-
-/// A `scrollEventThrottle` longer than a frame is timed; one of a frame or
-/// less asks for an event a frame.
-const FRAME: std::time::Duration = std::time::Duration::from_millis(17);
-
-/// How long to wait for a display frame before taking it that none will come,
-/// as in a hidden window.
-const NO_FRAME: std::time::Duration = std::time::Duration::from_millis(34);
-
-/// Calls `send` now, unless it was already called this display frame: the next
-/// frame then calls it once, however often the offset moved.
-fn send_once_a_frame(emit: &Rc<ScrollEmit>, send: Rc<dyn Fn()>, window: &mut Window, cx: &mut App) {
-    if emit.sent_this_frame.replace(true) {
-        emit.held.set(true);
-        return;
-    }
-    send();
-    let frame = emit.frame.get() + 1;
-    emit.frame.set(frame);
-    // The frame and the timer both end it; the later one finds it over.
-    let end = {
-        let emit = emit.clone();
-        Rc::new(move |window: &mut Window, cx: &mut App| {
-            if emit.frame.get() != frame || !emit.sent_this_frame.replace(false) {
-                return;
-            }
-            if emit.held.replace(false) {
-                send_once_a_frame(&emit, send.clone(), window, cx);
-            }
-        })
-    };
-    let on_frame = end.clone();
-    window.on_next_frame(move |window, cx| on_frame(window, cx));
-    window
-        .spawn(cx, async move |cx| {
-            cx.background_executor().timer(NO_FRAME).await;
-            let _ = cx.update(|window, cx| end(window, cx));
-        })
-        .detach();
-}
-
-/// How long without a wheel event before the scroll counts as over.
-const SCROLL_IDLE: std::time::Duration = std::time::Duration::from_millis(120);
-
-/// How long without a touchpad event before a flick counts as lifted.
-#[cfg(not(target_os = "macos"))]
-const FLICK_IDLE: std::time::Duration = std::time::Duration::from_millis(40);
-
-/// The user scrolled scroll view `tag` to `offset`. Measurements see it at once
-/// instead of when Fabric catches up, and a pointer left where it was hovers
-/// what moved under it once the scrolling stops.
-fn follow_user_scroll(tag: i32, offset: Point<f32>, cx: &mut App) {
-    let Some(store) = crate::store::store_from(cx) else {
-        return;
-    };
-    // A scroll still animating when its view unmounts must not leave an entry.
-    if store.read(cx).nodes.contains_key(&tag) {
-        crate::live_scroll::publish(tag, offset.x, offset.y);
-    }
-    crate::events::retarget_hover_after_scroll(cx);
-}
-
-struct Scroller {
-    tag: i32,
-    position: Rc<Cell<Point<f32>>>,
-    handle: gpui::ScrollHandle,
-    sync_generation: Rc<Cell<u64>>,
-    sync_pending: Rc<Cell<bool>>,
-    emit: Rc<ScrollEmit>,
-    event_throttle: std::time::Duration,
-    content_size: (f32, f32),
-    event: Option<String>,
-    viewport: (f32, f32),
-    scale: (f32, f32),
-    horizontal: bool,
-    snap: Option<crate::scroll_snap::SnapSpec>,
-    gesture: Rc<std::cell::RefCell<ScrollGesture>>,
-    deceleration: f32,
-    /// The view that places the content by hand, and so has to be drawn again
-    /// when the offset moves.
-    redraws: Option<gpui::WeakEntity<RNNodeView>>,
-}
-
-impl Scroller {
-    fn payload(&self) -> serde_json::Value {
-        let offset = self.position.get();
-        serde_json::json!({
-            "contentOffset": {"x": offset.x, "y": offset.y},
-            "contentSize": {"width": self.content_size.0, "height": self.content_size.1},
-            "layoutMeasurement": {"width": self.viewport.0, "height": self.viewport.1},
-            "velocity": {"x": 0, "y": 0},
-            "zoomScale": 1
-        })
-    }
-
-    fn emit(&self, event: &str, cx: &App) {
-        if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-            store
-                .0
-                .read(cx)
-                .host
-                .dispatch_event(self.tag, event, &self.payload());
-        }
-    }
-
-    /// The wheel's movement along this scroll view's axis in points. A
-    /// horizontal one also takes a vertical wheel while shift is held, as a
-    /// browser does.
-    fn wheel_along(&self, event: &gpui::ScrollEvent) -> f32 {
-        let delta = event.delta.pixel_delta(px(20.));
-        if !self.horizontal {
-            f32::from(delta.y)
-        } else if f32::from(delta.x) == 0.0 && event.modifiers.shift {
-            f32::from(delta.y)
-        } else {
-            f32::from(delta.x)
-        }
-    }
-
-    fn main_offset(&self) -> f32 {
-        let offset = self.position.get();
-        if self.horizontal {
-            offset.x
-        } else {
-            offset.y
-        }
-    }
-
-    /// Adds a wheel event to the flick in progress. Only what moved this scroll
-    /// view is part of one: every scroll view under the pointer hears an event,
-    /// and a nested one that takes it moves alone.
-    fn sample_flick(
-        &self,
-        event: &gpui::ScrollEvent,
-        at: std::time::Instant,
-        before: Point<Pixels>,
-    ) {
-        let mut gesture = self.gesture.borrow_mut();
-        if !gesture.wheel || event.touch_phase != gpui::TouchPhase::Moved {
-            return;
-        }
-        if matches!(event.delta, gpui::ScrollDelta::Pixels(_)) && self.handle.offset() != before {
-            crate::scroll_momentum::push_sample(&mut gesture.samples, at, self.wheel_along(event));
-        } else {
-            gesture.samples.clear();
-        }
-    }
-
-    /// Reports the drag and momentum a wheel event is part of, and snaps once
-    /// the scroll has come to rest.
-    fn on_wheel(self: &Rc<Self>, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut App) {
-        if self.horizontal && event.modifiers.shift {
-            let delta = event.delta.pixel_delta(px(20.));
-            if f32::from(delta.x) == 0.0 && f32::from(delta.y) != 0.0 {
-                let max = self.handle.max_offset();
-                let mut offset = self.handle.offset();
-                offset.x = (offset.x + delta.y).clamp(-max.x, px(0.0));
-                self.handle.set_offset(offset);
-            }
-        }
-        let generation = {
-            let mut gesture = self.gesture.borrow_mut();
-            gesture.generation += 1;
-            match event.touch_phase {
-                gpui::TouchPhase::Started => {
-                    if gesture.momentum {
-                        gesture.momentum = false;
-                        self.emit("topMomentumScrollEnd", cx);
-                    }
-                    gesture.dragging = true;
-                    gesture.after_drag = false;
-                    gesture.wheel = false;
-                    gesture.drag_start = Some(self.main_offset());
-                    self.emit("topScrollBeginDrag", cx);
-                }
-                gpui::TouchPhase::Moved => {
-                    if gesture.dragging {
-                    } else if gesture.after_drag {
-                        if !gesture.momentum {
-                            gesture.momentum = true;
-                            self.emit("topMomentumScrollBegin", cx);
-                        }
-                    } else {
-                        gesture.wheel = true;
-                    }
-                }
-                _ => {
-                    if gesture.dragging {
-                        gesture.dragging = false;
-                        gesture.after_drag = true;
-                        self.emit("topScrollEndDrag", cx);
-                    }
-                }
-            }
-            gesture.generation
-        };
-        let handle = window.window_handle();
-        // macOS sends its own momentum. Elsewhere a flick ends when the
-        // touchpad goes quiet, and the scroll view carries it on.
-        #[cfg(not(target_os = "macos"))]
-        {
-            let scroller = self.clone();
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(FLICK_IDLE).await;
-                let _ = cx.update_window(handle, |_, window, cx| {
-                    scroller.carry_on(generation, window, cx)
-                });
-            })
-            .detach();
-        }
-        let scroller = self.clone();
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(SCROLL_IDLE).await;
-            let _ = cx.update_window(handle, |_, window, cx| {
-                scroller.settle(generation, window, cx)
-            });
-        })
-        .detach();
-    }
-
-    /// The touchpad went quiet after a flick: keeps the content moving at the
-    /// speed it had, slowing at the scroll view's `decelerationRate`.
-    #[cfg(not(target_os = "macos"))]
-    fn carry_on(self: &Rc<Self>, generation: u64, window: &mut Window, cx: &mut App) {
-        let speed = {
-            let mut gesture = self.gesture.borrow_mut();
-            if gesture.generation != generation || gesture.dragging || !gesture.wheel {
-                return;
-            }
-            let samples = std::mem::take(&mut gesture.samples);
-            let Some(speed) = crate::scroll_momentum::flick_speed(&samples) else {
-                return;
-            };
-            gesture.momentum = true;
-            speed
-        };
-        self.emit("topMomentumScrollBegin", cx);
-        let handle = window.window_handle();
-        let scroller = self.clone();
-        cx.spawn(async move |cx| {
-            const TICK: u64 = 16;
-            let mut speed = speed;
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(TICK))
-                    .await;
-                let (distance, next) =
-                    crate::scroll_momentum::step(speed, scroller.deceleration, TICK as f32);
-                speed = next;
-                let carried = cx
-                    .update_window(handle, |_, window, cx| {
-                        // A wheel event since means the user took over.
-                        if scroller.gesture.borrow().generation != generation {
-                            return false;
-                        }
-                        let moved = scroller.shift_by(distance);
-                        if moved {
-                            scroller.sync(window, cx);
-                        }
-                        moved && !crate::scroll_momentum::stopped(speed)
-                    })
-                    .unwrap_or(false);
-                if !carried {
-                    break;
-                }
-            }
-            let _ = cx.update_window(handle, |_, window, cx| {
-                scroller.settle(generation, window, cx)
-            });
-        })
-        .detach();
-    }
-
-    /// Moves the content `distance` along the scroll axis, in the direction
-    /// of the wheel deltas, and says whether it went anywhere.
-    #[cfg(not(target_os = "macos"))]
-    fn shift_by(&self, distance: f32) -> bool {
-        let current = self.handle.offset();
-        let max = self.handle.max_offset();
-        let mut next = current;
-        if self.horizontal {
-            next.x = (current.x + px(distance)).clamp(-max.x, px(0.0));
-        } else {
-            next.y = (current.y + px(distance)).clamp(-max.y, px(0.0));
-        }
-        if next == current {
-            return false;
-        }
-        self.handle.set_offset(next);
-        true
-    }
-
-    /// The scroll went quiet: end any momentum, then snap.
-    fn settle(self: &Rc<Self>, generation: u64, window: &mut Window, cx: &mut App) {
-        let (moved_by_wheel, drag_start) = {
-            let mut gesture = self.gesture.borrow_mut();
-            if gesture.generation != generation || gesture.dragging {
-                return;
-            }
-            if gesture.momentum {
-                gesture.momentum = false;
-                self.emit("topMomentumScrollEnd", cx);
-                if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-                    store.0.read(cx).frame_hook.arm(window);
-                }
-            }
-            let result = (gesture.wheel, gesture.drag_start.take());
-            gesture.after_drag = false;
-            gesture.wheel = false;
-            result
-        };
-        let _ = moved_by_wheel;
-        let Some(snap) = self.snap.as_ref() else {
-            return;
-        };
-        let (viewport, content) = if self.horizontal {
-            (self.viewport.0, self.content_size.0)
-        } else {
-            (self.viewport.1, self.content_size.1)
-        };
-        let from = self.main_offset();
-        let target = snap.target(from, drag_start, viewport, content);
-        if (target - from).abs() < 0.5 {
-            return;
-        }
-        self.animate_to(from, target, window, cx);
-    }
-
-    /// Eases the offset from `from` to `to` over a short time, reporting each
-    /// step as a scroll.
-    fn animate_to(self: &Rc<Self>, from: f32, to: f32, window: &mut Window, cx: &mut App) {
-        const STEPS: u32 = 10;
-        let handle = window.window_handle();
-        let scroller = self.clone();
-        let generation = self.gesture.borrow().generation;
-        cx.spawn(async move |cx| {
-            for step in 1..=STEPS {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(15))
-                    .await;
-                if scroller.gesture.borrow().generation != generation {
-                    return;
-                }
-                let t = step as f32 / STEPS as f32;
-                let eased = 1.0 - (1.0 - t) * (1.0 - t);
-                let value = from + (to - from) * eased;
-                let _ = cx.update_window(handle, |_, window, cx| {
-                    let current = scroller.handle.offset();
-                    let next = if scroller.horizontal {
-                        point(px(-value * scroller.scale.0), current.y)
-                    } else {
-                        point(current.x, px(-value * scroller.scale.1))
-                    };
-                    scroller.handle.set_offset(next);
-                    scroller.sync(window, cx);
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn sync(&self, window: &mut Window, cx: &mut App) {
-        // The handle only clamps while painting, so a wheel event past the end
-        // leaves an offset beyond the content until the next frame.
-        let max = self.handle.max_offset();
-        let scrolled = self.handle.offset();
-        let scrolled = point(
-            scrolled.x.clamp(-max.x, px(0.0)),
-            scrolled.y.clamp(-max.y, px(0.0)),
-        );
-        let offset = point(
-            -f32::from(scrolled.x) / self.scale.0.max(f32::EPSILON),
-            -f32::from(scrolled.y) / self.scale.1.max(f32::EPSILON),
-        );
-        let old = self.position.get();
-        if (offset.x - old.x).abs() < 0.01 && (offset.y - old.y).abs() < 0.01 {
-            return;
-        }
-        self.position.set(offset);
-        if let Some(view) = &self.redraws {
-            let _ = view.update(cx, |_, cx| cx.notify());
-        }
-        follow_user_scroll(self.tag, offset, cx);
-        let Some(store) = cx.try_global::<crate::store::StoreGlobal>() else {
-            return;
-        };
-        let (host, frame_hook) = {
-            let store = store.0.read(cx);
-            (store.host.clone(), store.frame_hook.clone())
-        };
-        if let Some(event) = &self.event {
-            let send: Rc<dyn Fn()> = {
-                let (position, host, event, tag) =
-                    (self.position.clone(), host.clone(), event.clone(), self.tag);
-                let (content, viewport) = (self.content_size, self.viewport);
-                Rc::new(move || {
-                    let payload = scroll_payload(position.get(), content, viewport);
-                    host.dispatch_event(tag, &event, &payload);
-                })
-            };
-            let since = self.emit.last.get().map(|at| at.elapsed());
-            match since {
-                _ if self.event_throttle.is_zero() => send(),
-                _ if self.event_throttle <= FRAME => {
-                    send_once_a_frame(&self.emit, send, window, cx)
-                }
-                Some(since) if since < self.event_throttle => {
-                    // Too soon: one event carrying the offset it has then
-                    // goes out when the throttle has passed.
-                    if !self.emit.waiting.replace(true) {
-                        let emit = self.emit.clone();
-                        let wait = self.event_throttle - since;
-                        let sent_before = self.emit.last.get();
-                        cx.spawn(async move |cx| {
-                            cx.background_executor().timer(wait).await;
-                            emit.waiting.set(false);
-                            // A scroll that came once the throttle had passed
-                            // but before this ran has already sent the offset
-                            // in this slot: a second would break the throttle.
-                            if emit.last.get() != sent_before {
-                                return;
-                            }
-                            emit.last.set(Some(std::time::Instant::now()));
-                            send();
-                        })
-                        .detach();
-                    }
-                }
-                _ => {
-                    self.emit.last.set(Some(std::time::Instant::now()));
-                    send();
-                }
-            }
-        }
-        crate::virtual_view::update(cx);
-        frame_hook.arm(window);
-        // Fabric's copy of the offset costs a commit per update, so it follows once
-        // scrolling pauses.
-        let generation = self.sync_generation.get() + 1;
-        self.sync_generation.set(generation);
-        self.sync_pending.set(true);
-        if let Some(event) = self.event.clone() {
-            let (host, tag) = (host.clone(), self.tag);
-            let (content, viewport) = (self.content_size, self.viewport);
-            report_rest(
-                cx,
-                self.sync_generation.clone(),
-                self.position.clone(),
-                move |offset| {
-                    host.dispatch_event(tag, &event, &scroll_payload(offset, content, viewport))
-                },
-            );
-        }
-        let (tag, position, sync_generation, pending) = (
-            self.tag,
-            self.position.clone(),
-            self.sync_generation.clone(),
-            self.sync_pending.clone(),
-        );
-        cx.spawn(async move |cx| {
-            cx.background_executor()
-                .timer(SCROLL_STATE_SYNC_DELAY)
-                .await;
-            if sync_generation.get() == generation && pending.replace(false) {
-                let offset = position.get();
-                host.set_scroll_offset(tag, offset.x, offset.y);
-            }
-        })
-        .detach();
-    }
-}
-
-pub(crate) fn decode_data_image(data: &str) -> Option<gpui::Image> {
-    use base64::Engine;
-    let (metadata, payload) = data.split_once(',')?;
-    if !metadata.ends_with(";base64") {
-        return None;
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(payload)
-        .ok()?;
-    let mime = metadata.strip_prefix("image/")?.trim_end_matches(";base64");
-    let format = match mime {
-        "png" => gpui::ImageFormat::Png,
-        "jpeg" | "jpg" => gpui::ImageFormat::Jpeg,
-        "webp" => gpui::ImageFormat::Webp,
-        "gif" => gpui::ImageFormat::Gif,
-        "svg+xml" | "svg" => gpui::ImageFormat::Svg,
-        "bmp" => gpui::ImageFormat::Bmp,
-        "tiff" | "tif" => gpui::ImageFormat::Tiff,
-        "ico" => gpui::ImageFormat::Ico,
-        _ => return None,
-    };
-    Some(gpui::Image::from_bytes(format, bytes))
-}
-
-/// A transform scales text by shaping it at a scaled font size. GPUI keeps the
-/// glyphs of every size it has drawn, so a scale animation that produced a new
-/// size each frame would grow the glyph atlas without bound; snapping the size
-/// to quarter points keeps the set of sizes small.
-fn scaled_font_size(font_size: f32, scale: f32) -> f32 {
-    if scale == 1.0 {
-        return font_size;
-    }
-    (font_size * scale * 4.0).round() / 4.0
-}
-
 #[cfg(test)]
 mod scaled_font_size_tests {
     use super::scaled_font_size;
@@ -7328,49 +4899,6 @@ mod scaled_font_size_tests {
             .map(|scale| (scaled_font_size(14.0, scale) * 4.0) as u32)
             .collect();
         assert!(sizes.len() <= 40, "{} sizes", sizes.len());
-    }
-}
-
-trait DragRegionWindow {
-    fn is_resizable(&self) -> bool;
-    fn start_window_move(&self);
-    fn titlebar_double_click(&self);
-    fn zoom_window(&self);
-}
-
-impl DragRegionWindow for Window {
-    fn is_resizable(&self) -> bool {
-        Window::is_resizable(self)
-    }
-
-    fn start_window_move(&self) {
-        Window::start_window_move(self);
-    }
-
-    fn titlebar_double_click(&self) {
-        Window::titlebar_double_click(self);
-    }
-
-    fn zoom_window(&self) {
-        Window::zoom_window(self);
-    }
-}
-
-/// Handles a primary press inside a `desktopDragRegion`.
-///
-/// On Linux, GPUI's `titlebar_double_click()` is a no-op, so double-clicking
-/// toggles maximize via `zoom_window()` when the window is resizable.
-fn handle_drag_region_press(window: &impl DragRegionWindow, click_count: usize, is_linux: bool) {
-    if click_count >= 2 {
-        if is_linux {
-            if window.is_resizable() {
-                window.zoom_window();
-            }
-        } else {
-            window.titlebar_double_click();
-        }
-    } else {
-        window.start_window_move();
     }
 }
 
@@ -7452,14 +4980,9 @@ mod drag_region_tests {
         tag: i32,
     ) -> (WindowControlRole, Option<gpui::WindowControlArea>) {
         cx.update(|app| {
-            let node = store
-                .read(app)
-                .nodes
-                .get(&tag)
-                .expect("node exists")
-                .clone();
-            let view = node.read(app);
-            (view.window_control_role(), view.window_control_area(app))
+            let tree = store.read(app).tree.borrow();
+            let view = tree.nodes.get(&tag).expect("node exists");
+            (view.window_control_role(), view.window_control_area())
         })
     }
 
@@ -7538,11 +5061,10 @@ mod drag_region_tests {
         );
 
         let disabled_handler_count = cx.update(|app| {
-            let node = store.read(app).nodes.get(&2).unwrap().clone();
-            node.update(app, |view, cx| {
-                let area = view.window_control_area(cx);
-                view.pointer_handlers(area, false, cx).left_down.len()
-            })
+            let mut tree = store.read(app).tree.borrow_mut();
+            let view = tree.nodes.get_mut(&2).unwrap();
+            let area = view.window_control_area();
+            view.pointer_handlers(area, false).left_down.len()
         });
 
         let mut enable_scroll = op(MountKind::Update, 2, -1, "ScrollView");
@@ -7556,11 +5078,10 @@ mod drag_region_tests {
         assert_eq!(area_of(cx, &store, 3), (WindowControlRole::Passive, None));
 
         let enabled_handler_count = cx.update(|app| {
-            let node = store.read(app).nodes.get(&2).unwrap().clone();
-            node.update(app, |view, cx| {
-                let area = view.window_control_area(cx);
-                view.pointer_handlers(area, false, cx).left_down.len()
-            })
+            let mut tree = store.read(app).tree.borrow_mut();
+            let view = tree.nodes.get_mut(&2).unwrap();
+            let area = view.window_control_area();
+            view.pointer_handlers(area, false).left_down.len()
         });
         assert_eq!(
             disabled_handler_count,

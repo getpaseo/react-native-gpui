@@ -8,7 +8,7 @@
 
 use super::input::input_line_height;
 use super::text_nav::snap_to_grapheme;
-use crate::node_view::RNNodeView;
+use crate::node_view::RNNode;
 use crate::text::{CaretPlace, TextGeometry};
 use rn_gpui_sys::ffi::RectF;
 use std::ops::Range;
@@ -20,7 +20,7 @@ pub(crate) struct InputLayout {
 impl InputLayout {
     /// The layout of the input's current text. A multiline input wraps at the
     /// width of its content box; a single-line input does not wrap.
-    pub(crate) fn of(node: &RNNodeView) -> Option<Self> {
+    pub(crate) fn of(node: &RNNode) -> Option<Self> {
         let input = node.input();
         let mut paragraph = node.paragraph.clone()?;
         paragraph.fragments.truncate(1);

@@ -4,61 +4,138 @@ use super::text_nav::{
     next_grapheme, next_paragraph_end, next_word_end, paragraph_range_at, previous_grapheme,
     previous_paragraph_start, previous_word_start, word_range_at,
 };
-use crate::node_view::RNNodeView;
+use crate::boundary_view::RNBoundaryView;
+use crate::node_tree::{notify_tag, NodeTree};
+use crate::node_view::RNNode;
 use crate::store::store_from;
 use crate::text::CaretPlace;
-use gpui::{
-    px, Bounds, Context, EntityInputHandler, Pixels, Point, TextInputConfiguration, UTF16Selection,
-    Window,
-};
+use gpui::{px, App, Bounds, Context, Pixels, Point, UTF16Selection, Window};
 use rn_gpui_sys::ffi::RectF;
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
-pub(crate) fn handle_key(
-    this: &mut RNNodeView,
+/// Events and side effects produced by a `TextInput` mutation while holding
+/// `&mut RNNode`, delivered after the `NodeTree` borrow is dropped.
+pub(crate) struct InputEffect {
+    pub(crate) events: Vec<(&'static str, serde_json::Value)>,
+    pub(crate) blur: bool,
+    pub(crate) reset_caret: bool,
+    pub(crate) notify: bool,
+}
+
+impl InputEffect {
+    fn none() -> Self {
+        Self {
+            events: Vec::new(),
+            blur: false,
+            reset_caret: false,
+            notify: false,
+        }
+    }
+}
+
+fn finish_input_effect(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    effect: InputEffect,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if effect.events.is_empty() && !effect.blur && !effect.reset_caret && !effect.notify {
+        return;
+    }
+    let (host, frame_hook, boundary) = {
+        let tree_ref = tree.borrow();
+        (
+            tree_ref.host.clone(),
+            tree_ref.frame_hook.clone(),
+            tree_ref.boundaries.get(&tag).cloned(),
+        )
+    };
+    for (name, payload) in &effect.events {
+        host.dispatch_event(tag, name, payload);
+    }
+    if !effect.events.is_empty() {
+        frame_hook.arm(window);
+    }
+    if effect.blur {
+        window.blur(cx);
+    }
+    if let Some(boundary) = boundary {
+        if effect.reset_caret {
+            boundary.update(cx, |b, cx| {
+                b.reset_text_input_caret(cx);
+                if effect.notify {
+                    cx.notify();
+                }
+            });
+        } else if effect.notify {
+            boundary.update(cx, |_, cx| cx.notify());
+        }
+    } else if effect.notify {
+        notify_tag(tree, tag, cx);
+    }
+}
+
+pub(crate) fn handle_key_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
     key: &str,
     modifiers: gpui::Modifiers,
     window: &mut Window,
-    cx: &mut Context<RNNodeView>,
+    cx: &mut App,
 ) -> bool {
+    let (handled, effect) = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(node) = tree_mut.nodes.get_mut(&tag) else {
+            return false;
+        };
+        handle_key_node(node, key, modifiers)
+    };
+    finish_input_effect(tree, tag, effect, window, cx);
+    handled
+}
+
+fn handle_key_node(
+    this: &mut RNNode,
+    key: &str,
+    modifiers: gpui::Modifiers,
+) -> (bool, InputEffect) {
     if key == "enter" {
-        return this.input().editable && handle_enter(this, modifiers, window, cx);
+        if !this.input().editable {
+            return (false, InputEffect::none());
+        }
+        return handle_enter_node(this, modifiers);
     }
     let Some(edit) = keymap::resolve(key, modifiers, Platform::HOST) else {
-        return false;
+        return (false, InputEffect::none());
     };
     match edit {
         Edit::Move { motion, extend } => {
             if !this.input().multiline
                 && matches!(motion, Motion::Row(_) | Motion::ParagraphEdge(_))
             {
-                return false;
+                return (false, InputEffect::none());
             }
-            move_caret(this, motion, extend, window, cx);
-            true
+            (true, move_caret_node(this, motion, extend))
         }
         Edit::Delete(motion) => {
             if !this.input().editable {
-                return false;
+                return (false, InputEffect::none());
             }
-            delete_by(this, motion, window, cx);
-            true
+            (true, delete_by_node(this, motion))
         }
     }
 }
 
-fn handle_enter(
-    this: &mut RNNodeView,
-    modifiers: gpui::Modifiers,
-    window: &mut Window,
-    cx: &mut Context<RNNodeView>,
-) -> bool {
+fn handle_enter_node(this: &mut RNNode, modifiers: gpui::Modifiers) -> (bool, InputEffect) {
     match resolve_enter_outcome(
         this.input().submit_behavior,
         this.input().multiline,
         modifiers,
     ) {
-        EnterOutcome::Ignore => false,
+        EnterOutcome::Ignore => (false, InputEffect::none()),
         EnterOutcome::InsertNewline => {
             let max_length = this.input().max_length;
             let input = this.input_mut();
@@ -71,23 +148,19 @@ fn handle_enter(
                 max_length,
             );
             this.sync_input_paragraph();
-            emit_change(this, window, cx);
-            true
+            (true, build_change_effect(this))
         }
         EnterOutcome::Submit { blur } => {
-            if let Some(store) = store_from(cx) {
-                store.read(cx).host.dispatch_event(
-                    this.tag,
-                    "topSubmitEditing",
-                    &serde_json::json!({
-                        "text": this.input().text, "eventCount": this.input().event_count,
-                    }),
-                );
-                if blur {
-                    window.blur(cx);
-                }
-            }
-            true
+            let mut effect = InputEffect::none();
+            effect.events.push((
+                "topSubmitEditing",
+                serde_json::json!({
+                    "text": this.input().text,
+                    "eventCount": this.input().event_count,
+                }),
+            ));
+            effect.blur = blur;
+            (true, effect)
         }
     }
 }
@@ -131,13 +204,7 @@ fn motion_target(
 
 /// Moves the caret, or with `extend` the end of the selection the caret is at,
 /// leaving the other end where it was.
-fn move_caret(
-    this: &mut RNNodeView,
-    motion: Motion,
-    extend: bool,
-    window: &mut Window,
-    cx: &mut Context<RNNodeView>,
-) {
+fn move_caret_node(this: &mut RNNode, motion: Motion, extend: bool) -> InputEffect {
     let layout = InputLayout::of(this);
     let input = this.input();
     let from = input.caret_place();
@@ -146,8 +213,6 @@ fn move_caret(
         .or_else(|| layout.as_ref().map(|layout| layout.caret(from).x))
         .unwrap_or_default();
     let selection = selected_range(this);
-    // Left and right, with a selection and no shift, collapse it to the edge
-    // they point to instead of moving from the end that has the caret.
     let target = match motion {
         Motion::Grapheme(direction) if !extend && !selection.is_empty() => CaretPlace {
             offset: match direction {
@@ -167,16 +232,11 @@ fn move_caret(
     }
     input.goal_x = matches!(motion, Motion::Row(_)).then_some(goal_x);
     input.marked = None;
-    emit_selection(this, window, cx);
+    build_selection_effect(this)
 }
 
 /// Deletes the selection, or what `motion` crosses from the caret.
-fn delete_by(
-    this: &mut RNNodeView,
-    motion: Motion,
-    window: &mut Window,
-    cx: &mut Context<RNNodeView>,
-) {
+fn delete_by_node(this: &mut RNNode, motion: Motion) -> InputEffect {
     let mut range = selected_range(this);
     if range.is_empty() {
         let layout = InputLayout::of(this);
@@ -190,7 +250,6 @@ fn delete_by(
         );
         let mut target = motion_target(text, layout.as_ref(), motion, from, 0.0).offset;
         if target == from.offset {
-            // Already at the edge a row or word delete runs to: take one character.
             let step = if backward {
                 Motion::Grapheme(Direction::Backward)
             } else {
@@ -201,14 +260,14 @@ fn delete_by(
         range = target.min(from.offset)..target.max(from.offset);
     }
     if range.is_empty() {
-        return;
+        return InputEffect::none();
     }
     let input = this.input_mut();
     input.text.replace_range(range.clone(), "");
     input.selection = range.start..range.start;
     input.marked = None;
     this.sync_input_paragraph();
-    emit_change(this, window, cx);
+    build_change_effect(this)
 }
 
 const MENU_CUT: &str = "cut";
@@ -216,7 +275,7 @@ const MENU_COPY: &str = "copy";
 const MENU_PASTE: &str = "paste";
 const MENU_SELECT_ALL: &str = "selectAll";
 
-fn text_menu_model(this: &RNNodeView, can_paste: bool) -> crate::desktop::menu_model::MenuModel {
+fn text_menu_model(this: &RNNode, can_paste: bool) -> crate::desktop::menu_model::MenuModel {
     use crate::desktop::menu_model::{MenuItemDef, MenuModel, MenuNode};
     let has_selection = !selected_range(this).is_empty();
     let editable = this.input().editable;
@@ -251,7 +310,7 @@ fn text_menu_model(this: &RNNodeView, can_paste: bool) -> crate::desktop::menu_m
 /// Opens the Cut, Copy, Paste and Select All menu over a text input, unless the
 /// input hides it. Returns whether a menu was shown.
 pub(crate) fn show_text_menu(
-    entity: &gpui::Entity<RNNodeView>,
+    tag: i32,
     position: Point<Pixels>,
     window: &mut Window,
     cx: &mut gpui::App,
@@ -259,12 +318,19 @@ pub(crate) fn show_text_menu(
     let can_paste = cx
         .read_from_clipboard()
         .is_some_and(|item| item.text().is_some_and(|text| !text.is_empty()));
-    let this = entity.read(cx);
-    if this.component != "TextInput" || this.input().context_menu_hidden {
+    let Some(store) = store_from(cx) else {
         return false;
-    }
-    let model = text_menu_model(this, can_paste);
-    let tag = this.tag;
+    };
+    let model = {
+        let tree = store.read(cx).tree.borrow();
+        let Some(this) = tree.nodes.get(&tag) else {
+            return false;
+        };
+        if this.component != "TextInput" || this.input().context_menu_hidden {
+            return false;
+        }
+        text_menu_model(this, can_paste)
+    };
     let handle = window.window_handle();
     let responder = crate::desktop::context_menu::Responder::callback(Box::new(move |choice| {
         let Some(choice) = choice else {
@@ -274,26 +340,24 @@ pub(crate) fn show_text_menu(
             let Some(store) = store_from(cx) else {
                 return;
             };
-            let Some(entity) = store.read(cx).nodes.get(&tag).cloned() else {
-                return;
-            };
+            let tree = store.read(cx).tree.clone();
             let _ = handle.update(cx, |_root, window, cx| {
-                entity.update(cx, |this, cx| {
-                    match choice.as_str() {
-                        MENU_CUT => {
-                            cut_selection(this, window, cx);
-                        }
-                        MENU_COPY => {
-                            copy_selection(this, cx);
-                        }
-                        MENU_PASTE => {
-                            paste_clipboard(this, window, cx);
-                        }
-                        MENU_SELECT_ALL => select_all(this, window, cx),
-                        _ => {}
+                match choice.as_str() {
+                    MENU_CUT => {
+                        cut_selection_by_tag(&tree, tag, window, cx);
                     }
-                    cx.notify();
-                });
+                    MENU_COPY => {
+                        copy_selection_by_tag(&tree, tag, cx);
+                    }
+                    MENU_PASTE => {
+                        paste_clipboard_by_tag(&tree, tag, window, cx);
+                    }
+                    MENU_SELECT_ALL => {
+                        select_all_by_tag(&tree, tag, window, cx);
+                    }
+                    _ => {}
+                }
+                notify_tag(&tree, tag, cx);
             });
         }));
     }));
@@ -309,7 +373,7 @@ pub(crate) fn show_text_menu(
 
 /// Where the text starts inside the element, in the input's own units: past the
 /// insets, back by the scroll, and for a single line centred vertically.
-pub(crate) fn text_origin(this: &RNNodeView) -> (f32, f32) {
+pub(crate) fn text_origin(this: &RNNode) -> (f32, f32) {
     let insets = this.view.content_insets;
     if this.input().multiline {
         return (insets.left, insets.top - this.input().scroll_y);
@@ -326,9 +390,9 @@ pub(crate) fn text_origin(this: &RNNodeView) -> (f32, f32) {
 }
 
 /// The caret place under a window point.
-fn place_at_point(this: &RNNodeView, point: Point<Pixels>, cx: &gpui::App) -> Option<CaretPlace> {
-    let origin = this.absolute_origin(cx);
-    let (scale_x, scale_y) = this.cumulative_scale(cx);
+fn place_at_point(this: &RNNode, point: Point<Pixels>) -> Option<CaretPlace> {
+    let origin = this.absolute_origin();
+    let (scale_x, scale_y) = this.cumulative_scale();
     let (text_x, text_y) = text_origin(this);
     let x = f32::from(point.x - origin.x) / scale_x.max(0.0001) - text_x;
     let y = f32::from(point.y - origin.y) / scale_y.max(0.0001) - text_y;
@@ -336,171 +400,257 @@ fn place_at_point(this: &RNNodeView, point: Point<Pixels>, cx: &gpui::App) -> Op
     Some(layout.place_at(&this.input().text, x, y))
 }
 
-fn end_place(this: &RNNodeView) -> CaretPlace {
+fn end_place(this: &RNNode) -> CaretPlace {
     CaretPlace {
         offset: this.input().text.len(),
         upstream: false,
     }
 }
 
-/// A press at `point`: puts the caret there and starts a drag selection.
-pub(crate) fn begin_selection(
-    this: &mut RNNodeView,
+pub(crate) fn begin_selection_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
     point: Point<Pixels>,
     window: &mut Window,
-    cx: &mut Context<RNNodeView>,
+    cx: &mut App,
 ) {
-    if this.component != "TextInput" {
-        return;
-    }
-    let place = place_at_point(this, point, cx).unwrap_or_else(|| end_place(this));
-    // The press that focused the input selects everything, not a caret.
-    let focusing_press = this
-        .input()
-        .select_all_until
-        .is_some_and(|until| std::time::Instant::now() < until);
-    let input = this.input_mut();
-    input.goal_x = None;
-    if focusing_press {
-        input.selection = 0..input.text.len();
-        input.selection_anchor = None;
-        input.dragging = false;
-    } else {
-        input.select_between(place.offset, place);
-        input.dragging = true;
-    }
-    emit_selection(this, window, cx);
+    let effect = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(this) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        if this.component != "TextInput" {
+            return;
+        }
+        let place = place_at_point(this, point).unwrap_or_else(|| end_place(this));
+        let focusing_press = this
+            .input()
+            .select_all_until
+            .is_some_and(|until| std::time::Instant::now() < until);
+        let input = this.input_mut();
+        input.goal_x = None;
+        if focusing_press {
+            input.selection = 0..input.text.len();
+            input.selection_anchor = None;
+            input.dragging = false;
+        } else {
+            input.select_between(place.offset, place);
+            input.dragging = true;
+        }
+        build_selection_effect(this)
+    };
+    finish_input_effect(tree, tag, effect, window, cx);
 }
 
-/// The pointer moved with the button held: the selection runs from where the
-/// press began to the pointer, wherever it is, over the input or not.
-pub(crate) fn extend_selection(
-    this: &mut RNNodeView,
+pub(crate) fn extend_selection_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
     point: Point<Pixels>,
     window: &mut Window,
-    cx: &mut Context<RNNodeView>,
+    cx: &mut App,
 ) {
-    if !this.input().dragging {
-        return;
-    }
-    let place = place_at_point(this, point, cx).unwrap_or_else(|| end_place(this));
-    let input = this.input_mut();
-    let anchor = input.anchor();
-    input.select_between(anchor, place);
-    input.goal_x = None;
-    emit_selection(this, window, cx);
+    let effect = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(this) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        if !this.input().dragging {
+            return;
+        }
+        let place = place_at_point(this, point).unwrap_or_else(|| end_place(this));
+        let input = this.input_mut();
+        let anchor = input.anchor();
+        input.select_between(anchor, place);
+        input.goal_x = None;
+        build_selection_effect(this)
+    };
+    finish_input_effect(tree, tag, effect, window, cx);
 }
 
-pub(crate) fn end_selection(this: &mut RNNodeView) {
+pub(crate) fn end_selection(this: &mut RNNode) {
     this.input_mut().dragging = false;
 }
 
-/// A double click: the word under `point`.
-pub(crate) fn select_word_at_point(
-    this: &mut RNNodeView,
+pub(crate) fn select_word_at_point_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
     point: Point<Pixels>,
     window: &mut Window,
-    cx: &mut Context<RNNodeView>,
+    cx: &mut App,
 ) {
-    select_around_point(this, point, word_range_at, window, cx);
+    select_around_point_by_tag(tree, tag, point, word_range_at, window, cx);
 }
 
-/// A triple click: the paragraph under `point`.
-pub(crate) fn select_paragraph_at_point(
-    this: &mut RNNodeView,
+pub(crate) fn select_paragraph_at_point_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
     point: Point<Pixels>,
     window: &mut Window,
-    cx: &mut Context<RNNodeView>,
+    cx: &mut App,
 ) {
-    select_around_point(this, point, paragraph_range_at, window, cx);
+    select_around_point_by_tag(tree, tag, point, paragraph_range_at, window, cx);
 }
 
-fn select_around_point(
-    this: &mut RNNodeView,
+fn select_around_point_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
     point: Point<Pixels>,
     around: fn(&str, usize) -> Range<usize>,
     window: &mut Window,
-    cx: &mut Context<RNNodeView>,
+    cx: &mut App,
 ) {
-    if this.component != "TextInput" {
-        return;
-    }
-    let place = place_at_point(this, point, cx).unwrap_or_else(|| end_place(this));
-    let input = this.input_mut();
-    input.selection = around(&input.text, place.offset);
-    input.selection_anchor = None;
-    input.caret_upstream = false;
-    input.goal_x = None;
-    input.dragging = false;
-    emit_selection(this, window, cx);
+    let effect = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(this) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        if this.component != "TextInput" {
+            return;
+        }
+        let place = place_at_point(this, point).unwrap_or_else(|| end_place(this));
+        let input = this.input_mut();
+        input.selection = around(&input.text, place.offset);
+        input.selection_anchor = None;
+        input.caret_upstream = false;
+        input.goal_x = None;
+        input.dragging = false;
+        build_selection_effect(this)
+    };
+    finish_input_effect(tree, tag, effect, window, cx);
 }
 
-pub(crate) fn select_all(this: &mut RNNodeView, window: &mut Window, cx: &mut Context<RNNodeView>) {
+pub(crate) fn select_all_node(this: &mut RNNode, window: &mut Window, cx: &mut App) -> bool {
     if this.component != "TextInput" {
-        return;
+        return false;
     }
-    this.input_mut().selection = 0..this.input().text.len();
+    let len = this.input().text.len();
+    this.input_mut().selection = 0..len;
     this.input_mut().selection_anchor = None;
-    emit_selection(this, window, cx);
+    let effect = build_selection_effect(this);
+    let tag = this.tag;
+    if let Some(store) = store_from(cx) {
+        let (host, frame_hook) = {
+            let s = store.read(cx);
+            (s.host.clone(), s.frame_hook.clone())
+        };
+        for (name, payload) in &effect.events {
+            host.dispatch_event(tag, name, payload);
+        }
+        frame_hook.arm(window);
+    }
+    true
 }
 
-pub(crate) fn copy_selection(this: &RNNodeView, cx: &mut gpui::App) -> bool {
-    if this.component != "TextInput" {
-        return false;
-    }
-    let range = selected_range(this);
-    if range.is_empty() {
-        return false;
-    }
-    let text = this.input().text[range].to_string();
+pub(crate) fn select_all_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let effect = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(this) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        if this.component != "TextInput" {
+            return;
+        }
+        let len = this.input().text.len();
+        this.input_mut().selection = 0..len;
+        this.input_mut().selection_anchor = None;
+        build_selection_effect(this)
+    };
+    finish_input_effect(tree, tag, effect, window, cx);
+}
+
+pub(crate) fn copy_selection_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    cx: &mut gpui::App,
+) -> bool {
+    let text = {
+        let tree_ref = tree.borrow();
+        let Some(this) = tree_ref.nodes.get(&tag) else {
+            return false;
+        };
+        if this.component != "TextInput" {
+            return false;
+        }
+        let range = selected_range(this);
+        if range.is_empty() {
+            return false;
+        }
+        this.input().text[range].to_string()
+    };
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
     true
 }
 
-pub(crate) fn cut_selection(
-    this: &mut RNNodeView,
+pub(crate) fn cut_selection_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
     window: &mut Window,
-    cx: &mut Context<RNNodeView>,
+    cx: &mut App,
 ) -> bool {
-    if !this.input().editable || !copy_selection(this, cx) {
+    let editable = tree
+        .borrow()
+        .nodes
+        .get(&tag)
+        .is_some_and(|n| n.input().editable);
+    if !editable || !copy_selection_by_tag(tree, tag, cx) {
         return false;
     }
-    let range = selected_range(this);
-    this.input_mut().text.replace_range(range.clone(), "");
-    this.input_mut().selection = range.start..range.start;
-    this.input_mut().selection_anchor = None;
-    this.input_mut().marked = None;
-    this.sync_input_paragraph();
-    emit_change(this, window, cx);
+    let effect = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(this) = tree_mut.nodes.get_mut(&tag) else {
+            return false;
+        };
+        let range = selected_range(this);
+        this.input_mut().text.replace_range(range.clone(), "");
+        this.input_mut().selection = range.start..range.start;
+        this.input_mut().selection_anchor = None;
+        this.input_mut().marked = None;
+        this.sync_input_paragraph();
+        build_change_effect(this)
+    };
+    finish_input_effect(tree, tag, effect, window, cx);
     true
 }
 
-pub(crate) fn paste_clipboard(
-    this: &mut RNNodeView,
+pub(crate) fn paste_clipboard_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
     window: &mut Window,
-    cx: &mut Context<RNNodeView>,
+    cx: &mut App,
 ) -> bool {
-    if !this.input().editable {
-        return false;
-    }
     let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
         return false;
     };
     if text.is_empty() {
         return false;
     }
-    let max_length = this.input().max_length;
-    let input = this.input_mut();
-    replace_plain_text(
-        &mut input.text,
-        &mut input.selection,
-        &mut input.marked,
-        None,
-        &text,
-        max_length,
-    );
-    this.sync_input_paragraph();
-    emit_change(this, window, cx);
+    let effect = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(this) = tree_mut.nodes.get_mut(&tag) else {
+            return false;
+        };
+        if !this.input().editable {
+            return false;
+        }
+        let max_length = this.input().max_length;
+        let input = this.input_mut();
+        replace_plain_text(
+            &mut input.text,
+            &mut input.selection,
+            &mut input.marked,
+            None,
+            &text,
+            max_length,
+        );
+        this.sync_input_paragraph();
+        build_change_effect(this)
+    };
+    finish_input_effect(tree, tag, effect, window, cx);
     true
 }
 
@@ -550,7 +700,7 @@ fn utf16_range(text: &str, range: Range<usize>) -> Range<usize> {
     utf16_at_byte(text, range.start)..utf16_at_byte(text, range.end)
 }
 
-fn selected_range(this: &RNNodeView) -> Range<usize> {
+fn selected_range(this: &RNNode) -> Range<usize> {
     this.input().selection.start.min(this.input().text.len())
         ..this.input().selection.end.min(this.input().text.len())
 }
@@ -642,7 +792,7 @@ fn clear_text_state(
     true
 }
 
-fn emit_change(this: &mut RNNodeView, window: &mut Window, cx: &mut Context<RNNodeView>) {
+fn build_change_effect(this: &mut RNNode) -> InputEffect {
     let input = this.input_mut();
     input.event_count += 1;
     input.selection_anchor = None;
@@ -652,54 +802,55 @@ fn emit_change(this: &mut RNNodeView, window: &mut Window, cx: &mut Context<RNNo
     keep_caret_visible(this);
     let text = this.input().text.clone();
     let selection = utf16_range(&text, selected_range(this));
-    if let Some(store) = store_from(cx) {
-        let host = store.read(cx).host.clone();
-        host.dispatch_event(
-            this.tag,
-            "topChange",
-            &serde_json::json!({
-                "text": text,
-                "eventCount": this.input().event_count,
-            }),
-        );
-        host.dispatch_event(
-            this.tag,
-            "topSelectionChange",
-            &serde_json::json!({"selection": {"start": selection.start, "end": selection.end}}),
-        );
-        if this.input().scroll_y != scrolled_from {
-            host.dispatch_event(this.tag, "topScroll", &scroll_payload(this));
-        }
-        store.read(cx).frame_hook.arm(window);
+    let mut effect = InputEffect {
+        events: vec![
+            (
+                "topChange",
+                serde_json::json!({
+                    "text": text,
+                    "eventCount": this.input().event_count,
+                }),
+            ),
+            (
+                "topSelectionChange",
+                serde_json::json!({"selection": {"start": selection.start, "end": selection.end}}),
+            ),
+        ],
+        blur: false,
+        reset_caret: true,
+        notify: true,
+    };
+    if this.input().scroll_y != scrolled_from {
+        effect.events.push(("topScroll", scroll_payload(this)));
     }
-    emit_content_size(this, cx);
-    this.reset_text_input_caret(cx);
-    cx.notify();
+    if let Some(payload) = update_content_size(this) {
+        effect.events.push(("topContentSizeChange", payload));
+    }
+    effect
 }
 
-fn emit_selection(this: &mut RNNodeView, window: &mut Window, cx: &mut Context<RNNodeView>) {
+fn build_selection_effect(this: &mut RNNode) -> InputEffect {
     let scrolled_from = this.input().scroll_y;
     keep_caret_visible(this);
     let selection = utf16_range(&this.input().text, selected_range(this));
-    if let Some(store) = store_from(cx) {
-        let host = store.read(cx).host.clone();
-        host.dispatch_event(
-            this.tag,
+    let mut effect = InputEffect {
+        events: vec![(
             "topSelectionChange",
-            &serde_json::json!({"selection": {"start": selection.start, "end": selection.end}}),
-        );
-        if this.input().scroll_y != scrolled_from {
-            host.dispatch_event(this.tag, "topScroll", &scroll_payload(this));
-        }
-        store.read(cx).frame_hook.arm(window);
+            serde_json::json!({"selection": {"start": selection.start, "end": selection.end}}),
+        )],
+        blur: false,
+        reset_caret: true,
+        notify: true,
+    };
+    if this.input().scroll_y != scrolled_from {
+        effect.events.push(("topScroll", scroll_payload(this)));
     }
-    this.reset_text_input_caret(cx);
-    cx.notify();
+    effect
 }
 
 /// The height of one line in the input's own units, as the caret and the
 /// selection use it.
-pub(crate) fn input_line_height(this: &RNNodeView) -> f32 {
+pub(crate) fn input_line_height(this: &RNNode) -> f32 {
     let fragment = this
         .paragraph
         .as_ref()
@@ -711,25 +862,25 @@ pub(crate) fn input_line_height(this: &RNNodeView) -> f32 {
     }
 }
 
-fn viewport_height(this: &RNNodeView) -> f32 {
+fn viewport_height(this: &RNNode) -> f32 {
     (this.frame.h - this.view.content_insets.top - this.view.content_insets.bottom).max(0.0)
 }
 
 /// The height of the wrapped text, which is what scrolls.
-pub(crate) fn content_height(this: &RNNodeView) -> f32 {
+pub(crate) fn content_height(this: &RNNode) -> f32 {
     InputLayout::of(this).map_or_else(|| input_line_height(this), |layout| layout.height())
 }
 
 /// The width of the widest line of a single-line input.
-pub(crate) fn natural_width(this: &RNNodeView) -> f32 {
+pub(crate) fn natural_width(this: &RNNode) -> f32 {
     InputLayout::of(this).map_or(0.0, |layout| layout.natural_width())
 }
 
-pub(crate) fn max_scroll_y(this: &RNNodeView) -> f32 {
+pub(crate) fn max_scroll_y(this: &RNNode) -> f32 {
     (content_height(this) - viewport_height(this)).max(0.0)
 }
 
-fn scroll_payload(this: &RNNodeView) -> serde_json::Value {
+fn scroll_payload(this: &RNNode) -> serde_json::Value {
     let width =
         (this.frame.w - this.view.content_insets.left - this.view.content_insets.right).max(0.0);
     serde_json::json!({
@@ -739,26 +890,17 @@ fn scroll_payload(this: &RNNodeView) -> serde_json::Value {
     })
 }
 
-/// Sets the vertical offset of a multiline input and reports it to `onScroll`
-/// when it moved.
-pub(crate) fn scroll_input_to(this: &mut RNNodeView, y: f32, cx: &mut Context<RNNodeView>) {
+/// Sets the vertical offset of a multiline input on `&mut RNNode`.
+pub(crate) fn scroll_input_to_node(this: &mut RNNode, y: f32) -> Option<serde_json::Value> {
     let next = y.clamp(0.0, max_scroll_y(this));
     if (next - this.input().scroll_y).abs() <= f32::EPSILON {
-        return;
+        return None;
     }
     this.input_mut().scroll_y = next;
-    if let Some(store) = store_from(cx) {
-        store
-            .read(cx)
-            .host
-            .dispatch_event(this.tag, "topScroll", &scroll_payload(this));
-    }
-    cx.notify();
+    Some(scroll_payload(this))
 }
 
-/// Reports the content size to `onContentSizeChange` when it differs from the
-/// last report.
-fn emit_content_size(this: &mut RNNodeView, cx: &mut Context<RNNodeView>) {
+fn update_content_size(this: &mut RNNode) -> Option<serde_json::Value> {
     let (width, height) = if this.input().multiline {
         let width = (this.frame.w - this.view.content_insets.left - this.view.content_insets.right)
             .max(0.0);
@@ -767,19 +909,13 @@ fn emit_content_size(this: &mut RNNodeView, cx: &mut Context<RNNodeView>) {
         (natural_width(this), input_line_height(this))
     };
     if this.input().content_size == (width, height) {
-        return;
+        return None;
     }
     this.input_mut().content_size = (width, height);
-    if let Some(store) = store_from(cx) {
-        store.read(cx).host.dispatch_event(
-            this.tag,
-            "topContentSizeChange",
-            &serde_json::json!({"contentSize": {"width": width, "height": height}}),
-        );
-    }
+    Some(serde_json::json!({"contentSize": {"width": width, "height": height}}))
 }
 
-pub(crate) fn keep_caret_visible(this: &mut RNNodeView) {
+pub(crate) fn keep_caret_visible(this: &mut RNNode) {
     let Some(layout) = InputLayout::of(this) else {
         this.input_mut().scroll_x = 0.0;
         return;
@@ -815,201 +951,190 @@ fn input_scroll_offset(current: f32, caret_x: f32, viewport: f32) -> f32 {
     }
 }
 
-pub fn clear_text_input(this: &mut RNNodeView, window: &mut Window, cx: &mut Context<RNNodeView>) {
-    if this.component != "TextInput"
-        || !{
-            let input = this.input_mut();
-            clear_text_state(&mut input.text, &mut input.selection, &mut input.marked)
+pub(crate) fn clear_text_input_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let effect = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(this) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        if this.component != "TextInput"
+            || !{
+                let input = this.input_mut();
+                clear_text_state(&mut input.text, &mut input.selection, &mut input.marked)
+            }
+        {
+            return;
         }
-    {
-        return;
-    }
-    this.sync_input_paragraph();
-    emit_change(this, window, cx);
+        this.sync_input_paragraph();
+        build_change_effect(this)
+    };
+    finish_input_effect(tree, tag, effect, window, cx);
 }
 
-impl EntityInputHandler for RNNodeView {
-    fn text_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        actual_range: &mut Option<Range<usize>>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<String> {
-        let range = byte_range(&self.input().text, range_utf16);
-        *actual_range = Some(utf16_range(&self.input().text, range.clone()));
-        Some(self.input().text[range].to_owned())
-    }
+pub(crate) fn ime_text_for_range(
+    node: &RNNode,
+    range_utf16: Range<usize>,
+    actual_range: &mut Option<Range<usize>>,
+) -> Option<String> {
+    let range = byte_range(&node.input().text, range_utf16);
+    *actual_range = Some(utf16_range(&node.input().text, range.clone()));
+    Some(node.input().text[range].to_owned())
+}
 
-    fn selected_text_range(
-        &mut self,
-        _ignore_disabled_input: bool,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        Some(UTF16Selection {
-            range: utf16_range(&self.input().text, selected_range(self)),
-            reversed: self.input().is_reversed(),
-        })
-    }
+pub(crate) fn ime_selected_text_range(node: &RNNode) -> Option<UTF16Selection> {
+    Some(UTF16Selection {
+        range: utf16_range(&node.input().text, selected_range(node)),
+        reversed: node.input().is_reversed(),
+    })
+}
 
-    fn marked_text_range(
-        &self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Range<usize>> {
-        self.input()
-            .marked
-            .as_ref()
-            .map(|range| utf16_range(&self.input().text, range.clone()))
-    }
+pub(crate) fn ime_marked_text_range(node: &RNNode) -> Option<Range<usize>> {
+    node.input()
+        .marked
+        .as_ref()
+        .map(|range| utf16_range(&node.input().text, range.clone()))
+}
 
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.input_mut().marked = None;
+pub(crate) fn ime_replace_text_in_range(
+    node: &mut RNNode,
+    range_utf16: Option<Range<usize>>,
+    text: &str,
+) -> InputEffect {
+    if !node.input().editable {
+        return InputEffect::none();
+    }
+    if !node.input().multiline && (text.contains('\n') || text.contains('\r')) {
+        let mut effect = InputEffect::none();
+        effect.events.push((
+            "topSubmitEditing",
+            serde_json::json!({
+                "text": node.input().text,
+                "eventCount": node.input().event_count,
+            }),
+        ));
+        return effect;
+    }
+    let max_length = node.input().max_length;
+    let input = node.input_mut();
+    replace_plain_text(
+        &mut input.text,
+        &mut input.selection,
+        &mut input.marked,
+        range_utf16,
+        text,
+        max_length,
+    );
+    node.sync_input_paragraph();
+    build_change_effect(node)
+}
+
+pub(crate) fn ime_replace_and_mark_text_in_range(
+    node: &mut RNNode,
+    range_utf16: Option<Range<usize>>,
+    new_text: &str,
+    new_selected_range_utf16: Option<Range<usize>>,
+) -> InputEffect {
+    if !node.input().editable {
+        return InputEffect::none();
+    }
+    let max_length = node.input().max_length;
+    let input = node.input_mut();
+    replace_marked_text(
+        &mut input.text,
+        &mut input.selection,
+        &mut input.marked,
+        range_utf16,
+        new_text,
+        new_selected_range_utf16,
+        max_length,
+    );
+    node.sync_input_paragraph();
+    build_change_effect(node)
+}
+
+pub(crate) fn finish_ime_action(
+    boundary: &mut RNBoundaryView,
+    effect: InputEffect,
+    window: &mut Window,
+    cx: &mut Context<RNBoundaryView>,
+) {
+    if effect.events.is_empty() && !effect.blur && !effect.reset_caret && !effect.notify {
+        return;
+    }
+    let (host, frame_hook) = {
+        let tree_ref = boundary.tree.borrow();
+        (tree_ref.host.clone(), tree_ref.frame_hook.clone())
+    };
+    for (name, payload) in &effect.events {
+        host.dispatch_event(boundary.tag, name, payload);
+    }
+    if !effect.events.is_empty() {
+        frame_hook.arm(window);
+    }
+    if effect.blur {
+        window.blur(cx);
+    }
+    if effect.reset_caret {
+        boundary.reset_text_input_caret(cx);
+    }
+    if effect.notify {
         cx.notify();
     }
+}
 
-    fn replace_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.input().editable {
-            return;
-        }
-        if !self.input().multiline && (text.contains('\n') || text.contains('\r')) {
-            if let Some(store) = store_from(cx) {
-                let host = store.read(cx).host.clone();
-                host.dispatch_event(
-                    self.tag,
-                    "topSubmitEditing",
-                    &serde_json::json!({
-                        "text": self.input().text,
-                        "eventCount": self.input().event_count,
-                    }),
-                );
-            }
-            return;
-        }
-        let max_length = self.input().max_length;
-        let input = self.input_mut();
-        replace_plain_text(
-            &mut input.text,
-            &mut input.selection,
-            &mut input.marked,
-            range_utf16,
-            text,
-            max_length,
-        );
-        self.sync_input_paragraph();
-        emit_change(self, window, cx);
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        new_selected_range_utf16: Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.input().editable {
-            return;
-        }
-        let max_length = self.input().max_length;
-        let input = self.input_mut();
-        replace_marked_text(
-            &mut input.text,
-            &mut input.selection,
-            &mut input.marked,
-            range_utf16,
-            new_text,
-            new_selected_range_utf16,
-            max_length,
-        );
-        self.sync_input_paragraph();
-        emit_change(self, window, cx);
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        let layout = InputLayout::of(self)?;
-        let range = byte_range(&self.input().text, range_utf16);
-        // The first row of the range, or the caret where the range is empty.
-        let rect = layout
-            .range_rects(&range, 0.0)
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| {
-                let caret = layout.caret(CaretPlace {
-                    offset: range.start,
-                    upstream: self.input().caret_upstream && range.start == self.input().focus(),
-                });
-                RectF { w: 1.0, ..caret }
+pub(crate) fn ime_bounds_for_range(
+    node: &RNNode,
+    range_utf16: Range<usize>,
+    element_bounds: Bounds<Pixels>,
+) -> Option<Bounds<Pixels>> {
+    let layout = InputLayout::of(node)?;
+    let range = byte_range(&node.input().text, range_utf16);
+    let rect = layout
+        .range_rects(&range, 0.0)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| {
+            let caret = layout.caret(CaretPlace {
+                offset: range.start,
+                upstream: node.input().caret_upstream && range.start == node.input().focus(),
             });
-        let (scale_x, scale_y) = self.cumulative_scale(cx);
-        let (text_x, text_y) = text_origin(self);
-        Some(Bounds {
-            origin: element_bounds.origin
-                + gpui::point(
-                    px((text_x + rect.x) * scale_x),
-                    px((text_y + rect.y) * scale_y),
-                ),
-            size: gpui::size(px(rect.w * scale_x), px(rect.h * scale_y)),
-        })
-    }
+            RectF { w: 1.0, ..caret }
+        });
+    let (scale_x, scale_y) = node.cumulative_scale();
+    let (text_x, text_y) = text_origin(node);
+    Some(Bounds {
+        origin: element_bounds.origin
+            + gpui::point(
+                px((text_x + rect.x) * scale_x),
+                px((text_y + rect.y) * scale_y),
+            ),
+        size: gpui::size(px(rect.w * scale_x), px(rect.h * scale_y)),
+    })
+}
 
-    fn character_index_for_point(
-        &mut self,
-        point: Point<Pixels>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        let place = place_at_point(self, point, cx)?;
-        Some(utf16_at_byte(&self.input().text, place.offset))
-    }
+pub(crate) fn ime_character_index_for_point(node: &RNNode, point: Point<Pixels>) -> Option<usize> {
+    let place = place_at_point(node, point)?;
+    Some(utf16_at_byte(&node.input().text, place.offset))
+}
 
-    fn set_selected_text_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let selection = byte_range(&self.input().text, range_utf16);
-        let input = self.input_mut();
-        input.selection = selection;
-        input.selection_anchor = None;
-        input.caret_upstream = false;
-        input.goal_x = None;
-        emit_selection(self, _window, cx);
-    }
-
-    fn text_length_utf16(
-        &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        Some(self.input().text.encode_utf16().count())
-    }
-
-    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.input().editable
-    }
-
-    fn text_input_configuration(
-        &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> TextInputConfiguration {
-        TextInputConfiguration::default()
-    }
+pub(crate) fn ime_set_selected_text_range(
+    node: &mut RNNode,
+    range_utf16: Range<usize>,
+) -> Option<serde_json::Value> {
+    let selection = byte_range(&node.input().text, range_utf16);
+    let input = node.input_mut();
+    input.selection = selection;
+    input.selection_anchor = None;
+    input.caret_upstream = false;
+    input.goal_x = None;
+    keep_caret_visible(node);
+    let selection = utf16_range(&node.input().text, selected_range(node));
+    Some(serde_json::json!({"selection": {"start": selection.start, "end": selection.end}}))
 }
 
 #[cfg(test)]
@@ -1379,7 +1504,7 @@ pub(crate) fn placeholder_color(requested: u32) -> u32 {
     }
 }
 
-pub(crate) fn apply_update(this: &mut RNNodeView, op: &rn_gpui_sys::ffi::MountOp) {
+pub(crate) fn apply_update(this: &mut RNNode, op: &rn_gpui_sys::ffi::MountOp) {
     let next = TextInputProps::from_json(&op.extension_props_json);
     // Only a new `text` is applied: an unrelated update must not undo what
     // `setTextAndSelection` wrote since. `selection` is read on creation only;
@@ -1405,42 +1530,51 @@ pub(crate) fn apply_update(this: &mut RNNodeView, op: &rn_gpui_sys::ffi::MountOp
 /// The `setTextAndSelection` view command: a one-time write of the text, the
 /// selection (UTF-16 offsets) or both. It is dropped when JavaScript had not yet
 /// seen the newest native edit.
-pub(crate) fn set_text_and_selection(
-    this: &mut RNNodeView,
+pub(crate) fn set_text_and_selection_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
     most_recent_event_count: i32,
     value: Option<&str>,
     selection: Option<Range<usize>>,
     window: &mut Window,
-    cx: &mut Context<RNNodeView>,
+    cx: &mut App,
 ) {
-    if this.component != "TextInput"
-        || !should_apply_text_update(this.input().event_count, most_recent_event_count)
-    {
-        return;
-    }
-    let scrolled_from = this.input().scroll_y;
-    let input = this.input_mut();
-    if let Some(value) = value {
-        input.replace_text(value);
-    }
-    if let Some(selection) = selection {
-        let selection = byte_range(&input.text, selection);
-        input.place_selection(selection);
-    }
-    this.sync_input_paragraph();
-    keep_caret_visible(this);
-    if let Some(store) = store_from(cx) {
-        if this.input().scroll_y != scrolled_from {
-            store
-                .read(cx)
-                .host
-                .dispatch_event(this.tag, "topScroll", &scroll_payload(this));
+    let effect = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(this) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        if this.component != "TextInput"
+            || !should_apply_text_update(this.input().event_count, most_recent_event_count)
+        {
+            return;
         }
-        store.read(cx).frame_hook.arm(window);
-    }
-    emit_content_size(this, cx);
-    this.reset_text_input_caret(cx);
-    cx.notify();
+        let scrolled_from = this.input().scroll_y;
+        let input = this.input_mut();
+        if let Some(value) = value {
+            input.replace_text(value);
+        }
+        if let Some(selection) = selection {
+            let selection = byte_range(&input.text, selection);
+            input.place_selection(selection);
+        }
+        this.sync_input_paragraph();
+        keep_caret_visible(this);
+        let mut effect = InputEffect {
+            events: Vec::new(),
+            blur: false,
+            reset_caret: true,
+            notify: true,
+        };
+        if this.input().scroll_y != scrolled_from {
+            effect.events.push(("topScroll", scroll_payload(this)));
+        }
+        if let Some(payload) = update_content_size(this) {
+            effect.events.push(("topContentSizeChange", payload));
+        }
+        effect
+    };
+    finish_input_effect(tree, tag, effect, window, cx);
 }
 
 /// `core-private:` the node stores these as its own fields, so the module both

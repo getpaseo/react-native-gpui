@@ -217,11 +217,7 @@ fn area(
     store: &gpui::Entity<ViewStore>,
     tag: i32,
 ) -> Option<gpui::WindowControlArea> {
-    cx.update(|app| {
-        store.read(app).nodes[&tag]
-            .read(app)
-            .window_control_area(app)
-    })
+    cx.update(|app| store.read(app).tree.borrow().nodes[&tag].window_control_area())
 }
 
 #[gpui::test]

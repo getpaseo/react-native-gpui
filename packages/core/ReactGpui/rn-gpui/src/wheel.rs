@@ -1,9 +1,10 @@
 use crate::events::{self, ModifierState, Target};
-use crate::node_view::RNNodeView;
+use crate::node_tree::NodeTree;
+use crate::node_view::RNNode;
 use crate::store::store_from;
 use gpui::{
-    px, AnyWindowHandle, App, AppContext as _, AsyncApp, DispatchPhase, Entity, PinchEvent,
-    PlatformInput, Point, ScrollDelta, ScrollEvent, TouchPhase, Window,
+    px, AnyWindowHandle, App, AppContext as _, AsyncApp, DispatchPhase, PinchEvent, PlatformInput,
+    Point, ScrollDelta, ScrollEvent, TouchPhase, Window,
 };
 use serde_json::{json, Value};
 use std::{
@@ -145,28 +146,30 @@ fn any_handler(cx: &App) -> bool {
         return false;
     };
     let store = store.read(cx);
-    store.nodes.values().any(|node| node.read(cx).view.on_wheel)
+    let tree = store.tree.borrow();
+    tree.nodes.values().any(|node| node.view.on_wheel)
 }
 
-fn contains(node: &RNNodeView, page: Point<gpui::Pixels>, cx: &App) -> bool {
-    let origin = node.absolute_origin(cx);
-    let (scale_x, scale_y) = node.cumulative_scale(cx);
+fn contains(node: &RNNode, page: Point<gpui::Pixels>) -> bool {
+    let origin = node.absolute_origin();
+    let (scale_x, scale_y) = node.cumulative_scale();
     page.x >= origin.x
         && page.y >= origin.y
         && page.x < origin.x + px(node.frame.w * scale_x)
         && page.y < origin.y + px(node.frame.h * scale_y)
 }
 
-fn clipped_out(node: &Entity<RNNodeView>, page: Point<gpui::Pixels>, cx: &App) -> bool {
-    let mut parent = node.read(cx).parent.clone();
-    while let Some(next) = parent.and_then(|weak| weak.upgrade()) {
-        let ancestor = next.read(cx);
-        if (ancestor.view.overflow_hidden || ancestor.scroll.is_some())
-            && !contains(ancestor, page, cx)
+fn clipped_out(tree: &NodeTree, tag: i32, page: Point<gpui::Pixels>) -> bool {
+    let mut parent = tree.nodes.get(&tag).and_then(|n| n.parent);
+    while let Some(p) = parent {
+        let Some(ancestor) = tree.nodes.get(&p) else {
+            break;
+        };
+        if (ancestor.view.overflow_hidden || ancestor.scroll.is_some()) && !contains(ancestor, page)
         {
             return true;
         }
-        parent = ancestor.parent.clone();
+        parent = ancestor.parent;
     }
     false
 }
@@ -174,27 +177,20 @@ fn clipped_out(node: &Entity<RNNodeView>, page: Point<gpui::Pixels>, cx: &App) -
 /// Where a node sits in paint order: its index among its siblings at each level,
 /// from the root. A later sibling paints over an earlier one, and a node over its
 /// ancestors, which is how the vectors compare.
-fn paint_path(node: &Entity<RNNodeView>, cx: &App) -> Vec<usize> {
+fn paint_path(tree: &NodeTree, tag: i32) -> Vec<usize> {
     let mut path = Vec::new();
-    let mut current = node.clone();
-    loop {
-        let parent = current
-            .read(cx)
-            .parent
-            .clone()
-            .and_then(|weak| weak.upgrade());
-        let Some(parent) = parent else {
+    let mut current = tag;
+    while let Some(parent_tag) = tree.nodes.get(&current).and_then(|n| n.parent) {
+        let Some(parent) = tree.nodes.get(&parent_tag) else {
             break;
         };
-        let tag = current.read(cx).tag;
         let index = parent
-            .read(cx)
             .children
             .iter()
-            .position(|(child, _)| *child == tag)
+            .position(|&child| child == current)
             .unwrap_or(0);
         path.push(index);
-        current = parent;
+        current = parent_tag;
     }
     path.reverse();
     path
@@ -265,27 +261,27 @@ pub(crate) fn target_at(cx: &App, position: Point<gpui::Pixels>) -> Option<Targe
 fn find_target(cx: &App, position: Point<gpui::Pixels>) -> Option<Target> {
     let store = store_from(cx)?;
     let store = store.read(cx);
-    let conversion = store
+    let tree = store.tree.borrow();
+    let conversion = tree
         .nodes
-        .values()
-        .find_map(|node| events::target(cx, node.read(cx)))?;
+        .keys()
+        .find_map(|&tag| events::target(&tree, tag))?;
     let page = conversion.page(position);
-    let mut hit: Option<(Vec<usize>, Entity<RNNodeView>)> = None;
-    for entity in store.nodes.values() {
-        let node = entity.read(cx);
+    let mut hit: Option<(Vec<usize>, i32)> = None;
+    for (&tag, node) in &tree.nodes {
         if node.view.display_none {
             continue;
         }
-        if !contains(node, page, cx) || clipped_out(entity, page, cx) {
+        if !contains(node, page) || clipped_out(&tree, tag, page) {
             continue;
         }
-        let path = paint_path(entity, cx);
+        let path = paint_path(&tree, tag);
         if hit.as_ref().map_or(true, |(best, _)| path > *best) {
-            hit = Some((path, entity.clone()));
+            hit = Some((path, tag));
         }
     }
-    let (_, entity) = hit?;
-    events::target(cx, entity.read(cx))
+    let (_, tag) = hit?;
+    events::target(&tree, tag)
 }
 
 fn target_with_handler(
@@ -294,14 +290,13 @@ fn target_with_handler(
     position: Point<gpui::Pixels>,
 ) -> Option<Target> {
     let store = store_from(cx)?;
-    let store = store.read(cx);
     let target = target_at(cx, position)?;
-    let wants = target.chain.iter().any(|tag| {
-        store
-            .nodes
-            .get(tag)
-            .is_some_and(|node| node.read(cx).view.on_wheel)
-    });
+    let store = store.read(cx);
+    let tree = store.tree.borrow();
+    let wants = target
+        .chain
+        .iter()
+        .any(|tag| tree.nodes.get(tag).is_some_and(|node| node.view.on_wheel));
     wants.then_some(target)
 }
 

@@ -2,9 +2,9 @@
 //! mouse events and the input-method handler, read back through the events JS
 //! receives and the handler the OS reads.
 
-use super::input::{content_height, input_line_height, set_text_and_selection};
+use super::input::{content_height, input_line_height, set_text_and_selection_by_tag};
 use super::layout::InputLayout;
-use crate::node_view::RNNodeView;
+use crate::boundary_view::RNBoundaryView;
 use crate::store::test_support::{
     activate, apply, create, draw, focus_node, insert, op, store_with_root,
 };
@@ -41,7 +41,7 @@ struct Spec {
 struct Input {
     store: Entity<ViewStore>,
     window: AnyWindowHandle,
-    node: Entity<RNNodeView>,
+    node: Entity<RNBoundaryView>,
 }
 
 fn paragraph(text: &str, font_family: &str, font_size: f32, line_height: f32) -> ParagraphFlat {
@@ -84,7 +84,9 @@ fn mount_with(
     apply(cx, &store, vec![input, insert(1, -1)]);
     draw(cx, window);
     focus_node(cx, &store, window, 1);
-    let node = cx.read_entity(&store, |store, _| store.nodes[&1].clone());
+    let node = cx.read_entity(&store, |store, _| {
+        store.tree.borrow().boundaries[&1].clone()
+    });
     let input = Input {
         store,
         window,
@@ -101,11 +103,15 @@ fn mount(cx: &mut TestAppContext, spec: Spec) -> Input {
 
 impl Input {
     fn line_height(&self, cx: &mut TestAppContext) -> f32 {
-        cx.read_entity(&self.node, |node, _| input_line_height(node))
+        cx.read_entity(&self.store, |store, _| {
+            input_line_height(&store.tree.borrow().nodes[&1])
+        })
     }
 
     fn text(&self, cx: &mut TestAppContext) -> String {
-        cx.read_entity(&self.node, |node, _| node.input().text.clone())
+        cx.read_entity(&self.store, |store, _| {
+            store.tree.borrow().nodes[&1].input().text.clone()
+        })
     }
 
     /// The selection in UTF-16 units and whether its focus is at the start.
@@ -233,11 +239,15 @@ impl Input {
     }
 
     fn scroll_y(&self, cx: &mut TestAppContext) -> f32 {
-        cx.read_entity(&self.node, |node, _| node.input().scroll_y)
+        cx.read_entity(&self.store, |store, _| {
+            store.tree.borrow().nodes[&1].input().scroll_y
+        })
     }
 
     fn caret_rect(&self, cx: &mut TestAppContext) -> rn_gpui_sys::ffi::RectF {
-        cx.read_entity(&self.node, |node, _| {
+        cx.read_entity(&self.store, |store, _| {
+            let tree = store.tree.borrow();
+            let node = &tree.nodes[&1];
             InputLayout::of(node)
                 .expect("a text input has a layout")
                 .caret(node.input().caret_place())
@@ -245,13 +255,15 @@ impl Input {
     }
 
     fn content_height(&self, cx: &mut TestAppContext) -> f32 {
-        cx.read_entity(&self.node, |node, _| content_height(node))
+        cx.read_entity(&self.store, |store, _| {
+            content_height(&store.tree.borrow().nodes[&1])
+        })
     }
 
     /// React laying the input out at another height, as it does once the text
     /// it committed needs more or fewer rows.
     fn resize(&self, cx: &mut TestAppContext, height: f32) {
-        let frame = cx.read_entity(&self.node, |node, _| node.frame);
+        let frame = cx.read_entity(&self.store, |store, _| store.tree.borrow().nodes[&1].frame);
         let mut update = op(MountKind::Update);
         update.tag = 1;
         update.component = "TextInput".into();
@@ -270,10 +282,11 @@ impl Input {
     }
 
     fn element_bounds(&self, cx: &mut TestAppContext) -> Bounds<gpui::Pixels> {
-        cx.read_entity(&self.node, |node, _| {
+        cx.read_entity(&self.store, |store, _| {
+            let frame = store.tree.borrow().nodes[&1].frame;
             Bounds::new(
                 point(px(0.0), px(0.0)),
-                gpui::size(px(node.frame.w), px(node.frame.h)),
+                gpui::size(px(frame.w), px(frame.h)),
             )
         })
     }
@@ -742,10 +755,17 @@ impl Input {
         value: Option<&str>,
         selection: Option<Range<usize>>,
     ) {
+        let tree = cx.read_entity(&self.store, |store, _| store.tree.clone());
         cx.update_window(self.window, |_, window, app| {
-            self.node.update(app, |node, cx| {
-                set_text_and_selection(node, most_recent_event_count, value, selection, window, cx);
-            });
+            set_text_and_selection_by_tag(
+                &tree,
+                1,
+                most_recent_event_count,
+                value,
+                selection,
+                window,
+                app,
+            );
         })
         .unwrap();
         draw(cx, self.window);
@@ -756,14 +776,16 @@ impl Input {
         let mut update = op(MountKind::Update);
         update.tag = 1;
         update.component = "TextInput".into();
-        update.frame = cx.read_entity(&self.node, |node, _| node.frame);
+        update.frame = cx.read_entity(&self.store, |store, _| store.tree.borrow().nodes[&1].frame);
         update.extension_props_json = props.to_string();
         apply(cx, &self.store, vec![update]);
         draw(cx, self.window);
     }
 
     fn event_count(&self, cx: &mut TestAppContext) -> i32 {
-        cx.read_entity(&self.node, |node, _| node.input().event_count)
+        cx.read_entity(&self.store, |store, _| {
+            store.tree.borrow().nodes[&1].input().event_count
+        })
     }
 }
 

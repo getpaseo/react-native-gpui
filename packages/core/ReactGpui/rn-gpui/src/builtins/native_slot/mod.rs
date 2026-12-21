@@ -142,9 +142,18 @@ impl NativeComponent for Placeholder {
         cx: &mut App,
     ) -> AnyElement {
         let host = super::native_root::slot_host(slot_id(props));
+        let host_frame = |host: &gpui::Entity<crate::boundary_view::RNBoundaryView>, cx: &App| {
+            let b = host.read(cx);
+            b.tree
+                .borrow()
+                .nodes
+                .get(&b.tag)
+                .map(|n| n.frame)
+                .unwrap_or_default()
+        };
         let height = host
             .as_ref()
-            .map(|host| host.read(cx).frame.h)
+            .map(|host| host_frame(host, cx).h)
             .unwrap_or(0.0);
         let slot_tag = slot_tag(super::native_root::current_root(), slot_id(props));
         let reported = self.reported.clone();
@@ -171,12 +180,12 @@ impl NativeComponent for Placeholder {
         let fit = self.fit.clone();
         if fit.get() {
             if let Some(host) = &host {
-                element = element.w(px(host.read(cx).frame.w)).flex_none();
+                element = element.w(px(host_frame(host, cx).w)).flex_none();
             }
         }
         let has_frame = host.as_ref().is_some_and(|host| {
             let (width, _) = reported.get();
-            width >= 0.0 && (host.read(cx).frame.w - width).abs() < 0.5
+            width >= 0.0 && (host_frame(host, cx).w - width).abs() < 0.5
         });
         if has_frame {
             self.shown.set(true);
@@ -208,28 +217,36 @@ impl NativeComponent for Placeholder {
                         let height = f32::from(bounds.size.height);
                         if !fit.get()
                             && width < 0.5
-                            && measured
-                                .as_ref()
-                                .is_some_and(|host| host.read(cx).frame.w > 0.5)
+                            && measured.as_ref().is_some_and(|host| {
+                                let b = host.read(cx);
+                                b.tree
+                                    .borrow()
+                                    .nodes
+                                    .get(&b.tag)
+                                    .is_some_and(|n| n.frame.w > 0.5)
+                            })
                         {
                             fit.set(true);
                             window.refresh();
                             return;
                         }
                         if let Some(host) = &measured {
-                            let shift = host.read(cx).slot_shift.clone();
-                            if let Some(shift) = shift {
-                                let origin = host.read(cx).absolute_origin(cx);
-                                let (offset_x, offset_y) = host.read(cx).window_offset();
-                                let current = shift.get();
-                                let next = point(
-                                    f32::from(origin.x) + current.x
-                                        - (f32::from(bounds.origin.x) - offset_x),
-                                    f32::from(origin.y) + current.y
-                                        - (f32::from(bounds.origin.y) - offset_y),
-                                );
-                                if next != current {
-                                    shift.set(next);
+                            let b = host.read(cx);
+                            let tree = b.tree.borrow();
+                            if let Some(node) = tree.nodes.get(&b.tag) {
+                                if let Some(shift) = node.slot_shift.clone() {
+                                    let origin = node.absolute_origin();
+                                    let (offset_x, offset_y) = node.window_offset();
+                                    let current = shift.get();
+                                    let next = point(
+                                        f32::from(origin.x) + current.x
+                                            - (f32::from(bounds.origin.x) - offset_x),
+                                        f32::from(origin.y) + current.y
+                                            - (f32::from(bounds.origin.y) - offset_y),
+                                    );
+                                    if next != current {
+                                        shift.set(next);
+                                    }
                                 }
                             }
                         }

@@ -71,14 +71,16 @@ pub(crate) fn press(cx: &App, target: &Target, position: Point<Pixels>) {
     });
 }
 
-fn node_flag(cx: &App, tag: i32, flag: impl Fn(&crate::node_view::RNNodeView) -> bool) -> bool {
+fn node_flag(cx: &App, tag: i32, flag: impl Fn(&crate::node_view::RNNode) -> bool) -> bool {
     cx.try_global::<StoreGlobal>().is_some_and(|store| {
         store
             .0
             .read(cx)
+            .tree
+            .borrow()
             .nodes
             .get(&tag)
-            .is_some_and(|node| flag(node.read(cx)))
+            .is_some_and(flag)
     })
 }
 

@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 /// The node a pointer area belongs to, which every handler is given. Handlers
 /// take it rather than capture it, so nodes alike share one set of handlers.
-pub(crate) type Node = gpui::WeakEntity<crate::node_view::RNNodeView>;
+pub(crate) type Node = i32;
 
 pub(crate) type PointerHandler<Event, N = Node> = Rc<dyn Fn(&N, &Event, &mut Window, &mut App)>;
 

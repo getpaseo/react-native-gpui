@@ -5,9 +5,9 @@
 //! here: RN's `PointerEventsProcessor` only runs for typed `PointerEvent`
 //! payloads and never reads `pointerEvents`.
 
-use crate::node_view::RNNodeView;
+use crate::node_tree::NodeTree;
 use crate::store::{store_from, StoreGlobal};
-use gpui::{point, px, App, AppContext as _, Pixels, Point, WeakEntity, Window};
+use gpui::{point, px, App, AppContext as _, Pixels, Point, Window};
 use serde_json::{json, Map, Value};
 
 const POINTER_ID: i32 = 1;
@@ -218,119 +218,78 @@ mod transform_tests {
 struct Step {
     tag: i32,
     pointer_events: u8,
-    entity: Option<WeakEntity<RNNodeView>>,
-    parent: Option<WeakEntity<RNNodeView>>,
 }
 
 /// Mirrors RN's native `hitTest`: `auto` is a candidate (the deepest wins),
 /// `box-none` is never a target but its children are, `box-only` overrides any
 /// deeper candidate, `none` kills the whole subtree.
-/// The node that owns the context menu for a press on `hit_node`.
-///
-/// Right-clicking a `Text` inside a `View` with `onContextMenu` must open that
-/// view's menu. GPUI bubbles mouse events from the innermost hitbox outwards, so
-/// relying on bubbling means every node between the two needs a listener — and a
-/// node that takes pointer input stops the press before it reaches the owner.
-/// That is what made a right click on the text stop working.
-///
-/// So the innermost node that handles the press walks its ancestors instead. The
-/// walk follows the same `pointerEvents` rules as `target`: `none` ends it, and
-/// `box-only` is a candidate but its ancestors are not.
-///
-/// The result is the nearest ancestor-or-self that asked for a context menu —
-/// either a `View` with the prop or an extension component whose `InputSpec`
-/// does. `None` means nothing in the chain wants one, and the press is only a
-/// pointer event.
-pub fn context_menu_owner(cx: &App, hit_node: &RNNodeView) -> Option<ContextMenuOwner> {
-    let mut tag = hit_node.tag;
-    let mut wants = node_wants_context_menu(cx, hit_node);
-    let mut pointer_events = hit_node.view.pointer_events;
-    let mut parent = hit_node.parent.clone();
-    // `None` for the hit node itself, which the caller already has.
-    let mut entity: Option<WeakEntity<RNNodeView>> = None;
-    loop {
+/// The node that owns the context menu for a press on `hit_tag`.
+pub fn context_menu_owner(tree: &NodeTree, hit_tag: i32) -> Option<ContextMenuOwner> {
+    let mut current = Some(hit_tag);
+    while let Some(tag) = current {
+        let node = tree.nodes.get(&tag)?;
+        let pointer_events = node.view.pointer_events;
         if pointer_events == POINTER_EVENTS_NONE {
             return None;
         }
-        if wants {
-            return Some(ContextMenuOwner { tag, entity });
+        if node_wants_context_menu(tree, tag) {
+            return Some(ContextMenuOwner { tag });
         }
-        // `box-only` claims the press for itself, so the search ends with it
-        // whether or not it wants a menu.
         if pointer_events == POINTER_EVENTS_BOX_ONLY {
             return None;
         }
-        let Some(next) = parent.clone() else {
-            return None;
-        };
-        let Some(node) = next.upgrade() else {
-            return None;
-        };
-        let node = node.read(cx);
-        tag = node.tag;
-        wants = node_wants_context_menu(cx, node);
-        pointer_events = node.view.pointer_events;
-        parent = node.parent.clone();
-        entity = Some(next);
+        current = node.parent;
     }
+    None
 }
 
-/// The next owner outwards from `node`, for a component that passed the menu on.
-pub fn context_menu_owner_above(cx: &App, node: &RNNodeView) -> Option<ContextMenuOwner> {
+/// The next owner outwards from `tag`, for a component that passed the menu on.
+pub fn context_menu_owner_above(tree: &NodeTree, tag: i32) -> Option<ContextMenuOwner> {
+    let node = tree.nodes.get(&tag)?;
     if node.view.pointer_events == POINTER_EVENTS_BOX_ONLY {
         return None;
     }
-    let parent = node.parent.as_ref()?.upgrade()?;
-    let mut owner = context_menu_owner(cx, parent.read(cx))?;
-    owner.entity.get_or_insert_with(|| parent.downgrade());
-    Some(owner)
+    let parent = node.parent?;
+    context_menu_owner(tree, parent)
 }
 
 /// Whether this node wants a context menu: the View prop, or an extension
 /// component whose `InputSpec` asks for one.
-fn node_wants_context_menu(cx: &App, node: &RNNodeView) -> bool {
+fn node_wants_context_menu(tree: &NodeTree, tag: i32) -> bool {
+    let Some(node) = tree.nodes.get(&tag) else {
+        return false;
+    };
     if node.view.on_context_menu {
         return true;
     }
     let Some(renderer) = crate::extensions::component_renderer(&node.component) else {
         return false;
     };
-    let component_node = node.renderer_node(&*renderer, cx);
+    let Some(component_node) = tree.renderer_node(tag, &*renderer) else {
+        return false;
+    };
     renderer.input(&component_node).context_menu
 }
 
 /// Who owns a context menu for a press.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct ContextMenuOwner {
     pub tag: i32,
-    /// The owning node, or `None` when it is the hit node itself.
-    pub entity: Option<WeakEntity<RNNodeView>>,
 }
 
-pub fn target(cx: &App, hit_node: &RNNodeView) -> Option<Target> {
-    let mut steps = vec![Step {
-        tag: hit_node.tag,
-        pointer_events: hit_node.view.pointer_events,
-        entity: None,
-        parent: hit_node.parent.clone(),
-    }];
-    loop {
-        let Some(ancestor) = steps.last().and_then(|step| step.parent.clone()) else {
+pub fn target(tree: &NodeTree, hit_tag: i32) -> Option<Target> {
+    let hit_node = tree.nodes.get(&hit_tag)?;
+    let mut steps = Vec::new();
+    let mut current = Some(hit_tag);
+    while let Some(tag) = current {
+        let Some(node) = tree.nodes.get(&tag) else {
             break;
-        };
-        let Some(node) = ancestor.upgrade() else {
-            break;
-        };
-        let (tag, pointer_events, parent) = {
-            let node = node.read(cx);
-            (node.tag, node.view.pointer_events, node.parent.clone())
         };
         steps.push(Step {
             tag,
-            pointer_events,
-            entity: Some(ancestor),
-            parent,
+            pointer_events: node.view.pointer_events,
         });
+        current = node.parent;
     }
     let mut chosen: Option<usize> = None;
     for (index, step) in steps.iter().enumerate() {
@@ -352,29 +311,15 @@ pub fn target(cx: &App, hit_node: &RNNodeView) -> Option<Target> {
         }
     }
     let index = chosen?;
-    let (origin, scale_x, scale_y, inverses) = if index == 0 {
-        let (scale_x, scale_y) = hit_node.cumulative_scale(cx);
-        (
-            hit_node.absolute_origin(cx),
-            scale_x,
-            scale_y,
-            hit_node.transform_inverses(cx),
-        )
-    } else {
-        let node = steps[index].entity.as_ref()?.upgrade()?;
-        let node = node.read(cx);
-        let (scale_x, scale_y) = node.cumulative_scale(cx);
-        (
-            node.absolute_origin(cx),
-            scale_x,
-            scale_y,
-            node.transform_inverses(cx),
-        )
-    };
+    let target_tag = steps[index].tag;
+    let target_node = tree.nodes.get(&target_tag)?;
+    let (scale_x, scale_y) = target_node.cumulative_scale();
+    let origin = target_node.absolute_origin();
+    let inverses = tree.transform_inverses(target_tag);
     let chain = steps[index..].iter().map(|step| step.tag).collect();
     let placed = hit_node.surface_is_placed();
     Some(Target {
-        tag: steps[index].tag,
+        tag: target_tag,
         origin,
         window_offset: if placed {
             0.0
@@ -706,9 +651,9 @@ pub fn send(
     if matches!(phase, Phase::Start) {
         // What React measures on the press (its retention region) is where the
         // node is now, scrolled as far as it has been.
-        let nodes: Vec<_> = store.read(cx).nodes.values().cloned().collect();
-        for node in nodes {
-            node.read(cx).flush_scroll_state(&host);
+        let tree = store.read(cx).tree.clone();
+        for node in tree.borrow().nodes.values() {
+            node.flush_scroll_state(&host);
         }
     }
     match phase {
@@ -868,12 +813,15 @@ pub fn outside_window_pointer() -> impl gpui::IntoElement {
                     // A press that began over native content ends here, before
                     // the native element (a button's click) can swallow the
                     // release the node's own listener waits for.
-                    let native_press = active_touch_target(cx)
-                        .and_then(|target| {
-                            store_from(cx)
-                                .and_then(|store| store.read(cx).nodes.get(&target.tag).cloned())
+                    let native_press = active_touch_target(cx).is_some_and(|target| {
+                        store_from(cx).is_some_and(|store| {
+                            store
+                                .read(cx)
+                                .tree
+                                .borrow()
+                                .shares_pointer_with_native(target.tag)
                         })
-                        .is_some_and(|node| node.read(cx).shares_pointer_with_native(cx));
+                    });
                     if !outside_window(window, event.position) && !native_press {
                         return;
                     }
@@ -1130,26 +1078,25 @@ pub fn leave_root(window: &mut Window, cx: &mut App) {
     store.read(cx).pointer_inside.set(false);
     crate::tooltip::dismiss(window, cx);
     for tag in previous.iter() {
-        let location = store
-            .read(cx)
-            .nodes
-            .get(tag)
-            .map(|node| {
-                let node = node.read(cx);
+        let location = {
+            let tree = store.read(cx).tree.clone();
+            let tree = tree.borrow();
+            tree.nodes.get(tag).map(|node| {
                 Target {
                     tag: *tag,
-                    origin: node.absolute_origin(cx),
+                    origin: node.absolute_origin(),
                     window_offset: 0.0,
                     window_offset_x: 0.0,
                     zoom: 1.0,
-                    scale_x: node.cumulative_scale(cx).0,
-                    scale_y: node.cumulative_scale(cx).1,
-                    inverses: node.transform_inverses(cx),
+                    scale_x: node.cumulative_scale().0,
+                    scale_y: node.cumulative_scale().1,
+                    inverses: tree.transform_inverses(*tag),
                     chain: Vec::new(),
                 }
                 .local_position(position)
             })
-            .unwrap_or_else(|| point(px(0.), px(0.)));
+        }
+        .unwrap_or_else(|| point(px(0.), px(0.)));
         host.dispatch_event(
             *tag,
             "topPointerOut",

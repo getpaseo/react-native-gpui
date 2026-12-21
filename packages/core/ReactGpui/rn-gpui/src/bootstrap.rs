@@ -1950,13 +1950,14 @@ pub fn run_with(mut config: DesktopAppConfig) {
 
         #[cfg(feature = "visual-capture")]
         let host_for_input = host.clone();
-        let store = cx.new(|_| {
+        let store = cx.new(|cx| {
             ViewStore::new(
                 host,
                 window,
                 frame_hook.clone(),
                 overlay_host,
                 LayoutEventOwner::from_loom_flag(rn_gpui_sys::LOOM_RENDERER),
+                cx,
             )
         });
         cx.set_global(StoreGlobal(store.clone()));
@@ -2448,17 +2449,23 @@ pub fn run_with(mut config: DesktopAppConfig) {
                             let deferred_store = store.clone();
                             cx.defer(move |cx| {
                                 deferred_store.update(cx, |store, cx| {
-                                    for node in store.nodes.values() {
-                                        let component = node.read(cx).component.clone();
-                                        let depends =
-                                            crate::extensions::component_renderer(&component)
-                                                .is_some_and(|renderer| {
-                                                    renderer.depends_on_window_insets()
-                                                });
-                                        if depends {
-                                            node.update(cx, |_, cx| cx.notify());
-                                        }
-                                    }
+                                    let dirty_tags: Vec<i32> = {
+                                        let tree = store.tree.borrow();
+                                        tree.nodes
+                                            .iter()
+                                            .filter_map(|(&tag, node)| {
+                                                let depends =
+                                                    crate::extensions::component_renderer(
+                                                        &node.component,
+                                                    )
+                                                    .is_some_and(|renderer| {
+                                                        renderer.depends_on_window_insets()
+                                                    });
+                                                depends.then_some(tag)
+                                            })
+                                            .collect()
+                                    };
+                                    crate::node_tree::notify_tags(&store.tree, dirty_tags, cx);
                                     store.refresh_inherited(1, cx);
                                 });
                             });
@@ -2717,25 +2724,44 @@ pub fn run_with(mut config: DesktopAppConfig) {
                     }
                     MainEvent::TextInputCommand { tag, focus } => {
                         let target = store.read_with(cx, |store, _| {
-                            store.nodes.get(&tag).cloned().map(|node| (store.window, node))
+                            store
+                                .tree
+                                .borrow()
+                                .nodes
+                                .contains_key(&tag)
+                                .then(|| (store.window, store.tree.clone(), store.focus_registry.downgrade()))
                         });
-                        if let Some((window_handle, node)) = target {
+                        if let Some((window_handle, tree, focus_registry)) = target {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
-                                node.update(cx, |node, cx| {
-                                    node.apply_text_input_focus_command(focus, window, cx);
-                                });
+                                crate::node_view::apply_text_input_focus_command_by_tag(
+                                    &tree,
+                                    &focus_registry,
+                                    tag,
+                                    focus,
+                                    window,
+                                    cx,
+                                );
                             });
                         }
                     }
                     MainEvent::AccessibilityFocus(tag) => {
                         let target = store.read_with(cx, |store, _| {
-                            store.nodes.get(&tag).cloned().map(|node| (store.window, node))
+                            store
+                                .tree
+                                .borrow()
+                                .nodes
+                                .contains_key(&tag)
+                                .then(|| (store.window, store.tree.clone(), store.focus_registry.downgrade()))
                         });
-                        if let Some((window_handle, node)) = target {
+                        if let Some((window_handle, tree, focus_registry)) = target {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
-                                node.update(cx, |node, cx| {
-                                    node.focus_for_accessibility(window, cx);
-                                });
+                                crate::node_view::focus_for_accessibility_by_tag(
+                                    &tree,
+                                    &focus_registry,
+                                    tag,
+                                    window,
+                                    cx,
+                                );
                             });
                         }
                     }
@@ -2743,31 +2769,49 @@ pub fn run_with(mut config: DesktopAppConfig) {
                         let _ = cx.update(|cx| crate::builtins::native_root::apply_ops(cx, root, &payload));
                     }
                     MainEvent::HostCommand { tag, command, args } => {
-                        let target = store.read_with(cx, |store, cx| {
-                            store.nodes.get(&tag).cloned().map(|node| {
+                        let target = store.read_with(cx, |store, _| {
+                            let tree = store.tree.borrow();
+                            tree.nodes.get(&tag).map(|node| {
                                 let window = store
-                                    .window_for(node.read(cx).surface_id)
+                                    .window_for(node.surface_id)
                                     .unwrap_or(store.window);
-                                (window, node)
+                                (window, store.tree.clone())
                             })
                         });
-                        if let Some((window_handle, node)) = target {
+                        if let Some((window_handle, tree)) = target {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
-                                node.update(cx, |node, cx| {
-                                    node.dispatch_host_command(command, &args, Some(window), cx);
-                                });
+                                crate::node_view::dispatch_host_command_by_tag(
+                                    &tree,
+                                    tag,
+                                    command,
+                                    &args,
+                                    Some(window),
+                                    cx,
+                                );
                             });
                         }
                     }
                     MainEvent::BuiltinCommand { tag, component, name, args } => {
-                        let target = store.read_with(cx, |store, _| {
-                            store.nodes.get(&tag).cloned().map(|node| (store.window, node))
+                        let window_handle = store.read_with(cx, |store, _| {
+                            store
+                                .tree
+                                .borrow()
+                                .nodes
+                                .contains_key(&tag)
+                                .then_some(store.window)
                         });
                         let handle = crate::extensions::StoreHandle::new(store.downgrade());
-                        if let Some((window_handle, node)) = target {
+                        let store_clone = store.clone();
+                        if let Some(window_handle) = window_handle {
                             let _ = cx.update_window(window_handle, move |_root, _window, cx| {
                                 crate::extensions::run_builtin_command(
-                                    &node, &component, &name, &args, &handle, cx,
+                                    &store_clone,
+                                    tag,
+                                    &component,
+                                    &name,
+                                    &args,
+                                    &handle,
+                                    cx,
                                 );
                             });
                         }
@@ -2780,13 +2824,18 @@ pub fn run_with(mut config: DesktopAppConfig) {
                     }
                     MainEvent::TextInputClear(tag) => {
                         let target = store.read_with(cx, |store, _| {
-                            store.nodes.get(&tag).cloned().map(|node| (store.window, node))
+                            store
+                                .tree
+                                .borrow()
+                                .nodes
+                                .contains_key(&tag)
+                                .then(|| (store.window, store.tree.clone()))
                         });
-                        if let Some((window_handle, node)) = target {
+                        if let Some((window_handle, tree)) = target {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
-                                node.update(cx, |node, cx| {
-                                    crate::builtins::textinput::input::clear_text_input(node, window, cx);
-                                });
+                                crate::builtins::textinput::input::clear_text_input_by_tag(
+                                    &tree, tag, window, cx,
+                                );
                             });
                         }
                     }
@@ -2797,20 +2846,24 @@ pub fn run_with(mut config: DesktopAppConfig) {
                         selection,
                     } => {
                         let target = store.read_with(cx, |store, _| {
-                            store.nodes.get(&tag).cloned().map(|node| (store.window, node))
+                            store
+                                .tree
+                                .borrow()
+                                .nodes
+                                .contains_key(&tag)
+                                .then(|| (store.window, store.tree.clone()))
                         });
-                        if let Some((window_handle, node)) = target {
+                        if let Some((window_handle, tree)) = target {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
-                                node.update(cx, |node, cx| {
-                                    crate::builtins::textinput::input::set_text_and_selection(
-                                        node,
-                                        most_recent_event_count,
-                                        value.as_deref(),
-                                        selection,
-                                        window,
-                                        cx,
-                                    );
-                                });
+                                crate::builtins::textinput::input::set_text_and_selection_by_tag(
+                                    &tree,
+                                    tag,
+                                    most_recent_event_count,
+                                    value.as_deref(),
+                                    selection,
+                                    window,
+                                    cx,
+                                );
                             });
                         }
                     }

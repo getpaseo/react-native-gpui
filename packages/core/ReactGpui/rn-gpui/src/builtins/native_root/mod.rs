@@ -54,7 +54,7 @@ thread_local! {
     static CURRENT_ROOT: Cell<u32> = const { Cell::new(0) };
     /// The nodes that hold the React Native children of the slots of the tree
     /// being rendered, by slot id.
-    static SLOT_HOSTS: RefCell<HashMap<i64, gpui::Entity<crate::node_view::RNNodeView>>> =
+    static SLOT_HOSTS: RefCell<HashMap<i64, gpui::Entity<crate::boundary_view::RNBoundaryView>>> =
         RefCell::new(HashMap::new());
     static TREES: RefCell<HashMap<u32, RootState>> = RefCell::new(HashMap::new());
     /// The trees that appeared less than `SETTLE_LIMIT` ago, which the window
@@ -219,8 +219,16 @@ pub(crate) fn apply_ops(cx: &mut App, root: u32, payload: &str) {
         let window = state
             .tag
             .get()
-            .and_then(|tag| store.read(cx).nodes.get(&tag).cloned())
-            .and_then(|node| crate::store::window_of_surface(node.read(cx).surface_id));
+            .and_then(|tag| {
+                store
+                    .read(cx)
+                    .tree
+                    .borrow()
+                    .nodes
+                    .get(&tag)
+                    .map(|node| node.surface_id)
+            })
+            .and_then(crate::store::window_of_surface);
         if window.is_some() {
             state.tree.set_window(window);
         }
@@ -234,10 +242,14 @@ pub(crate) fn apply_ops(cx: &mut App, root: u32, payload: &str) {
         );
         state.tag.get()
     });
-    if let Some(node) = tag.and_then(|tag| store.read(cx).nodes.get(&tag).cloned()) {
-        node.update(cx, |_, cx| cx.notify());
-        if let Some(window) = crate::store::window_of_surface(node.read(cx).surface_id) {
-            draw_settling_now(window, cx);
+    if let Some(tag) = tag {
+        let tree = store.read(cx).tree.clone();
+        let surface_id = tree.borrow().nodes.get(&tag).map(|node| node.surface_id);
+        if let Some(surface_id) = surface_id {
+            crate::node_tree::notify_tag(&tree, tag, cx);
+            if let Some(window) = crate::store::window_of_surface(surface_id) {
+                draw_settling_now(window, cx);
+            }
         }
     }
 }
@@ -332,29 +344,29 @@ fn new_state(root: u32, cx: &App) -> RootState {
 /// Drops the trees whose node is gone, which is what a reload or an unmount that
 /// never sent `destroy` leaves behind. `keep` is the tree being applied to.
 fn drop_stale_trees(cx: &App, keep: u32) {
-    let Some(store) = crate::store::store_from(cx) else {
+    let Some(tree_rc) = crate::store::tree_from(cx) else {
         return;
     };
-    let store = store.read(cx);
+    let tree = tree_rc.borrow();
     TREES.with(|trees| {
         trees.borrow_mut().retain(|root, state| {
             *root == keep
                 || state
                     .tag
                     .get()
-                    .is_none_or(|tag| store.nodes.contains_key(&tag))
+                    .is_none_or(|tag| tree.nodes.contains_key(&tag))
         });
     });
 }
 
 fn collect_slot_hosts(root: u32, cx: &App) {
-    let Some(store) = crate::store::store_from(cx) else {
+    let Some(tree_rc) = crate::store::tree_from(cx) else {
         return;
     };
-    let store = store.read(cx);
+    let tree = tree_rc.borrow();
     let hosts = crate::builtins::native_slot::hosts_of(root)
         .into_iter()
-        .filter_map(|(slot, tag)| Some((slot, store.nodes.get(&tag)?.clone())))
+        .filter_map(|(slot, tag)| Some((slot, tree.boundaries.get(&tag)?.clone())))
         .collect::<HashMap<_, _>>();
     SLOT_HOSTS.with(|slots| *slots.borrow_mut() = hosts);
 }
@@ -369,19 +381,19 @@ pub(crate) fn current_root() -> u32 {
 /// it renders, such as the size of an item.
 pub(crate) fn notify_root_later(root: u32, window: &mut Window, cx: &mut App) {
     window.defer(cx, move |_, cx| {
-        let Some(store) = crate::store::store_from(cx) else {
+        let Some(tree_rc) = crate::store::tree_from(cx) else {
             return;
         };
         let tag = TREES.with(|trees| trees.borrow().get(&root).and_then(|state| state.tag.get()));
-        if let Some(node) = tag.and_then(|tag| store.read(cx).nodes.get(&tag).cloned()) {
-            node.update(cx, |_, cx| cx.notify());
+        if let Some(tag) = tag {
+            crate::node_tree::notify_tag(&tree_rc, tag, cx);
         }
     });
 }
 
 /// The node holding the React Native children of slot `slot` in the tree being
 /// rendered.
-pub(crate) fn slot_host(slot: i64) -> Option<gpui::Entity<crate::node_view::RNNodeView>> {
+pub(crate) fn slot_host(slot: i64) -> Option<gpui::Entity<crate::boundary_view::RNBoundaryView>> {
     SLOT_HOSTS.with(|slots| slots.borrow().get(&slot).cloned())
 }
 

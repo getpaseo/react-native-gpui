@@ -4,10 +4,10 @@
 //! roles act on the focused RN text input: `OsAction::Copy` needs an
 //! `NSTextView` first responder, which GPUI-drawn inputs are not.
 
+use crate::boundary_view::RNBoundaryView;
 use crate::desktop::errors::{DesktopError, DesktopResult};
 use crate::desktop::menu_model::{self, MenuItemDef, MenuModel, MenuNode, MenuRole, SubmenuDef};
 use crate::desktop::windows::DesktopWindowsGlobal;
-use crate::node_view::RNNodeView;
 use crate::store::store_from;
 use gpui::{Action, App, Entity, KeyBinding, Menu, MenuItem, SharedString, SystemMenuType};
 use serde_json::{json, Value};
@@ -1337,27 +1337,33 @@ fn active_window_key(cx: &App) -> Option<u32> {
 
 /// Must not be called from inside a window update: a nested `update_window`
 /// fails.
-fn focused_text_input(cx: &mut App, window: gpui::AnyWindowHandle) -> Option<Entity<RNNodeView>> {
+fn focused_text_input(
+    cx: &mut App,
+    window: gpui::AnyWindowHandle,
+) -> Option<(i32, Entity<RNBoundaryView>)> {
     let debug = std::env::var_os("RN_GPUI_DEBUG_DESKTOP").is_some();
     let result = window.update(cx, |_root, window, cx| {
         let focused = window.focused(cx)?;
         let store = store_from(cx)?;
-        let node = {
+        let found = {
             let store = store.read(cx);
-            store
-                .nodes
-                .values()
-                .find(|node| node.read(cx).nearest_focus_handle(cx).as_ref() == Some(&focused))
-                .cloned()
+            let tree = store.tree.borrow();
+            let tag = tree.nodes.iter().find_map(|(&tag, node)| {
+                (node.component == "TextInput"
+                    && tree.nearest_focus_handle(tag).as_ref() == Some(&focused))
+                .then_some(tag)
+            })?;
+            let boundary = tree.boundaries.get(&tag)?.clone();
+            Some((tag, boundary))
         };
         if debug {
             log::info!(
                 "[desktop][menu] focused node found={} (store nodes={})",
-                node.is_some(),
-                store.read(cx).nodes.len()
+                found.is_some(),
+                store.read(cx).tree.borrow().nodes.len()
             );
         }
-        node
+        found
     });
     if let Err(error) = &result {
         if debug {
@@ -1431,9 +1437,7 @@ pub(crate) fn perform_edit(cx: &mut App, kind: &str, handle: Option<gpui::AnyWin
         let Some(window) = handle.or_else(|| cx.active_window()) else {
             return;
         };
-        let focused =
-            focused_text_input(cx, window).filter(|node| node.read(cx).component == "TextInput");
-        let Some(node) = focused else {
+        let Some((tag, boundary)) = focused_text_input(cx, window) else {
             // Whatever holds the text selection takes the command when no input
             // is focused.
             if crate::extensions::input::EditCommand::from_kind(&kind)
@@ -1447,30 +1451,32 @@ pub(crate) fn perform_edit(cx: &mut App, kind: &str, handle: Option<gpui::AnyWin
             return;
         };
         let _ = window.update(cx, move |_root, window, cx| {
-            node.update(cx, |node, cx| match kind.as_str() {
+            let tree = boundary.read(cx).tree.clone();
+            match kind.as_str() {
                 "copy" => {
-                    crate::builtins::textinput::input::copy_selection(node, cx);
+                    crate::builtins::textinput::input::copy_selection_by_tag(&tree, tag, cx);
                 }
                 "cut" => {
-                    crate::builtins::textinput::input::cut_selection(node, window, cx);
+                    crate::builtins::textinput::input::cut_selection_by_tag(&tree, tag, window, cx);
                 }
                 "paste" | "pasteWithoutFormatting" => {
-                    crate::builtins::textinput::input::paste_clipboard(node, window, cx);
+                    crate::builtins::textinput::input::paste_clipboard_by_tag(
+                        &tree, tag, window, cx,
+                    );
                 }
                 "selectAll" => {
-                    crate::builtins::textinput::input::select_all(node, window, cx);
+                    crate::builtins::textinput::input::select_all_by_tag(&tree, tag, window, cx);
                 }
-                // TODO: undo/redo need an edit history in the GPUI text input. The
-                // item is present so an app can handle the press itself.
                 _ => {}
-            });
+            }
             if debug {
-                let node = node.read(cx);
-                log::info!(
-                    "[desktop][menu] edit {kind} on {} selection={:?}",
-                    node.component,
-                    node.input().selection
-                );
+                if let Some(node) = tree.borrow().nodes.get(&tag) {
+                    log::info!(
+                        "[desktop][menu] edit {kind} on {} selection={:?}",
+                        node.component,
+                        node.input().selection
+                    );
+                }
             }
         });
     });
