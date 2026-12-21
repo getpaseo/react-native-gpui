@@ -89,74 +89,93 @@ impl NativeGpuiShareSpec for ShareModule {
             };
             #[cfg(target_os = "macos")]
             {
-                use gpui::AppContext as _;
-                let mut finish = Some(finish);
                 let window = cx
                     .try_global::<crate::store::StoreGlobal>()
                     .map(|store| store.0.clone())
                     .map(|store| store.read(cx).window);
                 let anchor = anchor_tag.and_then(|tag| anchor_rect(cx, tag));
-                let shown = window.and_then(|window| {
-                    cx.update_window(window, |_root, window, _cx| {
-                        mac::present(
-                            window,
-                            message.clone(),
-                            url.clone(),
-                            anchor,
-                            Box::new({
-                                let finish = finish.take().expect("finish taken once");
-                                move |activity: Option<String>| finish(activity.map(Some))
-                            }),
-                        );
-                    })
-                    .ok()
-                });
-                if shown.is_none() {
-                    if let Some(finish) = finish {
+                let Some(window) = window else {
+                    finish(None);
+                    return;
+                };
+                // Present outside `AppCell` and `Window` borrows so AppKit menu
+                // tracking or synchronous window delegate callbacks cannot
+                // re-entrantly borrow GPUI.
+                cx.spawn(async move |cx| {
+                    let native = window
+                        .update(cx, |_root, window, _cx| {
+                            crate::desktop::platform_window::RetainedNsWindow::from_window(window)
+                                .ok()
+                        })
+                        .ok()
+                        .flatten();
+                    let Some(native) = native else {
                         finish(None);
-                    }
-                }
+                        return;
+                    };
+                    mac::present(
+                        native,
+                        message,
+                        url,
+                        anchor,
+                        Box::new(move |activity: Option<String>| finish(activity.map(Some))),
+                    );
+                })
+                .detach();
             }
             #[cfg(target_os = "windows")]
             {
-                use gpui::AppContext as _;
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
                 let _ = anchor_tag;
-                let finish = std::sync::Arc::new(finish);
                 let window = cx
                     .try_global::<crate::store::StoreGlobal>()
                     .map(|store| store.0.clone())
                     .map(|store| store.read(cx).window);
-                let hwnd = window
-                    .and_then(|window| {
-                        cx.update_window(window, |_root, window, _cx| {
+                let Some(window) = window else {
+                    finish(None);
+                    return;
+                };
+                // Present outside `AppCell` and `Window` borrows so WinRT STA
+                // message pumping during `ShowShareUIForWindow` cannot
+                // re-entrantly borrow GPUI.
+                cx.spawn(async move |cx| {
+                    let hwnd = window
+                        .update(cx, |_root, window, _cx| {
                             match HasWindowHandle::window_handle(window)
                                 .map(|handle| handle.as_raw())
                             {
-                                Ok(RawWindowHandle::Win32(handle)) => Some(handle.hwnd.get()),
+                                Ok(RawWindowHandle::Win32(handle)) => {
+                                    let hwnd = handle.hwnd.get();
+                                    // SAFETY: `IsWindow` validates any HWND value on the window's thread.
+                                    (unsafe { IsWindow(hwnd as HWND) } != 0).then_some(hwnd)
+                                }
                                 _ => None,
                             }
                         })
                         .ok()
-                    })
-                    .flatten();
-                // Like Android's chooser, the share is reported as soon as Windows
-                // asks for the content; the UI gives no sign that it was dismissed.
-                let shown = hwnd.is_some_and(|hwnd| {
-                    let requested = finish.clone();
-                    win::present(
-                        hwnd,
-                        subject.as_deref().unwrap_or("Share"),
-                        message.as_deref(),
-                        url.as_deref(),
-                        move || requested(Some(None)),
-                    )
-                    .map_err(|error| log::warn!("share UI unavailable: {error}"))
-                    .is_ok()
-                });
-                if !shown {
-                    finish(None);
-                }
+                        .flatten();
+                    // Like Android's chooser, the share is reported as soon as Windows
+                    // asks for the content; the UI gives no sign that it was dismissed.
+                    let finish = std::sync::Arc::new(finish);
+                    let shown = hwnd.is_some_and(|hwnd| {
+                        let requested = finish.clone();
+                        win::present(
+                            hwnd,
+                            subject.as_deref().unwrap_or("Share"),
+                            message.as_deref(),
+                            url.as_deref(),
+                            move || requested(Some(None)),
+                        )
+                        .map_err(|error| log::warn!("share UI unavailable: {error}"))
+                        .is_ok()
+                    });
+                    if !shown {
+                        finish(None);
+                    }
+                })
+                .detach();
             }
             #[cfg(target_os = "linux")]
             {

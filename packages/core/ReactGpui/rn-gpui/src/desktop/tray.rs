@@ -495,7 +495,7 @@ pub fn hide_popover(cx: &mut App) {
 pub fn show_menu(cx: &mut App, menu: MenuModel, rect: TrayRect) {
     let request = crate::desktop::context_menu::ContextMenuRequest {
         window: match crate::desktop::context_menu::target_window(cx) {
-            Ok((window, _)) => window,
+            Ok(window) => window,
             Err(error) => {
                 log::warn!("[desktop][tray] {error}");
                 return;
@@ -504,9 +504,6 @@ pub fn show_menu(cx: &mut App, menu: MenuModel, rect: TrayRect) {
         x: rect.x,
         y: rect.y + rect.height,
         model: menu,
-        native_view: crate::desktop::context_menu::target_window(cx)
-            .map(|(_, view)| view)
-            .unwrap_or(0),
     };
     let responder = crate::desktop::context_menu::Responder::callback(Box::new(|selection| {
         if let Some(id) = selection {
