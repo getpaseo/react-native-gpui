@@ -307,6 +307,7 @@ impl EntityInputHandler for RNBoundaryView {
 struct PreparedNode {
     tag: i32,
     is_boundary_root: bool,
+    is_portal: bool,
     accessibility_active: bool,
     component: gpui::SharedString,
     frame: RectF,
@@ -497,6 +498,7 @@ fn prepare_node_render(
     }
 
     let (
+        is_portal,
         frame,
         scale_x,
         scale_y,
@@ -516,16 +518,18 @@ fn prepare_node_render(
         let Some(node) = tree_ref.nodes.get(&tag) else {
             return NodePrepare::Done(div().size_0().into_any_element());
         };
+        let is_portal = tree_ref.portal_tags.contains(&tag);
         let frame = node.own_layout_frame(cx);
         let (scale_x, scale_y) = node.cumulative_scale();
         let (parent_scale_x, parent_scale_y) = node.inherited.parent_scale;
         let (_, _, translate_x, translate_y) = node.local_transform();
-        let base_left = if is_boundary_root {
+        let placed_by_parent_cache = is_boundary_root && !is_portal;
+        let base_left = if placed_by_parent_cache {
             0.0
         } else {
             parent_scale_x * (frame.x + translate_x)
         };
-        let base_top = if is_boundary_root {
+        let base_top = if placed_by_parent_cache {
             0.0
         } else {
             parent_scale_y * (frame.y + translate_y)
@@ -542,6 +546,7 @@ fn prepare_node_render(
         let transition_started_at = transition.map(|(_, started_at)| started_at);
         let transition_progress = transition.map(|(t, started_at)| t.progress_now(started_at));
         (
+            is_portal,
             frame,
             scale_x,
             scale_y,
@@ -582,7 +587,7 @@ fn prepare_node_render(
     if transition_progress.is_some_and(|progress| progress < 1.0) {
         let tree_next = tree.clone();
         window.on_next_frame(move |_, cx| {
-            if is_boundary_root {
+            if is_boundary_root && !is_portal {
                 notify_boundary_and_parent(&tree_next, tag, cx);
             } else {
                 notify_tag(&tree_next, tag, cx);
@@ -634,15 +639,9 @@ fn prepare_node_render(
                     style.size.height = Some(px(frame.h * scale_y).into());
                     style
                 };
-                return NodePrepare::Done(if accessibility_active {
-                    let mut placed = div().id(tag);
-                    *placed.style() = style_ref;
-                    placed.child(painted).into_any_element()
-                } else {
-                    let mut placed = div();
-                    *placed.style() = style_ref;
-                    placed.child(painted).into_any_element()
-                });
+                let mut placed = div().id(tag);
+                *placed.style() = style_ref;
+                return NodePrepare::Done(placed.child(painted).into_any_element());
             }
         }
     }
@@ -701,6 +700,7 @@ fn prepare_node_render(
     NodePrepare::Recurse(Box::new(PreparedNode {
         tag,
         is_boundary_root,
+        is_portal,
         accessibility_active,
         component,
         frame,
@@ -737,6 +737,7 @@ fn finish_node_render(
     let PreparedNode {
         tag,
         is_boundary_root,
+        is_portal,
         accessibility_active,
         component,
         frame,
@@ -1036,6 +1037,7 @@ fn finish_node_render(
         cursor_style,
         gpui_transform,
         filter_json,
+        needs_focus_notify,
     ) = {
         let mut tree_mut = tree.borrow_mut();
         let Some(node) = tree_mut.nodes.get_mut(&tag) else {
@@ -1068,7 +1070,7 @@ fn finish_node_render(
         let mut transition_offset_x = 0.0;
         if let (Some((t, _)), Some(progress)) = (transition, transition_progress) {
             let pose = t.pose_at(progress);
-            if !is_boundary_root {
+            if !is_boundary_root || is_portal {
                 transition_offset_x = pose.offset_x * frame.w;
             }
             style_ref.opacity = Some(style_ref.opacity.unwrap_or(1.0) * pose.opacity);
@@ -1166,7 +1168,6 @@ fn finish_node_render(
                 );
             }
         }
-        let _ = needs_focus_notify;
         (
             blend,
             isolated,
@@ -1180,9 +1181,13 @@ fn finish_node_render(
             cursor_style,
             gpui_transform,
             filter_json,
+            needs_focus_notify,
         )
     };
     let _ = os_owns_press;
+    if needs_focus_notify {
+        cx.defer(crate::interaction::refresh_text_colors);
+    }
 
     // Wire direct pointer listeners on `ScrollView` / window-control nodes, or
     // defer to `PointerArea<i32>` wrapper for ordinary nodes.
@@ -1335,13 +1340,16 @@ fn finish_node_render(
             if scroll.indicator {
                 let horizontal = scroll.horizontal;
                 let needs_new = existing_indicator.is_none() || existing_horizontal != horizontal;
-                let config_key = (
-                    bar_spec.clone(),
+                let config_key = crate::node_view::IndicatorConfigKey {
+                    bar_spec: bar_spec.clone(),
                     bar_tag,
-                    scroll.content_size,
-                    (frame.w, frame.h),
-                    (scale_x, scale_y),
-                );
+                    content_size: scroll.content_size,
+                    viewport_size: (frame.w, frame.h),
+                    scale: (scale_x, scale_y),
+                    event: scroll.event.clone(),
+                    event_throttle_bits: scroll.event_throttle_ms.to_bits(),
+                    snap: scroll.snap.clone(),
+                };
                 let needs_update = needs_new || existing_config_key.as_ref() != Some(&config_key);
                 let indicator = if needs_new {
                     let created = cx.new(|_| {
@@ -1496,27 +1504,29 @@ fn finish_node_render(
                 .is_some_and(|n| n.input().multiline);
             let tree_ti = tree.clone();
             if multiline {
-                element = element.on_scroll(move |event: &gpui::ScrollEvent, _window, cx| {
+                element = element.on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
                     let delta = match &event.delta {
                         gpui::ScrollDelta::Pixels(delta) => f32::from(delta.y),
                         gpui::ScrollDelta::Lines(lines) => lines.y * 40.0,
                     };
-                    let (moved, payload, host) = {
+                    let (moved, payload, host, frame_hook) = {
                         let mut tree = tree_ti.borrow_mut();
                         let host = tree.host.clone();
+                        let frame_hook = tree.frame_hook.clone();
                         if let Some(node) = tree.nodes.get_mut(&tag) {
                             let before = node.input().scroll_y;
                             let payload = crate::builtins::textinput::input::scroll_input_to_node(
                                 node,
                                 before - delta,
                             );
-                            (node.input().scroll_y != before, payload, host)
+                            (node.input().scroll_y != before, payload, host, frame_hook)
                         } else {
-                            (false, None, host)
+                            (false, None, host, frame_hook)
                         }
                     };
                     if let Some(payload) = payload {
                         host.dispatch_event(tag, "topScroll", &payload);
+                        frame_hook.arm(window);
                     }
                     if moved {
                         notify_tag(&tree_ti, tag, cx);

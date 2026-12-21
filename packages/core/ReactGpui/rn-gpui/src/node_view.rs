@@ -1152,6 +1152,12 @@ impl RNNode {
             .is_some_and(|styles| styles.sets_color())
     }
 
+    pub(crate) fn has_state_transform(&self) -> bool {
+        self.state_styles
+            .as_ref()
+            .is_some_and(|styles| styles.sets_transform())
+    }
+
     pub(crate) fn set_state_text_color(
         &mut self,
         own: Option<u32>,
@@ -1589,7 +1595,10 @@ impl RNNode {
         }
     }
 
-    pub fn update_from_op(&mut self, op: &MountOp, app: Option<&mut gpui::App>) {
+    pub(crate) fn update_from_op_without_host(
+        &mut self,
+        op: &MountOp,
+    ) -> Option<PendingHostUpdate> {
         let extension_props = crate::extensions::parse_extension_props(&op.extension_props_json);
         let previous_size = (self.frame.w, self.frame.h);
         self.frame =
@@ -1658,26 +1667,110 @@ impl RNNode {
                 previous.horizontal = next.horizontal;
                 previous.enabled = next.enabled;
                 previous.indicator = next.indicator;
+                previous.event = next.event;
                 previous.snap = next.snap;
+                previous.deceleration = next.deceleration;
+                previous.event_throttle_ms = next.event_throttle_ms;
             } else {
                 self.scroll = Some(Box::new(next));
             }
             self.parts_mut().handle_stale = true;
         }
-        if self.host_component.is_none() && op.host_emitter_handle != 0 {
-            let (component, container, mask_children) =
-                Self::create_host_component(op, &self.host_reports, self.surface_id, app);
-            self.host_component = component;
-            self.host_container = container;
-            self.mask_children = mask_children;
-        } else {
-            self.update_host_component(op, app);
-        }
+        let pending_host = self.prepare_host_update(op);
         if op.props_changed {
             self.extension_props = shared_extension_props(extension_props);
             self.extension_props_hash = json_hash(&op.extension_props_json);
         }
         self.apply_switch_state();
+        pending_host
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_from_op(&mut self, op: &MountOp, app: Option<&mut gpui::App>) {
+        if let Some(pending) = self.update_from_op_without_host(op) {
+            let result = Self::run_pending_host_update(pending, op, app);
+            self.finish_host_update(result);
+        }
+    }
+
+    fn prepare_host_update(&mut self, op: &MountOp) -> Option<PendingHostUpdate> {
+        if self.host_component.is_none() && op.host_emitter_handle != 0 {
+            Some(PendingHostUpdate::Create {
+                host_reports: self.host_reports.clone(),
+                surface_id: self.surface_id,
+            })
+        } else if op.host_props_handle != 0 && self.host_component.is_some() {
+            let component = self.host_component.take()?;
+            Some(PendingHostUpdate::Update {
+                component,
+                native_surface: self.native_surface.clone(),
+                host_context: self.host_context(),
+                view_context: self.host_context(),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn run_pending_host_update(
+        pending: PendingHostUpdate,
+        op: &MountOp,
+        mut app: Option<&mut gpui::App>,
+    ) -> HostUpdateResult {
+        match pending {
+            PendingHostUpdate::Create {
+                host_reports,
+                surface_id,
+            } => {
+                let (component, container, mask_children) =
+                    Self::create_host_component(op, &host_reports, surface_id, app);
+                HostUpdateResult::Created {
+                    component,
+                    container,
+                    mask_children,
+                }
+            }
+            PendingHostUpdate::Update {
+                mut component,
+                native_surface,
+                host_context,
+                view_context,
+            } => {
+                // SAFETY: an `Update` op's props handle is owned by this call.
+                let props =
+                    unsafe { crate::host_component::PropsHandle::from_raw(op.host_props_handle) };
+                let mut changed = Vec::with_capacity(1 + op.host_changed_more.len());
+                changed.push(op.host_changed);
+                changed.extend_from_slice(&op.host_changed_more);
+                crate::counters::bump(crate::counters::Counter::HostUpdateCalls);
+                {
+                    let (cx, _scope) = host_context.enter_with(app.as_deref_mut());
+                    component.update(props, &changed, cx);
+                }
+                if let Some(surface) = &native_surface {
+                    let (cx, _scope) = view_context.enter_with(app);
+                    component.update_view(surface.view(), &changed, cx);
+                }
+                HostUpdateResult::Updated(component)
+            }
+        }
+    }
+
+    pub(crate) fn finish_host_update(&mut self, result: HostUpdateResult) {
+        match result {
+            HostUpdateResult::Created {
+                component,
+                container,
+                mask_children,
+            } => {
+                self.host_component = component;
+                self.host_container = container;
+                self.mask_children = mask_children;
+            }
+            HostUpdateResult::Updated(component) => {
+                self.host_component = Some(component);
+            }
+        }
     }
 
     fn create_host_component(
@@ -1733,30 +1826,6 @@ impl RNNode {
         let emitter = (op.host_emitter_handle != 0)
             .then(|| crate::host_component::EmitterHandle::from_raw(op.host_emitter_handle));
         (props, emitter)
-    }
-
-    fn update_host_component(&mut self, op: &MountOp, mut app: Option<&mut gpui::App>) {
-        if op.host_props_handle == 0 {
-            return;
-        }
-        // SAFETY: an `Update` op's props handle is owned by this call.
-        let props = unsafe { crate::host_component::PropsHandle::from_raw(op.host_props_handle) };
-        let (cx, view_cx) = (self.host_context(), self.host_context());
-        let Some(component) = self.host_component.as_mut() else {
-            return;
-        };
-        let mut changed = Vec::with_capacity(1 + op.host_changed_more.len());
-        changed.push(op.host_changed);
-        changed.extend_from_slice(&op.host_changed_more);
-        crate::counters::bump(crate::counters::Counter::HostUpdateCalls);
-        {
-            let (cx, _scope) = cx.enter_with(app.as_deref_mut());
-            component.update(props, &changed, cx);
-        }
-        if let Some(surface) = &self.native_surface {
-            let (cx, _scope) = view_cx.enter_with(app);
-            component.update_view(surface.view(), &changed, cx);
-        }
     }
 
     pub(crate) fn set_parent(&mut self, parent: Option<i32>) {
@@ -3466,18 +3535,46 @@ struct GradientCache {
 
 const GRADIENT_RASTER_LIMIT: u32 = 512;
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct IndicatorConfigKey {
+    pub(crate) bar_spec: crate::scroll_indicator::ScrollbarSpec,
+    pub(crate) bar_tag: Option<i32>,
+    pub(crate) content_size: (f32, f32),
+    pub(crate) viewport_size: (f32, f32),
+    pub(crate) scale: (f32, f32),
+    pub(crate) event: Option<String>,
+    pub(crate) event_throttle_bits: u32,
+    pub(crate) snap: Option<crate::scroll_snap::SnapSpec>,
+}
+
+pub(crate) enum PendingHostUpdate {
+    Create {
+        host_reports: crate::store::HostReportQueue,
+        surface_id: i32,
+    },
+    Update {
+        component: Box<dyn crate::host_component::HostObject>,
+        native_surface: Option<Rc<crate::native_surface::NativeSurface>>,
+        host_context: crate::host_component::HostContext,
+        view_context: crate::host_component::HostContext,
+    },
+}
+
+pub(crate) enum HostUpdateResult {
+    Created {
+        component: Option<Box<dyn crate::host_component::HostObject>>,
+        container: bool,
+        mask_children: bool,
+    },
+    Updated(Box<dyn crate::host_component::HostObject>),
+}
+
 /// What a scroll view keeps besides its spec.
 pub(crate) struct ScrollParts {
     pub(crate) position: Rc<Cell<Point<f32>>>,
     pub(crate) indicator: Option<Entity<crate::scroll_indicator::ScrollIndicator>>,
     pub(crate) indicator_horizontal: bool,
-    pub(crate) indicator_config_key: Option<(
-        crate::scroll_indicator::ScrollbarSpec,
-        Option<i32>,
-        (f32, f32),
-        (f32, f32),
-        (f32, f32),
-    )>,
+    pub(crate) indicator_config_key: Option<IndicatorConfigKey>,
     pub(crate) programmatic: Rc<Cell<bool>>,
     pub(crate) scrollbar: crate::scroll_indicator::ScrollbarSpec,
     pub(crate) scrollbar_tag: Option<i32>,

@@ -153,8 +153,9 @@ fn update(kind: Kind, chain: &[i32], force: bool, cx: &mut App) {
         )
     });
     let dirty_tags: Vec<i32> = {
-        let tree = tree_rc.borrow();
-        tree.nodes
+        let mut tree = tree_rc.borrow_mut();
+        let dirty: Vec<i32> = tree
+            .nodes
             .values()
             .filter(|node| node.has_pointer_style(kind))
             .filter_map(|node| {
@@ -165,7 +166,17 @@ fn update(kind: Kind, chain: &[i32], force: bool, cx: &mut App) {
                 let is = STATE.with_borrow(|state| in_track(state.track(kind)));
                 (was != is).then_some(tag)
             })
-            .collect()
+            .collect();
+        for &tag in &dirty {
+            if tree
+                .nodes
+                .get(&tag)
+                .is_some_and(crate::node_view::RNNode::has_state_transform)
+            {
+                tree.recompute_subtree_bounds_for_tag(tag);
+            }
+        }
+        dirty
     };
     notify_tags(&tree_rc, dirty_tags, cx);
     refresh_text_colors(cx);

@@ -8,7 +8,7 @@ use crate::extensions::{
 use crate::mount_harness::{apply_ops, op, Mouse};
 use crate::store::{apply_animated_props, ViewStore, APP_SURFACE_ID};
 use gpui::{
-    point, px, size, AnyElement, App, AppContext as _, Entity, PlatformInput, ScrollDelta,
+    div, point, prelude::*, px, size, AnyElement, App, Entity, PlatformInput, ScrollDelta,
     ScrollEvent, TestAppContext, Window,
 };
 use rn_gpui_sys::ffi::{
@@ -1075,5 +1075,467 @@ fn boundary_resize_updates_cached_parent_placement(cx: &mut TestAppContext) {
     assert!(
         events.iter().any(|(tag, _, _)| *tag == 10),
         "child in newly expanded ScrollView width must be hit-testable, got {events:?}"
+    );
+}
+
+#[gpui::test]
+fn host_object_update_drops_node_tree_borrow_before_calling_host(cx: &mut TestAppContext) {
+    use crate::host_component::{
+        declare_host_component, register_component, EmitterHandle, HostArg, HostComponentOptions,
+        HostComponentSpec, HostContext, HostObject, PropsHandle, TEST_HANDLE,
+    };
+
+    static SAW_TREE_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    SAW_TREE_LEN.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    struct ReentrantHost;
+
+    impl HostObject for ReentrantHost {
+        fn update(&mut self, _props: PropsHandle, _changed: &[u64], mut cx: HostContext) {
+            // Must be able to borrow `NodeTree` without panicking on a held RefCell borrow!
+            if let Some(app) = cx.app() {
+                if let Some(tree) = crate::store::tree_from(app) {
+                    SAW_TREE_LEN.store(
+                        tree.borrow().nodes.len(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }
+            }
+        }
+
+        fn render(&mut self, _window: &mut Window, _cx: HostContext) -> AnyElement {
+            div().size_full().into_any_element()
+        }
+
+        fn render_overlay(&mut self, _window: &mut Window, _cx: HostContext) -> Option<AnyElement> {
+            None
+        }
+
+        fn command(&mut self, _index: u32, _args: &[HostArg], _cx: HostContext) {}
+    }
+
+    struct ReentrantSpec;
+    impl HostComponentSpec for ReentrantSpec {
+        const NAME: &'static str = "ReentrantHostProbe";
+        fn create(
+            _props: PropsHandle,
+            _emitter: EmitterHandle,
+            _cx: HostContext,
+        ) -> Box<dyn HostObject> {
+            Box::new(ReentrantHost)
+        }
+    }
+
+    const REENTRANT_INDEX: u32 = 975;
+    declare_host_component(
+        REENTRANT_INDEX,
+        "ReentrantHostProbe",
+        HostComponentOptions::default(),
+    );
+    register_component(ReentrantSpec);
+
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 300.0, 200.0], |_| {}),
+        make_node(
+            2,
+            1,
+            0,
+            "ReentrantHostProbe",
+            [0.0, 0.0, 100.0, 100.0],
+            |op| {
+                op.host_index = REENTRANT_INDEX as i32;
+                op.host_props_handle = TEST_HANDLE;
+                op.host_emitter_handle = TEST_HANDLE;
+            },
+        ),
+    ];
+    let store = mount_sized(cx, 300.0, 200.0, ops);
+
+    let mut update = op(MountKind::Update, 2, 1, "ReentrantHostProbe");
+    update.frame = RectF {
+        x: 0.0,
+        y: 0.0,
+        w: 120.0,
+        h: 100.0,
+    };
+    update.host_index = REENTRANT_INDEX as i32;
+    update.host_props_handle = TEST_HANDLE;
+    update.host_changed = 1;
+    update.props_changed = true;
+
+    cx.update(|cx| {
+        crate::store::apply_mount_batch(
+            &store,
+            MountBatch {
+                surface_id: APP_SURFACE_ID,
+                ops: vec![update],
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+
+    assert_eq!(
+        SAW_TREE_LEN.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "HostObject::update must run with NodeTree RefCell borrow dropped"
+    );
+}
+
+#[gpui::test]
+fn transition_flag_propagates_past_clipping_ancestor_on_recompute(cx: &mut TestAppContext) {
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 300.0, 200.0], |_| {}),
+        make_node(2, 1, 0, "ScrollView", [0.0, 0.0, 300.0, 200.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":300,"contentHeight":2000,"enabled":true}"#.into();
+        }),
+        make_node(3, 2, 0, "View", [0.0, 0.0, 300.0, 2000.0], |_| {}),
+        make_node(10, 3, 0, "View", [0.0, 600.0, 300.0, 200.0], |op| {
+            op.view.overflow_hidden = true;
+        }),
+        make_node(11, 10, 0, "View", [0.0, 0.0, 100.0, 100.0], |_| {}),
+    ];
+    let store = mount_sized(cx, 300.0, 200.0, ops);
+
+    // Activate a transition on tag 11 inside clipping container tag 10, then
+    // call `recompute_subtree_bounds_for_tag(11)` (same path `set_transition` uses).
+    cx.update(|cx| {
+        let tree = store.read(cx).tree.clone();
+        let mut tree_mut = tree.borrow_mut();
+        tree_mut.nodes.get_mut(&11).unwrap().transition = Some((
+            crate::extensions::Transition {
+                from: crate::extensions::Pose {
+                    offset_x: 1.0,
+                    opacity: 1.0,
+                },
+                to: crate::extensions::Pose {
+                    offset_x: 0.0,
+                    opacity: 1.0,
+                },
+                duration: std::time::Duration::from_millis(300),
+            },
+            std::time::Instant::now(),
+        ));
+        tree_mut.recompute_subtree_bounds_for_tag(11);
+    });
+
+    let (clip_flags, content_flags, scroll_flags) = cx.read_entity(&store, |s, _| {
+        let tree = s.tree.borrow();
+        (
+            tree.nodes[&10].subtree_flags,
+            tree.nodes[&3].subtree_flags,
+            tree.nodes[&2].subtree_flags,
+        )
+    });
+    assert!(
+        clip_flags.intersects(crate::node_tree::SubtreeFlags::HAS_TRANSITION),
+        "clipping container must receive HAS_TRANSITION"
+    );
+    assert!(
+        content_flags.intersects(crate::node_tree::SubtreeFlags::HAS_TRANSITION),
+        "ancestor above clipping container must receive HAS_TRANSITION"
+    );
+    assert!(
+        scroll_flags.intersects(crate::node_tree::SubtreeFlags::HAS_TRANSITION),
+        "enclosing ScrollView must receive HAS_TRANSITION"
+    );
+}
+
+#[gpui::test]
+fn focus_style_text_color_propagates_to_descendant_text(cx: &mut TestAppContext) {
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 300.0, 200.0], |_| {}),
+        make_node(10, 1, 0, "View", [0.0, 0.0, 200.0, 40.0], |op| {
+            op.view.focusable = true;
+            op.view.focus_style = r#"{"color":4294901760}"#.into();
+        }),
+        make_node(11, 10, 0, "Paragraph", [0.0, 0.0, 100.0, 20.0], |op| {
+            op.has_paragraph = true;
+            op.paragraph = ParagraphFlat {
+                fragments: vec![rn_gpui_sys::ffi::TextFragmentFlat {
+                    text: "Focus me".into(),
+                    font_size: 14.0,
+                    color: 0xff11_1111,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+        }),
+    ];
+    let store = mount_sized(cx, 300.0, 200.0, ops);
+    let window = cx.read_entity(&store, |s, _| s.window);
+    cx.update_window(window, |_, window, cx| {
+        window.activate_window();
+        let tree = store.read(cx).tree.clone();
+        let handle = tree.borrow().nodes[&10]
+            .focus_handle
+            .clone()
+            .expect("focus handle");
+        window.focus(&handle, cx);
+    })
+    .unwrap();
+    draw_frame(cx, &store);
+    draw_frame(cx, &store);
+
+    let focused_color =
+        cx.read_entity(&store, |s, _| s.tree.borrow().nodes[&11].state_text_color());
+    assert_eq!(
+        focused_color,
+        Some(0xffff_0000),
+        "focusStyle color must propagate to descendant Paragraph"
+    );
+
+    cx.update_window(window, |_, window, cx| window.blur(cx))
+        .unwrap();
+    draw_frame(cx, &store);
+    draw_frame(cx, &store);
+
+    let blurred_color =
+        cx.read_entity(&store, |s, _| s.tree.borrow().nodes[&11].state_text_color());
+    assert_eq!(
+        blurred_color, None,
+        "blurring must clear focusStyle color from descendant Paragraph"
+    );
+}
+
+#[gpui::test]
+fn portal_boundary_preserves_frame_origin_and_transition_offset(cx: &mut TestAppContext) {
+    struct BoundsCapture(Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>);
+
+    impl ComponentRenderer for BoundsCapture {
+        fn render(
+            &self,
+            _node: &ComponentNode,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Option<AnyElement> {
+            None
+        }
+
+        fn portal(&self, props: &serde_json::Value) -> Option<crate::extensions::Portal> {
+            Some(crate::extensions::Portal {
+                visible: props.get("visible").and_then(|v| v.as_bool()) == Some(true),
+                close_request_event: None,
+            })
+        }
+
+        fn content(
+            &self,
+            _node: &ComponentNode,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Option<AnyElement> {
+            let slot = self.0.clone();
+            Some(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        *slot.lock().unwrap() = Some(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full()
+                .into_any_element(),
+            )
+        }
+    }
+
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    register_component_renderer(
+        "PortalOffsetProbe",
+        Arc::new(BoundsCapture(captured.clone())),
+    );
+
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 500.0, 400.0], |_| {}),
+        make_node(
+            10,
+            1,
+            0,
+            "PortalOffsetProbe",
+            [0.0, 0.0, 200.0, 150.0],
+            |op| {
+                op.extension_props_json = r#"{"visible":true}"#.into();
+            },
+        ),
+    ];
+    let store = mount_sized(cx, 500.0, 400.0, ops);
+    // Give the portal both a non-zero frame origin (e.g. sheet/popover placement)
+    // and an active horizontal transition offset (offset_x = 0.5 * 200 = +100).
+    cx.update(|cx| {
+        let tree = store.read(cx).tree.clone();
+        {
+            let mut tree_mut = tree.borrow_mut();
+            let node = tree_mut.nodes.get_mut(&10).unwrap();
+            node.frame = RectF {
+                x: 120.0,
+                y: 80.0,
+                w: 200.0,
+                h: 150.0,
+            };
+            node.transition = Some((
+                crate::extensions::Transition {
+                    from: crate::extensions::Pose {
+                        offset_x: 0.5,
+                        opacity: 1.0,
+                    },
+                    to: crate::extensions::Pose {
+                        offset_x: 0.5,
+                        opacity: 1.0,
+                    },
+                    duration: std::time::Duration::from_secs(10),
+                },
+                std::time::Instant::now(),
+            ));
+        }
+        crate::node_tree::notify_tag(&tree, 10, cx);
+    });
+    draw_frame(cx, &store);
+
+    let bounds = captured
+        .lock()
+        .unwrap()
+        .expect("portal canvas must have been prepainted in OverlayHost");
+    assert!(
+        (f32::from(bounds.origin.x) - 220.0).abs() < 1.0
+            && (f32::from(bounds.origin.y) - 80.0).abs() < 1.0,
+        "portal boundary in OverlayHost must preserve (frame.x=120 + transition_offset_x=100 = 220, frame.y=80), got {:?}",
+        bounds.origin
+    );
+}
+
+#[gpui::test]
+fn animated_backface_hidden_flip_notifies_parent_boundary(cx: &mut TestAppContext) {
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
+        make_node(2, 1, 0, "ScrollView", [0.0, 0.0, 200.0, 200.0], |op| {
+            op.view.backface_hidden = true;
+            op.extension_props_json =
+                r#"{"contentWidth":200,"contentHeight":400,"enabled":true}"#.into();
+        }),
+        make_node(3, 2, 0, "View", [0.0, 0.0, 200.0, 400.0], |_| {}),
+    ];
+    let store = mount_sized(cx, 400.0, 300.0, ops);
+    let root_before = cx.read_entity(&store, |s, cx| s.root_render_count(APP_SURFACE_ID, cx));
+
+    // Rotate boundary tag 2 by 180° about Y so backface_hidden() flips false -> true.
+    let mut flip = AnimatedPropsFlat {
+        tag: 2,
+        has_transform: true,
+        transform: [
+            -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+        ..Default::default()
+    };
+    cx.update(|cx| crate::store::apply_animated_props(&store, &flip, cx));
+    draw_frame(cx, &store);
+
+    let root_after = cx.read_entity(&store, |s, cx| s.root_render_count(APP_SURFACE_ID, cx));
+    assert!(
+        root_after > root_before,
+        "flipping backface_hidden on a boundary via AnimatedProps must notify parent boundary"
+    );
+
+    // Flip back to 0° (visible) -> parent must also be notified again.
+    flip.transform = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let root_mid = root_after;
+    cx.update(|cx| crate::store::apply_animated_props(&store, &flip, cx));
+    draw_frame(cx, &store);
+    let root_back = cx.read_entity(&store, |s, cx| s.root_render_count(APP_SURFACE_ID, cx));
+    assert!(
+        root_back > root_mid,
+        "flipping backface_hidden back to visible must notify parent boundary"
+    );
+}
+
+#[gpui::test]
+fn state_style_transform_recomputes_subtree_bounds(cx: &mut TestAppContext) {
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 300.0, 200.0], |_| {}),
+        make_node(2, 1, 0, "ScrollView", [0.0, 0.0, 300.0, 200.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":300,"contentHeight":1000,"enabled":true}"#.into();
+        }),
+        make_node(3, 2, 0, "View", [0.0, 0.0, 300.0, 1000.0], |_| {}),
+        make_node(10, 3, 0, "View", [0.0, 100.0, 100.0, 40.0], |op| {
+            op.view.hover_style = r#"{"transform":[1,0,0,0,0,1,0,0,0,0,1,0,0,200,0,1]}"#.into();
+        }),
+    ];
+    let store = mount_sized(cx, 300.0, 200.0, ops);
+
+    let before = cx.read_entity(&store, |s, _| s.tree.borrow().nodes[&10].subtree_bounds);
+    cx.update(|cx| crate::interaction::set_hover(&[10, 3, 2, 1], cx));
+    let after = cx.read_entity(&store, |s, _| s.tree.borrow().nodes[&10].subtree_bounds);
+    assert!(
+        (after.y - (before.y + 200.0)).abs() < 1.0,
+        "hoverStyle transform must recompute subtree_bounds: before={before:?}, after={after:?}"
+    );
+    cx.update(|cx| crate::interaction::set_hover(&[], cx));
+}
+
+#[gpui::test]
+fn component_renderer_render_override_always_scopes_id_when_a11y_inactive(cx: &mut TestAppContext) {
+    struct StaticIdRenderer(Arc<std::sync::Mutex<Vec<(i32, bool)>>>);
+
+    impl ComponentRenderer for StaticIdRenderer {
+        fn render(
+            &self,
+            node: &ComponentNode,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Option<AnyElement> {
+            let tag = node.tag;
+            let log = self.0.clone();
+            Some(
+                div()
+                    .id("shared-static-renderer-id")
+                    .size_full()
+                    .on_hover(move |hovered, _, _| {
+                        log.lock().unwrap().push((tag, *hovered));
+                    })
+                    .into_any_element(),
+            )
+        }
+    }
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    register_component_renderer(
+        "StaticIdRenderProbe",
+        Arc::new(StaticIdRenderer(log.clone())),
+    );
+
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 300.0, 200.0], |_| {}),
+        make_node(
+            10,
+            1,
+            0,
+            "StaticIdRenderProbe",
+            [0.0, 0.0, 100.0, 100.0],
+            |_| {},
+        ),
+        make_node(
+            11,
+            1,
+            1,
+            "StaticIdRenderProbe",
+            [120.0, 0.0, 100.0, 100.0],
+            |_| {},
+        ),
+    ];
+    let store = mount_sized(cx, 300.0, 200.0, ops);
+    let mouse = Mouse::new(cx, &store);
+    mouse.hover_to(cx, 50.0, 50.0);
+    draw_frame(cx, &store);
+    // A second frame at the same point must NOT re-fire hover-in due to
+    // sibling GlobalElementId collision.
+    log.lock().unwrap().clear();
+    draw_frame(cx, &store);
+    let extra = log.lock().unwrap().clone();
+    assert!(
+        extra.is_empty(),
+        "sibling ComponentRenderer::render with static .id() must not collide when a11y is off, got {extra:?}"
     );
 }

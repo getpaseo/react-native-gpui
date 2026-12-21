@@ -72,79 +72,112 @@ impl FocusRegistry {
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
         let mut subscriptions = Vec::with_capacity(2);
-        subscriptions.push(cx.on_focus(handle, window, move |this, window, cx| {
-            this.focused_tag.set(Some(tag));
-            let focus_visible = window.last_input_was_keyboard();
-            let (select_on_focus, boundary_for_input, focus_handle, around) = {
-                let mut tree = this.tree.borrow_mut();
-                let select_on_focus = if let Some(node) = tree.nodes.get_mut(&tag) {
-                    node.focus_visible.set(focus_visible);
-                    if is_text_input && node.input().select_on_focus {
-                        node.input_mut().select_all_until =
-                            Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
-                        true
+        subscriptions.push(
+            cx.on_focus(handle, window, move |this, window, cx| {
+                this.focused_tag.set(Some(tag));
+                let focus_visible = window.last_input_was_keyboard();
+                let (
+                    select_on_focus,
+                    boundary_for_input,
+                    focus_handle,
+                    around,
+                    has_text_color_style,
+                ) = {
+                    let mut tree = this.tree.borrow_mut();
+                    let mut has_text_color_style = false;
+                    let select_on_focus = if let Some(node) = tree.nodes.get_mut(&tag) {
+                        node.focused.set(true);
+                        node.focus_visible.set(focus_visible);
+                        has_text_color_style = node.has_text_color_style();
+                        if is_text_input && node.input().select_on_focus {
+                            node.input_mut().select_all_until = Some(
+                                std::time::Instant::now() + std::time::Duration::from_millis(300),
+                            );
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
+                    };
+                    if tree
+                        .nodes
+                        .get(&tag)
+                        .is_some_and(crate::node_view::RNNode::has_state_transform)
+                    {
+                        tree.recompute_subtree_bounds_for_tag(tag);
                     }
-                } else {
-                    false
+                    let boundary = if is_text_input {
+                        tree.boundaries.get(&tag).cloned()
+                    } else {
+                        None
+                    };
+                    let focus_handle = tree
+                        .nodes
+                        .get(&tag)
+                        .and_then(|node| node.focus_handle.clone());
+                    let around = tree.focusable_ancestors(tag);
+                    (
+                        select_on_focus,
+                        boundary,
+                        focus_handle,
+                        around,
+                        has_text_color_style,
+                    )
                 };
-                let boundary = if is_text_input {
-                    tree.boundaries.get(&tag).cloned()
-                } else {
-                    None
-                };
-                let focus_handle = tree
-                    .nodes
-                    .get(&tag)
-                    .and_then(|node| node.focus_handle.clone());
-                let around = tree.focusable_ancestors(tag);
-                (select_on_focus, boundary, focus_handle, around)
-            };
 
-            if let Some(boundary) = boundary_for_input {
-                boundary.update(cx, |boundary, cx| boundary.start_caret_blink(cx));
-                if select_on_focus {
-                    let tree = this.tree.clone();
-                    let boundary_weak = boundary.downgrade();
-                    window.defer(cx, move |window, cx| {
-                        let changed = {
-                            let mut tree = tree.borrow_mut();
-                            tree.nodes.get_mut(&tag).is_some_and(|node| {
-                                crate::builtins::textinput::input::select_all_node(node, window, cx)
-                            })
-                        };
-                        if changed {
-                            let _ = boundary_weak.update(cx, |_, cx| cx.notify());
-                        }
-                    });
+                if let Some(boundary) = boundary_for_input {
+                    boundary.update(cx, |boundary, cx| boundary.start_caret_blink(cx));
+                    if select_on_focus {
+                        let tree = this.tree.clone();
+                        let boundary_weak = boundary.downgrade();
+                        window.defer(cx, move |window, cx| {
+                            let changed = {
+                                let mut tree = tree.borrow_mut();
+                                tree.nodes.get_mut(&tag).is_some_and(|node| {
+                                    crate::builtins::textinput::input::select_all_node(
+                                        node, window, cx,
+                                    )
+                                })
+                            };
+                            if changed {
+                                let _ = boundary_weak.update(cx, |_, cx| cx.notify());
+                            }
+                        });
+                    }
                 }
-            }
 
-            if let Some(handle) = focus_handle {
-                crate::focus_restore::note_focused(window, &handle, around, cx);
-            }
+                if let Some(handle) = focus_handle {
+                    crate::focus_restore::note_focused(window, &handle, around, cx);
+                }
 
-            notify_tag(&this.tree, tag, cx);
+                notify_tag(&this.tree, tag, cx);
+                if has_text_color_style {
+                    crate::interaction::refresh_text_colors(cx);
+                }
 
-            this.host.dispatch_event(
-                tag,
-                if is_text_input { "topFocus" } else { "focus" },
-                &serde_json::json!({
-                    "focusVisible": focus_visible,
-                }),
-            );
-            this.frame_hook.arm(window);
-        }));
+                this.host.dispatch_event(
+                    tag,
+                    if is_text_input { "topFocus" } else { "focus" },
+                    &serde_json::json!({
+                        "focusVisible": focus_visible,
+                    }),
+                );
+                this.frame_hook.arm(window);
+            }),
+        );
 
         subscriptions.push(cx.on_blur(handle, window, move |this, window, cx| {
             if this.focused_tag.get() == Some(tag) {
                 this.focused_tag.set(None);
             }
-            let (end_editing_payload, boundary_for_input) = {
+            let (end_editing_payload, boundary_for_input, has_text_color_style) = {
                 let mut tree = this.tree.borrow_mut();
+                let mut has_text_color_style = false;
                 let payload = if let Some(node) = tree.nodes.get_mut(&tag) {
+                    node.focused.set(false);
                     node.focus_visible.set(false);
+                    has_text_color_style = node.has_text_color_style();
                     if is_text_input {
                         Some((node.input().text.clone(), node.input().event_count))
                     } else {
@@ -153,12 +186,19 @@ impl FocusRegistry {
                 } else {
                     None
                 };
+                if tree
+                    .nodes
+                    .get(&tag)
+                    .is_some_and(crate::node_view::RNNode::has_state_transform)
+                {
+                    tree.recompute_subtree_bounds_for_tag(tag);
+                }
                 let boundary = if is_text_input {
                     tree.boundaries.get(&tag).cloned()
                 } else {
                     None
                 };
-                (payload, boundary)
+                (payload, boundary, has_text_color_style)
             };
 
             if let Some(boundary) = boundary_for_input {
@@ -168,6 +208,9 @@ impl FocusRegistry {
                 });
             } else {
                 notify_tag(&this.tree, tag, cx);
+            }
+            if has_text_color_style {
+                crate::interaction::refresh_text_colors(cx);
             }
 
             if let Some((text, event_count)) = end_editing_payload {
@@ -378,22 +421,23 @@ impl NodeTree {
     pub(crate) fn recompute_subtree_bounds_for_tag(&mut self, tag: i32) {
         let mut current = Some(tag);
         while let Some(t) = current {
-            let parent = self.recompute_single_node_subtree_bounds(t);
+            let Some((parent, flags_changed)) = self.recompute_single_node_subtree_bounds(t) else {
+                break;
+            };
             let Some(p) = parent else {
                 break;
             };
             // A clipping ancestor's own bounds already cap its children's
-            // visual extent, though we still check flags if needed; for
-            // `AnimatedProps` flags don't change, so stopping once a clipping
-            // parent is reached is exact.
-            if self.nodes.get(&p).is_some_and(clips_children) {
+            // visual extent, so stop at a clipping parent unless `subtree_flags`
+            // (e.g. `HAS_TRANSITION`) changed and must continue propagating up.
+            if !flags_changed && self.nodes.get(&p).is_some_and(clips_children) {
                 break;
             }
             current = Some(p);
         }
     }
 
-    fn recompute_single_node_subtree_bounds(&mut self, tag: i32) -> Option<i32> {
+    fn recompute_single_node_subtree_bounds(&mut self, tag: i32) -> Option<(Option<i32>, bool)> {
         let (parent, clips, children_snapshot, own_frame, own_flags, own_extent, transform) = {
             let node = self.nodes.get(&tag)?;
             let frame = node.own_layout_frame_cached();
@@ -454,11 +498,13 @@ impl NodeTree {
             final_bounds = transform_rect_aabb(final_bounds, matrix);
         }
 
+        let mut flags_changed = false;
         if let Some(node) = self.nodes.get_mut(&tag) {
+            flags_changed = node.subtree_flags != flags;
             node.subtree_bounds = final_bounds;
             node.subtree_flags = flags;
         }
-        parent
+        Some((parent, flags_changed))
     }
 
     pub(crate) fn focusable_ancestors(&self, tag: i32) -> Vec<i32> {

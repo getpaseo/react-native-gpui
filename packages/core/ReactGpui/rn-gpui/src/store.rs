@@ -991,7 +991,19 @@ impl ViewStore {
                             self.accessibility_modal_tags.insert(op.tag);
                         }
                     }
-                    if let Some(portal) = portal_spec {
+                    let portal_for_insert = {
+                        let tree = self.tree.borrow();
+                        tree.nodes.get(&op.tag).and_then(|node| {
+                            crate::extensions::component_portal(
+                                &node.component,
+                                &node.extension_props,
+                            )
+                        })
+                    };
+                    if let Some(portal) = portal_for_insert {
+                        if portal.visible {
+                            self.accessibility_modal_tags.insert(op.tag);
+                        }
                         {
                             let mut tree = self.tree.borrow_mut();
                             if let Some(child) = tree.nodes.get_mut(&op.tag) {
@@ -1209,6 +1221,23 @@ impl ViewStore {
                         unchanged,
                     )) = existing
                     {
+                        let pending_host = if !unchanged {
+                            let mut tree = self.tree.borrow_mut();
+                            let node = tree.nodes.get_mut(&op.tag).unwrap();
+                            node.update_from_op_without_host(op)
+                        } else {
+                            None
+                        };
+                        if let Some(pending) = pending_host {
+                            let result = crate::node_view::RNNode::run_pending_host_update(
+                                pending,
+                                op,
+                                Some(&mut **cx),
+                            );
+                            if let Some(node) = self.tree.borrow_mut().nodes.get_mut(&op.tag) {
+                                node.finish_host_update(result);
+                            }
+                        }
                         let (
                             new_frame,
                             new_display_none,
@@ -1223,7 +1252,6 @@ impl ViewStore {
                             let mut tree = self.tree.borrow_mut();
                             let node = tree.nodes.get_mut(&op.tag).unwrap();
                             if !unchanged {
-                                node.update_from_op(op, Some(&mut **cx));
                                 node.sync_effect_group();
                             }
                             let new_frame = node.frame;
@@ -1874,6 +1902,7 @@ pub(crate) fn apply_animated_props(
         }
         crate::counters::bump(crate::counters::Counter::AnimatedPropsApplied);
         let was_transparent = node.is_transparent();
+        let was_backface_hidden = node.backface_hidden();
         if props.has_opacity {
             node.set_animated_opacity(props.opacity);
         }
@@ -1889,11 +1918,15 @@ pub(crate) fn apply_animated_props(
             node.set_animated_transform(None);
         }
         let now_transparent = node.is_transparent();
+        let now_backface_hidden = node.backface_hidden();
         if props.has_transform || props.reset_transform {
             tree_mut.recompute_subtree_bounds_for_tag(props.tag);
         }
         let mut dirty = DirtyBoundaries::default();
         dirty.mark_tag(&tree_mut, props.tag);
+        if was_backface_hidden != now_backface_hidden {
+            dirty.mark_parent_of(&tree_mut, props.tag);
+        }
         if was_transparent != now_transparent {
             dirty.mark_descendant_boundaries(&tree_mut, props.tag);
         }
