@@ -388,6 +388,12 @@ pub(crate) fn slot_host(slot: i64) -> Option<gpui::Entity<crate::node_view::RNNo
 struct NativeRootRenderer;
 
 impl ComponentRenderer for NativeRootRenderer {
+    // The slots of its tree show nodes from elsewhere, which can arrive a
+    // commit after the tree.
+    fn draws_from_node_alone(&self) -> bool {
+        false
+    }
+
     fn render(
         &self,
         _node: &ComponentNode,

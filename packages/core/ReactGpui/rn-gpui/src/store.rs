@@ -1629,6 +1629,10 @@ pub(crate) fn apply_animated_props(
     let Some(node) = store.read(cx).nodes.get(&props.tag).cloned() else {
         return;
     };
+    // A driver ticks every frame, also while it holds a position.
+    if !node.read(cx).animated_props_differ(props) {
+        return;
+    }
     crate::counters::bump(crate::counters::Counter::AnimatedPropsApplied);
     node.update(cx, |node, cx| {
         if props.has_opacity {

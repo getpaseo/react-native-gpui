@@ -8,10 +8,6 @@ mod processed;
 struct ImageRenderer;
 
 impl ComponentRenderer for ImageRenderer {
-    fn draws_from_node_alone(&self) -> bool {
-        true
-    }
-
     fn content(
         &self,
         node: &ComponentNode,

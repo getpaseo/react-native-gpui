@@ -11,4 +11,4 @@ None. This page has no props of its own on desktop.
 
 ## Differences
 
-- The indicator is drawn in the style of each operating system: twelve fading spokes on macOS, a sweeping arc on Windows and Linux. A stopped indicator asks for no frames. The default color is the platform's secondary label color.
+- The indicator is drawn in the style of each operating system: twelve fading spokes on macOS, a sweeping arc on Windows and Linux. A stopped indicator, or one under a view with `opacity: 0`, asks for no frames. The default color is the platform's secondary label color.
