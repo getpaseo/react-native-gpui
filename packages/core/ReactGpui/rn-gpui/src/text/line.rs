@@ -115,11 +115,11 @@ impl ParagraphLine {
         }
     }
 
-    /// Roughly what the line costs to keep shaped, for the paragraph cache.
+    /// Approximate heap and inline bytes kept by this shaped line.
     pub(super) fn approx_bytes(&self) -> usize {
         match self {
-            Self::Wrapped(_) => 256,
-            Self::Flow(line) => 256 * line.piece_count(),
+            Self::Wrapped(line) => line.approx_bytes(),
+            Self::Flow(line) => line.approx_bytes(),
         }
     }
 
@@ -195,15 +195,40 @@ impl ParagraphLine {
     }
 }
 
+/// Approximate heap and inline bytes retained by a single GPUI `WrappedLine`.
+pub(super) fn wrapped_line_bytes(line: &WrappedLine, decoration_runs: usize) -> usize {
+    let layout = &line.unwrapped_layout;
+    let glyphs: usize = layout.runs.iter().map(|run| run.glyphs.len()).sum();
+    let wrap_heap = if line.wrap_boundaries.len() > 1 {
+        line.wrap_boundaries.len() * std::mem::size_of::<gpui::WrapBoundary>()
+    } else {
+        0
+    };
+    std::mem::size_of::<WrappedLine>()
+        + line.text.len()
+        + std::mem::size_of::<gpui::WrappedLineLayout>()
+        + std::mem::size_of::<gpui::LineLayout>()
+        + layout.runs.len() * std::mem::size_of::<gpui::ShapedRun>()
+        + glyphs * std::mem::size_of::<gpui::ShapedGlyph>()
+        + wrap_heap
+        + decoration_runs * std::mem::size_of::<gpui::DecorationRun>()
+}
+
 /// A hard line GPUI shaped and wrapped at one font size.
 pub(super) struct WrappedRows {
     pub line: WrappedLine,
     pub line_height: f32,
     /// The ascent and descent of the tallest font the line uses, unrounded.
     pub extent: (f32, f32),
+    pub decoration_runs: usize,
 }
 
 impl WrappedRows {
+    pub(super) fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_sub(std::mem::size_of::<WrappedLine>())
+            + wrapped_line_bytes(&self.line, self.decoration_runs)
+    }
+
     fn rows(&self) -> Vec<Row> {
         let line = &self.line;
         let lh = px(self.line_height);

@@ -2,6 +2,13 @@
 
 use crate::host::Host;
 
+fn on_memory_pressure(host: &Host) {
+    crate::text::trim_caches();
+    crate::builtins::image::clear_processed_cache();
+    crate::image_loader::clear_cache();
+    host.emit_memory_warning();
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::Host;
@@ -31,7 +38,7 @@ mod platform {
 
     extern "C" fn on_pressure(_context: *mut c_void) {
         if let Some(host) = HOST.lock().expect("memory pressure host poisoned").as_ref() {
-            host.emit_memory_warning();
+            super::on_memory_pressure(host);
         }
     }
 
@@ -96,7 +103,7 @@ mod platform {
                         return;
                     }
                     if descriptor.revents & libc::POLLPRI != 0 {
-                        host.emit_memory_warning();
+                        super::on_memory_pressure(&host);
                     }
                 }
             });
@@ -131,7 +138,7 @@ mod platform {
                     if result != WAIT_OBJECT_0 {
                         break;
                     }
-                    host.emit_memory_warning();
+                    super::on_memory_pressure(&host);
                     // The object stays signalled while memory is low.
                     std::thread::sleep(std::time::Duration::from_secs(30));
                 }

@@ -92,6 +92,7 @@ class GpuiHost {
   void emitDimensions() const;
   void set_app_state(rust::Str state);
   void emit_memory_warning() const;
+  void notify_engine_memory_pressure(bool critical) const;
   void set_window_top_inset(float top);
   void set_system_appearance(rust::Str appearance);
   void stop_surface(int32_t surfaceId);

@@ -34,4 +34,16 @@ void setForegroundTaskHook(
 // Returns true when the calling thread currently holds the V8 isolate lock.
 bool isV8LockedByCurrentThread(facebook::jsi::Runtime& runtime);
 
+// Hints V8 to compact and reclaim slack heap pages. Must be called safely on
+// the JS thread (acquires the V8 isolate lock internally).
+void notifyMemoryPressure(facebook::jsi::Runtime& runtime, bool critical);
+
+// Starts an idle watchdog that dispatches a moderate memory-pressure
+// notification via `dispatch` after `idleDelayMs` milliseconds of JS quiet
+// following activity.
+void enableIdleCompaction(
+    facebook::jsi::Runtime& runtime,
+    std::function<void(std::function<void()>)> dispatch,
+    int64_t idleDelayMs);
+
 } // namespace rngpui::v8engine

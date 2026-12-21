@@ -10,20 +10,23 @@ mod line;
 #[cfg(test)]
 mod shaping_tests;
 
-use cache::{LineShaper, Lru};
+use cache::{Lru, ShaperPool};
 use flow::{is_mixed, RunBox, Shaper};
 use gpui::{
     canvas, font, point, prelude::*, px, App, ContentMask, Font, FontStyle, FontWeight,
     SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle,
 };
-use line::{content_extent, font_extent, natural_line_height, ParagraphLine, WrappedRows};
+use line::{
+    content_extent, font_extent, natural_line_height, wrapped_line_bytes, ParagraphLine,
+    WrappedRows,
+};
 use rn_gpui_sys::ffi::{LineFlat, MeasureResult, ParagraphFlat, TextFragmentFlat};
 use std::{
     borrow::Cow,
-    collections::HashMap,
-    hash::Hash,
+    collections::{hash_map::DefaultHasher, HashMap},
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak},
 };
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -41,6 +44,44 @@ struct FragmentKey {
     text_transform: u8,
     font_variant: u32,
     background_color: u32,
+}
+
+impl FragmentKey {
+    fn matches(&self, fragment: &TextFragmentFlat) -> bool {
+        self.text == fragment.text
+            && self.font_family == fragment.font_family
+            && self.font_size == fragment.font_size.to_bits()
+            && self.font_weight == fragment.font_weight
+            && self.italic == fragment.italic
+            && self.color == fragment.color
+            && self.line_height == fragment.line_height.to_bits()
+            && self.letter_spacing == fragment.letter_spacing.to_bits()
+            && self.underline == fragment.underline
+            && self.strikethrough == fragment.strikethrough
+            && self.text_transform == fragment.text_transform
+            && self.font_variant == fragment.font_variant
+            && self.background_color == fragment.background_color
+    }
+
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.text.capacity() + self.font_family.capacity()
+    }
+}
+
+fn hash_fragment_flat(fragment: &TextFragmentFlat, state: &mut impl Hasher) {
+    fragment.text.hash(state);
+    fragment.font_family.hash(state);
+    fragment.font_size.to_bits().hash(state);
+    fragment.font_weight.hash(state);
+    fragment.italic.hash(state);
+    fragment.color.hash(state);
+    fragment.line_height.to_bits().hash(state);
+    fragment.letter_spacing.to_bits().hash(state);
+    fragment.underline.hash(state);
+    fragment.strikethrough.hash(state);
+    fragment.text_transform.hash(state);
+    fragment.font_variant.hash(state);
+    fragment.background_color.hash(state);
 }
 
 impl From<&TextFragmentFlat> for FragmentKey {
@@ -71,17 +112,36 @@ struct ContentKey {
 }
 
 impl ContentKey {
-    fn text_len(&self) -> usize {
-        self.fragments
-            .iter()
-            .map(|fragment| fragment.text.len())
-            .sum()
+    fn from_flat(paragraph: &ParagraphFlat) -> Self {
+        Self {
+            fragments: paragraph.fragments.iter().map(FragmentKey::from).collect(),
+            max_lines: paragraph.max_lines,
+        }
+    }
+
+    fn matches(&self, paragraph: &ParagraphFlat) -> bool {
+        self.max_lines == paragraph.max_lines
+            && self.fragments.len() == paragraph.fragments.len()
+            && self
+                .fragments
+                .iter()
+                .zip(&paragraph.fragments)
+                .all(|(key, fragment)| key.matches(fragment))
+    }
+
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .fragments
+                .iter()
+                .map(FragmentKey::approx_bytes)
+                .sum::<usize>()
     }
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ParagraphKey {
-    content: ContentKey,
+    content: Arc<ContentKey>,
     width: u32,
     text_align: u8,
     ellipsize: u8,
@@ -91,20 +151,90 @@ struct ParagraphKey {
 }
 
 impl ParagraphKey {
-    fn new(paragraph: &ParagraphFlat, width: f32) -> Self {
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.content.approx_bytes()
+    }
+}
+
+/// Borrowed lookup key so cache hits never clone fragment strings or allocate.
+struct ParagraphLookup<'a> {
+    paragraph: &'a ParagraphFlat,
+    content_hash: u64,
+    unclamped_hash: u64,
+    hash: u64,
+    width: u32,
+    text_align: u8,
+    ellipsize: u8,
+    fit: Option<u32>,
+    scale: u32,
+    empty_line: bool,
+}
+
+impl<'a> ParagraphLookup<'a> {
+    fn new(paragraph: &'a ParagraphFlat, width: f32) -> Self {
+        let width_bits = width.to_bits();
+        let text_align = resolve_alignment(paragraph.text_align);
+        let ellipsize = paragraph.ellipsize;
+        let fit = paragraph
+            .adjusts_to_fit
+            .then_some(paragraph.min_font_scale.to_bits());
+        let scale = device_scale().to_bits();
+        let empty_line = paragraph.measure_empty_line;
+
+        let mut unclamped_hasher = DefaultHasher::new();
+        paragraph.fragments.len().hash(&mut unclamped_hasher);
+        for fragment in &paragraph.fragments {
+            hash_fragment_flat(fragment, &mut unclamped_hasher);
+        }
+        let unclamped_hash = unclamped_hasher.finish();
+
+        let mut content_hasher = DefaultHasher::new();
+        unclamped_hash.hash(&mut content_hasher);
+        paragraph.max_lines.hash(&mut content_hasher);
+        let content_hash = content_hasher.finish();
+
+        let mut key_hasher = DefaultHasher::new();
+        content_hash.hash(&mut key_hasher);
+        width_bits.hash(&mut key_hasher);
+        text_align.hash(&mut key_hasher);
+        ellipsize.hash(&mut key_hasher);
+        fit.hash(&mut key_hasher);
+        scale.hash(&mut key_hasher);
+        empty_line.hash(&mut key_hasher);
+
         Self {
-            content: ContentKey {
-                fragments: paragraph.fragments.iter().map(FragmentKey::from).collect(),
-                max_lines: paragraph.max_lines,
-            },
-            width: width.to_bits(),
-            text_align: resolve_alignment(paragraph.text_align),
-            ellipsize: paragraph.ellipsize,
-            fit: paragraph
-                .adjusts_to_fit
-                .then_some(paragraph.min_font_scale.to_bits()),
-            scale: device_scale().to_bits(),
-            empty_line: paragraph.measure_empty_line,
+            paragraph,
+            content_hash,
+            unclamped_hash,
+            hash: key_hasher.finish(),
+            width: width_bits,
+            text_align,
+            ellipsize,
+            fit,
+            scale,
+            empty_line,
+        }
+    }
+
+    fn matches(&self, key: &ParagraphKey) -> bool {
+        key.width == self.width
+            && key.text_align == self.text_align
+            && key.ellipsize == self.ellipsize
+            && key.fit == self.fit
+            && key.scale == self.scale
+            && key.empty_line == self.empty_line
+            && key.content.matches(self.paragraph)
+    }
+
+    fn to_owned(&self, content: Arc<ContentKey>) -> ParagraphKey {
+        ParagraphKey {
+            content,
+            width: self.width,
+            text_align: self.text_align,
+            ellipsize: self.ellipsize,
+            fit: self.fit,
+            scale: self.scale,
+            empty_line: self.empty_line,
         }
     }
 }
@@ -117,12 +247,96 @@ struct ShapedParagraph {
     text_align: TextAlign,
 }
 
+impl ShapedParagraph {
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .lines
+                .iter()
+                .map(ParagraphLine::approx_bytes)
+                .sum::<usize>()
+    }
+}
+
+#[derive(Default)]
+struct ParagraphCache {
+    entries: Lru<ParagraphKey, Arc<ShapedParagraph>>,
+    /// Weak intern table so multiple cached widths of one paragraph share a
+    /// single `Arc<ContentKey>` without cloning fragment strings.
+    contents: HashMap<u64, Vec<Weak<ContentKey>>>,
+}
+
+impl ParagraphCache {
+    fn get(&self, lookup: &ParagraphLookup<'_>) -> Option<Arc<ShapedParagraph>> {
+        self.entries.get_by(lookup.hash, |key| lookup.matches(key))
+    }
+
+    fn insert(&mut self, lookup: &ParagraphLookup<'_>, shaped: Arc<ShapedParagraph>) {
+        let content = self.intern_content(lookup.content_hash, lookup.paragraph);
+        let key = lookup.to_owned(content);
+        let bytes = key.approx_bytes() + shaped.approx_bytes();
+        self.entries.insert(lookup.hash, key, shaped, bytes);
+        if self.contents.len() > cache::MAX_PARAGRAPH_ENTRIES {
+            self.prune_dead_contents();
+        }
+    }
+
+    fn intern_content(&mut self, hash: u64, paragraph: &ParagraphFlat) -> Arc<ContentKey> {
+        let bucket = self.contents.entry(hash).or_default();
+        let mut found = None;
+        bucket.retain(|weak| {
+            let Some(strong) = weak.upgrade() else {
+                return false;
+            };
+            if found.is_none() && strong.matches(paragraph) {
+                found = Some(strong);
+            }
+            true
+        });
+        if let Some(existing) = found {
+            return existing;
+        }
+        let created = Arc::new(ContentKey::from_flat(paragraph));
+        bucket.push(Arc::downgrade(&created));
+        created
+    }
+
+    fn prune_dead_contents(&mut self) {
+        self.contents.retain(|_, bucket| {
+            bucket.retain(|weak| weak.strong_count() > 0);
+            !bucket.is_empty()
+        });
+        self.contents.shrink_to_fit();
+    }
+
+    fn trim_to_budget(&mut self, max_bytes: usize) {
+        self.entries.trim_to_budget(max_bytes);
+        self.prune_dead_contents();
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.contents.clear();
+        self.contents.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.entries.bytes()
+    }
+}
+
 struct TextService {
     text_system: Arc<gpui::TextSystem>,
-    /// Shaped paragraphs, by the width they were shaped for.
-    paragraphs: RwLock<Lru<ParagraphKey, Arc<ShapedParagraph>>>,
-    /// The lines behind them, by their content alone.
-    shapers: Mutex<Lru<ContentKey, Arc<Mutex<LineShaper>>>>,
+    /// Shaped paragraphs, by content and layout width.
+    paragraphs: RwLock<ParagraphCache>,
+    /// Small shared pool of GPUI `WindowTextSystem`s for fast re-wrapping.
+    shapers: Mutex<ShaperPool>,
 }
 
 /// The box a text was measured into is rounded to the pixel grid, so it can be
@@ -720,12 +934,51 @@ fn base_font_and_size(paragraph: &ParagraphFlat) -> (Font, f32) {
     (base_font, font_size)
 }
 
+/// Counts merged decoration runs GPUI produces for `runs`.
+fn count_decoration_runs(runs: &[TextRun]) -> usize {
+    let mut count = 0usize;
+    let mut prev: Option<&TextRun> = None;
+    for run in runs.iter().filter(|run| run.len > 0) {
+        let same = prev.is_some_and(|last| {
+            last.color == run.color
+                && last.underline == run.underline
+                && last.strikethrough == run.strikethrough
+                && last.background_color == run.background_color
+        });
+        if !same {
+            count += 1;
+            prev = Some(run);
+        }
+    }
+    count.max(1)
+}
+
+fn hash_cut(text: &str, font_size: f32, runs: &[TextRun]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    font_size.to_bits().hash(&mut hasher);
+    runs.len().hash(&mut hasher);
+    for run in runs {
+        run.len.hash(&mut hasher);
+        run.font.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Trims cached shaped paragraphs and releases retained GPUI shaper arenas.
+pub(crate) fn trim_caches() {
+    if let Some(service) = TEXT_SERVICE.get() {
+        service.trim_to_budget(4 << 20);
+    }
+}
+
 impl TextService {
     fn new(text_system: Arc<gpui::TextSystem>) -> Self {
+        let shapers = ShaperPool::new(text_system.clone());
         Self {
             text_system,
             paragraphs: RwLock::default(),
-            shapers: Mutex::default(),
+            shapers: Mutex::new(shapers),
         }
     }
 
@@ -741,25 +994,54 @@ impl TextService {
             .clear();
     }
 
-    fn keep(&self, key: ParagraphKey, shaped: Arc<ShapedParagraph>) {
-        let lines: usize = shaped.lines.iter().map(ParagraphLine::approx_bytes).sum();
-        let bytes = key.content.text_len() * 48 + lines + 512;
+    /// Drops retained shaper arenas and trims the paragraph cache to `max_paragraph_bytes`.
+    fn trim_to_budget(&self, max_paragraph_bytes: usize) {
+        self.shapers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.paragraphs
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, shaped, bytes);
+            .trim_to_budget(max_paragraph_bytes);
     }
 
-    /// The shaper that holds the lines of `content`, made on first use.
-    fn shaper(&self, content: &ContentKey) -> Arc<Mutex<LineShaper>> {
-        let mut shapers = self.shapers.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(shaper) = shapers.get(content) {
-            return shaper;
-        }
-        let shaper = Arc::new(Mutex::new(LineShaper::new(self.text_system.clone())));
-        let bytes = content.text_len() * 96 + 4096;
-        shapers.insert(content.clone(), shaper.clone(), bytes);
-        shaper
+    #[cfg(test)]
+    fn paragraph_entries(&self) -> usize {
+        self.paragraphs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    #[cfg(test)]
+    fn shaper_count(&self) -> usize {
+        self.shapers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shaper_count()
+    }
+
+    #[cfg(test)]
+    fn total_cached_bytes(&self) -> usize {
+        let p = self
+            .paragraphs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bytes();
+        let s = self
+            .shapers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bytes();
+        p + s
+    }
+
+    fn keep(&self, lookup: &ParagraphLookup<'_>, shaped: Arc<ShapedParagraph>) {
+        self.paragraphs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(lookup, shaped);
     }
 
     /// The largest scale, down to the paragraph's minimum, at which the text
@@ -792,12 +1074,12 @@ impl TextService {
         } else {
             f32::MAX
         };
-        let key = ParagraphKey::new(paragraph, width);
+        let lookup = ParagraphLookup::new(paragraph, width);
         if let Some(shaped) = self
             .paragraphs
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
+            .get(&lookup)
         {
             return shaped;
         }
@@ -805,7 +1087,7 @@ impl TextService {
         if paragraph.adjusts_to_fit && paragraph.max_lines > 0 && width < f32::MAX {
             let fitted = self.fit_paragraph(paragraph, width);
             let shaped = self.shape(&fitted, width);
-            self.keep(key, shaped.clone());
+            self.keep(&lookup, shaped.clone());
             return shaped;
         }
 
@@ -815,36 +1097,44 @@ impl TextService {
             .iter()
             .map(|fragment| fragment.line_height)
             .find(|height| height.is_finite() && *height > 0.0);
-        let line_shaper = self.shaper(&key.content);
-        let mut line_shaper = line_shaper.lock().unwrap_or_else(PoisonError::into_inner);
-        line_shaper.start_layout();
-        let (lines, was_truncated) = if is_mixed(&boxes) {
-            let shaper = Shaper {
-                window_text: line_shaper.lines(),
-                fonts: &self.text_system,
-                inherited_line_height: explicit_line_height,
-            };
-            let (lines, was_truncated) = shaper.paragraph(
-                &text,
-                &runs,
-                &boxes,
-                (width < f32::MAX).then_some(width),
-                paragraph.max_lines.max(0) as usize,
-                paragraph.ellipsize != 3,
-            );
-            (
-                lines.into_iter().map(ParagraphLine::Flow).collect(),
-                was_truncated,
-            )
-        } else {
-            self.wrapped_lines(
-                paragraph,
-                &mut line_shaper,
-                text,
-                runs,
-                width,
-                explicit_line_height,
-            )
+        let (lines, was_truncated) = {
+            let mut pool = self.shapers.lock().unwrap_or_else(PoisonError::into_inner);
+            if is_mixed(&boxes) {
+                let (lines, was_truncated) =
+                    pool.with_unclamped(lookup.unclamped_hash, |window_text| {
+                        let shaper = Shaper {
+                            window_text,
+                            fonts: &self.text_system,
+                            inherited_line_height: explicit_line_height,
+                        };
+                        let (flow_lines, was_truncated) = shaper.paragraph(
+                            &text,
+                            &runs,
+                            &boxes,
+                            (width < f32::MAX).then_some(width),
+                            paragraph.max_lines.max(0) as usize,
+                            paragraph.ellipsize != 3,
+                        );
+                        let bytes: usize =
+                            flow_lines.iter().map(flow::FlowLine::approx_bytes).sum();
+                        let rows: usize = flow_lines.iter().map(flow::FlowLine::row_count).sum();
+                        ((flow_lines, was_truncated), bytes, rows)
+                    });
+                (
+                    lines.into_iter().map(ParagraphLine::Flow).collect(),
+                    was_truncated,
+                )
+            } else {
+                self.wrapped_lines(
+                    paragraph,
+                    &mut pool,
+                    lookup.unclamped_hash,
+                    text,
+                    runs,
+                    width,
+                    explicit_line_height,
+                )
+            }
         };
 
         let measured_width = lines.iter().map(ParagraphLine::width).fold(0.0, f32::max);
@@ -868,16 +1158,18 @@ impl TextService {
             visual_lines,
             text_align: text_align(resolve_alignment(paragraph.text_align)),
         });
-        self.keep(key, shaped.clone());
+        self.keep(&lookup, shaped.clone());
         shaped
     }
 
     /// The paragraph shaped and wrapped by GPUI at the size of its first run, and
     /// whether it was cut short to fit `max_lines`.
+    #[allow(clippy::too_many_arguments)]
     fn wrapped_lines(
         &self,
         paragraph: &ParagraphFlat,
-        shaper: &mut LineShaper,
+        pool: &mut ShaperPool,
+        unclamped_hash: u64,
         text: String,
         runs: Vec<TextRun>,
         width: f32,
@@ -896,19 +1188,39 @@ impl TextService {
                 .shape_text(text, px(font_size), runs, width.map(px), clamp)
                 .unwrap_or_default()
         };
+        let measure_wrapped = |lines: &[gpui::WrappedLine], decoration_runs: usize| {
+            let bytes: usize = lines
+                .iter()
+                .map(|line| wrapped_line_bytes(line, decoration_runs))
+                .sum();
+            let wraps: usize = lines.iter().map(|line| line.wrap_boundaries.len()).sum();
+            (bytes, wraps)
+        };
 
+        let run_decorations = count_decoration_runs(&runs);
         let limited = wrap_width.filter(|_| max_lines > 0 && !text.is_empty());
-        let (shaped_lines, was_truncated) = match limited {
-            None => (shape(shaper.lines(), text, &runs, wrap_width, None), false),
+        let (shaped_lines, decoration_runs, was_truncated) = match limited {
+            None => {
+                let lines = pool.with_unclamped(unclamped_hash, |window| {
+                    let lines = shape(window, text, &runs, wrap_width, None);
+                    let (bytes, wraps) = measure_wrapped(&lines, run_decorations);
+                    (lines, bytes, wraps)
+                });
+                (lines, run_decorations, false)
+            }
             Some(width) => {
                 let roomy = width + ROUNDING_SLACK;
-                let whole = shape(shaper.lines(), text.clone(), &runs, Some(roomy), None);
+                let whole = pool.with_unclamped(unclamped_hash, |window| {
+                    let lines = shape(window, text.clone(), &runs, Some(roomy), None);
+                    let (bytes, wraps) = measure_wrapped(&lines, run_decorations);
+                    (lines, bytes, wraps)
+                });
                 let rows: usize = whole
                     .iter()
                     .map(|line| line.wrap_boundaries.len() + 1)
                     .sum();
                 if rows <= max_lines {
-                    (whole, false)
+                    (whole, run_decorations, false)
                 } else {
                     // `clip` shows no ellipsis; the line limit drops what is left over.
                     let affix = if paragraph.ellipsize == 3 { "" } else { "…" };
@@ -928,9 +1240,14 @@ impl TextService {
                         &runs,
                         from,
                     );
-                    let window = shaper.cut_lines(&cut);
-                    let lines = shape(window, cut, &cut_runs, Some(width), Some(max_lines));
-                    (lines, true)
+                    let cut_decorations = count_decoration_runs(&cut_runs);
+                    let cut_hash = hash_cut(&cut, font_size, &cut_runs);
+                    let lines = pool.with_clamped(max_lines, cut_hash, |window| {
+                        let lines = shape(window, cut, &cut_runs, Some(width), Some(max_lines));
+                        let (bytes, wraps) = measure_wrapped(&lines, cut_decorations);
+                        (lines, bytes, wraps)
+                    });
+                    (lines, cut_decorations, true)
                 }
             }
         };
@@ -955,6 +1272,7 @@ impl TextService {
                     line,
                     line_height,
                     extent,
+                    decoration_runs,
                 })
             })
             .collect();

@@ -93,7 +93,7 @@ pub(crate) fn dev_server_asset_url(uri: &str) -> Cow<'_, str> {
     ))
 }
 
-const IMAGE_CACHE_LIMIT: usize = 64 * 1024 * 1024;
+const IMAGE_CACHE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 struct ImageByteCache {
@@ -106,6 +106,18 @@ static IMAGE_BYTES: OnceLock<Mutex<ImageByteCache>> = OnceLock::new();
 
 fn byte_cache() -> &'static Mutex<ImageByteCache> {
     IMAGE_BYTES.get_or_init(|| Mutex::new(ImageByteCache::default()))
+}
+
+pub(crate) fn clear_cache() {
+    if let Some(cache) = IMAGE_BYTES.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.entries.clear();
+            guard.entries.shrink_to_fit();
+            guard.insertion_order.clear();
+            guard.insertion_order.shrink_to_fit();
+            guard.byte_count = 0;
+        }
+    }
 }
 
 pub(crate) fn cached_bytes(uri: &str) -> Option<Vec<u8>> {
@@ -367,5 +379,10 @@ mod tests {
             metro_asset_path(&rewritten).as_deref(),
             Some("../Images/x.png")
         );
+    }
+
+    #[test]
+    fn image_byte_cache_is_bounded_to_16mb() {
+        assert_eq!(super::IMAGE_CACHE_LIMIT, 16 * 1024 * 1024);
     }
 }

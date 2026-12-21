@@ -247,3 +247,166 @@ fn descenders_are_positive_and_an_emoji_line_is_as_tall_as_text() {
         );
     }
 }
+
+#[test]
+fn wrapped_line_approx_bytes_reflects_real_glyph_and_run_size() {
+    let (service, _) = counting_service();
+    let short = paragraph(&[("short line", 14.0)], 0, 0);
+    let long_text = "alpha beta gamma delta epsilon zeta eta theta iota kappa ".repeat(10);
+    let long = paragraph(&[(&long_text, 14.0)], 0, 0);
+
+    let short_shaped = service.shape(&short, 300.0);
+    let long_shaped = service.shape(&long, 220.0);
+
+    let short_bytes = short_shaped.lines[0].approx_bytes();
+    let long_bytes = long_shaped.lines[0].approx_bytes();
+    assert!(
+        long_bytes > 4_000,
+        "expected wrapped ~570-char line to account > 4000 bytes, got {long_bytes}"
+    );
+    assert!(
+        long_bytes > short_bytes * 4,
+        "expected long line ({long_bytes} B) to far exceed short line ({short_bytes} B)"
+    );
+}
+
+#[test]
+fn text_service_bounds_total_memory_and_shapers_under_churn() {
+    let (service, _) = counting_service();
+    let base = "The quick brown fox jumps over the lazy dog while resizing panels and streaming responses. ";
+    for i in 0..800 {
+        let body = format!("message #{i}: {}", base.repeat(8));
+        let p = paragraph(&[(&body, 14.0)], 0, 0);
+        for width in [320.0, 300.0, 280.0, 260.0] {
+            service.shape(&p, width);
+        }
+    }
+    assert!(
+        service.paragraph_entries() <= 2_048,
+        "expected <= 2048 cached paragraphs, got {}",
+        service.paragraph_entries()
+    );
+    assert!(
+        service.total_cached_bytes() <= 16 << 20,
+        "expected <= 16 MiB total text cache bytes, got {} bytes",
+        service.total_cached_bytes()
+    );
+    assert!(
+        service.shaper_count() <= 16,
+        "expected tightly bounded WindowTextSystem shapers (<= 16), got {}",
+        service.shaper_count()
+    );
+
+    service.trim_to_budget(2 << 20);
+    assert_eq!(
+        service.shaper_count(),
+        0,
+        "trim_to_budget should drop all retained WindowTextSystem shapers"
+    );
+    assert!(
+        service.total_cached_bytes() <= 2 << 20,
+        "trim_to_budget should shrink paragraph cache to <= 2 MiB, got {}",
+        service.total_cached_bytes()
+    );
+}
+
+#[test]
+fn resize_drag_250_items_19_widths_avoids_reshaping() {
+    let (service, shaped) = counting_service();
+    let wrapped_paragraphs: Vec<_> = (0..50)
+        .map(|i| {
+            let text = format!(
+                "Paragraph {i}: alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega."
+            );
+            paragraph(&[(&text, 14.0)], 0, 0)
+        })
+        .collect();
+    let rows: Vec<_> = (0..200)
+        .map(|i| {
+            let text = format!(
+                "Row {i}: workspace item label that may fit or truncate at narrower widths"
+            );
+            paragraph(&[(&text, 13.0)], 1, 0)
+        })
+        .collect();
+
+    let widths: Vec<f32> = (0..19).map(|step| 420.0 - step as f32 * 10.0).collect();
+    let start = std::time::Instant::now();
+    let mut distinct_cuts = HashSet::new();
+    for &width in &widths {
+        for p in &wrapped_paragraphs {
+            service.shape(p, width);
+        }
+        for (idx, row) in rows.iter().enumerate() {
+            let lines = measure_lines(&service, row, width);
+            if let Some(first) = lines.first() {
+                if first.text.ends_with('…') {
+                    distinct_cuts.insert((idx, first.text.clone()));
+                }
+            }
+        }
+    }
+    let elapsed = start.elapsed();
+    let total_shapes = shaped.load(Ordering::Relaxed);
+    let expected_upper = 50 + 200 + distinct_cuts.len();
+    eprintln!(
+        "[bench] counting 19w x (50 wrapped + 200 rows): {elapsed:?}, shapes={total_shapes} (expected <= {expected_upper}, no-cache would be >= {})",
+        19 * 250
+    );
+    assert!(
+        total_shapes <= expected_upper,
+        "expected <= {expected_upper} platform shapes across 19 widths, got {total_shapes}"
+    );
+}
+
+#[cfg(all(feature = "visual-capture", not(windows)))]
+#[gpui::test]
+fn resize_drag_platform_shaping_benchmark(cx: &mut gpui::TestAppContext) {
+    cx.enable_rendering(gpui_platform::cpu_test_rendering());
+    let text_system = cx.update(|cx| cx.text_system().clone());
+    let service = TextService::new(text_system);
+    let wrapped_paragraphs: Vec<_> = (0..50)
+        .map(|i| {
+            let text = format!(
+                "Paragraph {i}: alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega."
+            );
+            paragraph(&[(&text, 14.0)], 0, 0)
+        })
+        .collect();
+    let rows: Vec<_> = (0..200)
+        .map(|i| {
+            let text = format!(
+                "Row {i}: workspace item label that may fit or truncate at narrower widths"
+            );
+            paragraph(&[(&text, 13.0)], 1, 0)
+        })
+        .collect();
+    let widths: Vec<f32> = (0..19).map(|step| 420.0 - step as f32 * 10.0).collect();
+
+    let start = std::time::Instant::now();
+    for &width in &widths {
+        for p in &wrapped_paragraphs {
+            service.shape(p, width);
+        }
+        for row in &rows {
+            service.shape(row, width);
+        }
+    }
+    let elapsed = start.elapsed();
+    eprintln!(
+        "[bench] platform 19w x (50 wrapped + 200 rows): {elapsed:?}, paragraphs={}, bytes={}, shapers={}",
+        service.paragraph_entries(),
+        service.total_cached_bytes(),
+        service.shaper_count()
+    );
+    assert!(
+        service.total_cached_bytes() <= 16 << 20,
+        "cache exceeded 16 MiB: {} bytes",
+        service.total_cached_bytes()
+    );
+    assert!(
+        service.shaper_count() <= 16,
+        "shapers exceeded bound: {}",
+        service.shaper_count()
+    );
+}
