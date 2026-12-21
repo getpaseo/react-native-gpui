@@ -53,7 +53,7 @@ async function spinnerTick() {
   };
 }
 
-test('an animated transform tick walks only the animated node, however many nodes are mounted', async () => {
+test('an animated transform tick walks no mounted node, however many there are', async () => {
   await showRows(100);
   const small = await spinnerTick();
   await showRows(500);
@@ -61,8 +61,8 @@ test('an animated transform tick walks only the animated node, however many node
   console.log(
     `per tick: 100 rows walked ${small.walked} copied ${small.copied}; 500 rows walked ${large.walked} copied ${large.copied}`,
   );
-  expect(small.walked).toBe(1);
-  expect(large.walked).toBe(1);
-  expect(small.copied).toBe(1);
-  expect(large.copied).toBe(1);
+  expect(small.walked).toBe(0);
+  expect(large.walked).toBe(0);
+  expect(small.copied).toBe(0);
+  expect(large.copied).toBe(0);
 });

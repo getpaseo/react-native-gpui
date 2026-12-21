@@ -861,6 +861,11 @@ impl RNNodeView {
         self.view.droppable
     }
 
+    #[cfg(test)]
+    pub(crate) fn animated_transform(&self) -> Option<[f32; 16]> {
+        self.animated_transform.as_deref().copied()
+    }
+
     pub fn set_animated_transform(&mut self, transform: Option<[f32; 16]>) {
         self.animated_transform = transform.map(Box::new);
     }
@@ -3432,9 +3437,7 @@ fn schedule_frame_host_report_flush(
     window.defer(cx, move |_window, cx| {
         reports.release_flush();
         match crate::store::store_from(cx) {
-            Some(store) => {
-                store.update(cx, |store, cx| store.flush_host_reports(cx));
-            }
+            Some(store) => crate::store::flush_host_reports(&store, cx),
             None => {
                 let _ = reports.take();
             }
@@ -6426,9 +6429,7 @@ impl RNNodeView {
         }
         if !self.host_reports.is_empty() {
             if let Some(store) = crate::store::store_from(cx) {
-                cx.defer(move |cx| {
-                    store.update(cx, |store, cx| store.flush_host_reports(cx));
-                });
+                cx.defer(move |cx| crate::store::flush_host_reports(&store, cx));
             }
         }
     }

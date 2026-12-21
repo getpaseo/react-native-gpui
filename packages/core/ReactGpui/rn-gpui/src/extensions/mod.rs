@@ -294,14 +294,18 @@ impl StoreHandle {
         }) {
             return;
         }
-        let Some(store) = self.store.upgrade() else {
+        if self.store.upgrade().is_none() {
             return;
-        };
-        crate::store::after_on_store(store, duration, cx, move |cx| {
-            if let Some(run) = run.lock().ok().and_then(|mut slot| slot.take()) {
-                run(cx);
-            }
-        });
+        }
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(duration).await;
+            cx.update(|cx| {
+                if let Some(run) = run.lock().ok().and_then(|mut slot| slot.take()) {
+                    run(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Whether animations may run: the system and the app both allow them.
@@ -662,6 +666,15 @@ pub trait ComponentRenderer: Send + Sync + 'static {
     /// renderer that draws its descendants itself asks for it; the others read
     /// the tree through `TreeView` when they need to.
     fn reads_children(&self) -> bool {
+        false
+    }
+
+    /// Whether what is drawn changes only with the node handed in, or with
+    /// something the renderer notifies that node about. Otherwise, as by
+    /// default, core writes the node after every commit, so that state
+    /// `decorate` recorded about other nodes is redrawn. A written node
+    /// rebuilds the scroll layer that holds it.
+    fn draws_from_node_alone(&self) -> bool {
         false
     }
 

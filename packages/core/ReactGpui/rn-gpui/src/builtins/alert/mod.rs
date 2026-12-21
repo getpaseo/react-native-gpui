@@ -114,12 +114,7 @@ impl NativeGpuiAlertManagerSpec for AlertManagerModule {
                     return;
                 }
             };
-            let mut window = None;
-            store.update(cx, |store, _cx| window = Some(store.window));
-            let Some(window) = window else {
-                callback(-1.0, String::new());
-                return;
-            };
+            let window = store.read(cx).window;
             let keys: Vec<String> = request.buttons.iter().map(|(key, _)| key.clone()).collect();
             let answer = move |outcome: Outcome| match outcome {
                 Outcome::Button { position, text } => {

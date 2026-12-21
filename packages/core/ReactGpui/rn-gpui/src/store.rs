@@ -1085,7 +1085,7 @@ impl ViewStore {
             self.apply_commands(&commands, cx);
         }
         self.refresh_inherited(surface_id, cx);
-        self.flush_host_reports(cx);
+        self.deliver_own_host_reports(cx);
         self.host.on_render();
         // A mount moves views against their scroll views; the store is borrowed
         // here, so the modes are looked at once it is not.
@@ -1131,40 +1131,12 @@ impl ViewStore {
     }
 
     /// Applies every host component report queued so far, in order.
-    pub(crate) fn flush_host_reports(&mut self, cx: &mut Context<Self>) {
-        if !crate::host_component::any_host_components() {
-            return;
-        }
-        self.host_reports.release_flush();
-        let reports = self.host_reports.take();
-        let mut delivered = 0;
-        for report in reports {
-            // An event for a node that unmounted since it was sent has no one to
-            // receive it.
-            if let crate::host_component::HostReport::Event { tag, .. } = &report {
-                if !self.nodes.contains_key(tag) {
-                    continue;
-                }
-            }
-            delivered += 1;
-            match report {
-                crate::host_component::HostReport::Size { tag, width, height } => {
-                    crate::host_component::apply_size(tag, width, height);
-                    if let Some(node) = self.nodes.get(&tag).cloned() {
-                        node.update(cx, |node, _| node.set_intrinsic_size(width, height));
-                    }
-                }
-                crate::host_component::HostReport::Insets {
-                    tag,
-                    top,
-                    right,
-                    bottom,
-                    left,
-                } => crate::host_component::apply_insets(tag, top, right, bottom, left),
-                crate::host_component::HostReport::Event { send, .. } => send(),
-            }
-        }
-        crate::counters::add(crate::counters::Counter::HostReportsDelivered, delivered);
+    fn deliver_own_host_reports(&self, cx: &mut App) {
+        deliver_host_reports(
+            &self.host_reports,
+            |tag, _| self.nodes.get(&tag).cloned(),
+            cx,
+        );
     }
 
     /// Lets an event sent outside a host call ask for its own delivery.
@@ -1180,12 +1152,10 @@ impl ViewStore {
                         let Some(queue) = queue.upgrade() else { return };
                         queue.release_flush();
                         if let Some(store) = store_from(cx) {
-                            store.update(cx, |store, cx| {
-                                store.flush_host_reports(cx);
-                                // React Native buffers events until its next
-                                // event beat; nothing else is about to tick it.
-                                store.host.on_render();
-                            });
+                            flush_host_reports(&store, cx);
+                            // React Native buffers events until its next event
+                            // beat; nothing else is about to tick it.
+                            store.read(cx).host.on_render();
                         }
                     });
                 })
@@ -1360,32 +1330,6 @@ impl ViewStore {
     }
 }
 
-impl ViewStore {
-    /// Refreshes the inherited state of `tag` and its subtree alone, after a
-    /// change to that node only: an animated transform, which no ancestor or
-    /// sibling inherits.
-    pub(crate) fn refresh_inherited_subtree(&mut self, tag: i32, cx: &mut Context<Self>) {
-        let Some(node) = self.nodes.get(&tag).cloned() else {
-            return;
-        };
-        self.record_subtree_nodes(&[tag], cx);
-        let top_inset = self.top_inset;
-        let tree = self.tree_view(cx);
-        let parent = node
-            .read(cx)
-            .parent
-            .as_ref()
-            .and_then(|parent| parent.upgrade())
-            .map(|parent| {
-                let view = parent.read(cx);
-                let own = view.inherit_input(&tree);
-                let input = child_input(&own, modal_children(view, cx), &node, cx);
-                (view.inherited.clone(), input)
-            });
-        refresh_inherited_tree(node, top_inset, parent, &tree, cx);
-    }
-}
-
 fn modal_children(view: &RNNodeView, cx: &App) -> usize {
     view.children
         .iter()
@@ -1415,6 +1359,8 @@ struct InheritedUpdate {
     renderer_decoration: Option<crate::extensions::Decoration>,
     changed: bool,
     render_affecting: bool,
+    renderer_changed: bool,
+    drawn_from_elsewhere: bool,
 }
 
 fn refresh_inherited_tree(
@@ -1439,17 +1385,26 @@ fn refresh_inherited_tree(
             .map(|(_, child)| child.clone())
             .collect();
         let modal_children = modal_children(node.read(cx), cx);
-        let (renderer_frame, renderer_decoration, changed, render_affecting) = {
+        let renderer = crate::extensions::component_renderer(&node.read(cx).component);
+        let drawn_from_elsewhere = renderer
+            .as_ref()
+            .is_some_and(|r| !r.draws_from_node_alone());
+        let (renderer_frame, renderer_decoration, changed, render_affecting, renderer_changed) = {
             let view = node.read(cx);
-            let frame = crate::extensions::component_renderer(&view.component)
+            let frame = renderer
+                .as_ref()
                 .and_then(|r| r.layout_frame(&view.component_node_shallow(), tree));
-            let decoration = crate::extensions::component_renderer(&view.component)
+            let decoration = renderer
+                .as_ref()
                 .map(|r| r.decorate(&view.component_node_shallow(), tree));
+            let renderer_changed =
+                view.renderer_frame != frame || view.renderer_decoration != decoration;
             (
                 frame,
                 decoration,
                 !view.inherited.same(&inherited),
                 !view.inherited.same_render_affecting(&inherited),
+                renderer_changed,
             )
         };
         for child in children {
@@ -1464,13 +1419,23 @@ fn refresh_inherited_tree(
             renderer_decoration,
             changed,
             render_affecting,
+            renderer_changed,
+            drawn_from_elsewhere,
         });
     }
 
+    // Updating a node rebuilds the scroll layer that holds it, even with no
+    // notify, so an unchanged node is left alone unless its renderer draws
+    // state from elsewhere.
     for update in updates {
+        if !(update.changed
+            || update.render_affecting
+            || update.renderer_changed
+            || update.drawn_from_elsewhere)
+        {
+            continue;
+        }
         update.node.update(cx, |view, cx| {
-            let renderer_changed = view.renderer_frame != update.renderer_frame
-                || view.renderer_decoration != update.renderer_decoration;
             view.renderer_frame = update.renderer_frame;
             view.renderer_decoration = update.renderer_decoration;
             if update.changed {
@@ -1478,11 +1443,62 @@ fn refresh_inherited_tree(
                 view.inherited.window_top_inset = top_inset;
                 view.inherited.hides_subtree_self = update.hides_self;
             }
-            if update.render_affecting || renderer_changed {
+            if update.render_affecting || update.renderer_changed {
                 cx.notify();
             }
         });
     }
+}
+
+/// Applies every host component report queued so far, in order. Delivery only
+/// reads the store: writing it rebuilds every view that reads it while drawing.
+pub(crate) fn flush_host_reports(store: &Entity<ViewStore>, cx: &mut App) {
+    let queue = store.read(cx).host_reports.clone();
+    deliver_host_reports(
+        &queue,
+        |tag, cx| store.read(cx).nodes.get(&tag).cloned(),
+        cx,
+    );
+}
+
+fn deliver_host_reports(
+    queue: &HostReportQueue,
+    node_of: impl Fn(i32, &App) -> Option<Entity<RNNodeView>>,
+    cx: &mut App,
+) {
+    if !crate::host_component::any_host_components() {
+        return;
+    }
+    queue.release_flush();
+    let reports = queue.take();
+    let mut delivered = 0;
+    for report in reports {
+        // An event for a node that unmounted since it was sent has no one to
+        // receive it.
+        if let crate::host_component::HostReport::Event { tag, .. } = &report {
+            if node_of(*tag, cx).is_none() {
+                continue;
+            }
+        }
+        delivered += 1;
+        match report {
+            crate::host_component::HostReport::Size { tag, width, height } => {
+                crate::host_component::apply_size(tag, width, height);
+                if let Some(node) = node_of(tag, cx) {
+                    node.update(cx, |node, _| node.set_intrinsic_size(width, height));
+                }
+            }
+            crate::host_component::HostReport::Insets {
+                tag,
+                top,
+                right,
+                bottom,
+                left,
+            } => crate::host_component::apply_insets(tag, top, right, bottom, left),
+            crate::host_component::HostReport::Event { send, .. } => send(),
+        }
+    }
+    crate::counters::add(crate::counters::Counter::HostReportsDelivered, delivered);
 }
 
 pub(crate) fn start_component_transition(
@@ -1584,32 +1600,53 @@ fn release_retained_subtree_here(store: &mut ViewStore, tag: i32, cx: &mut Conte
     store.refresh_inherited(surface_id, cx);
 }
 
-pub(crate) fn after_on_store(
-    store: Entity<ViewStore>,
-    duration: std::time::Duration,
-    cx: &mut gpui::App,
-    f: impl FnOnce(&mut gpui::App) + 'static,
-) {
-    let mut f = Some(f);
-    store.update(cx, |_: &mut ViewStore, cx: &mut Context<ViewStore>| {
-        cx.spawn(async move |_store, cx| {
-            cx.background_executor().timer(duration).await;
-            if let Some(f) = f.take() {
-                let _ = cx.update(|cx| f(cx));
-            }
-        })
-        .detach();
-    });
-}
-
 /// Applies a batch Fabric mounted, unless it would change nothing on screen.
-/// Nearly every node reads the store while rendering, so even an update with
-/// nothing in it repaints them all and every scroll layer.
+/// Writing the store rebuilds every view that reads it while drawing.
 pub(crate) fn apply_mount_batch(store: &Entity<ViewStore>, batch: MountBatch, cx: &mut App) {
     if store.read(cx).is_scroll_echo(&batch, cx) {
         return;
     }
     store.update(cx, |store, cx| store.apply_batch(batch, cx));
+}
+
+/// Writes the props a native animation produced straight to their node, without
+/// a React commit.
+pub(crate) fn apply_animated_props(
+    store: &Entity<ViewStore>,
+    props: &rn_gpui_sys::ffi::AnimatedPropsFlat,
+    cx: &mut App,
+) {
+    if !(props.has_opacity
+        || props.has_transform
+        || props.reset_transform
+        || props.has_background_color
+        || props.has_text_color)
+    {
+        return;
+    }
+    // Every write to the store, notified or not, rebuilds the views that read
+    // it while drawing, so an animation frame only reads it.
+    let Some(node) = store.read(cx).nodes.get(&props.tag).cloned() else {
+        return;
+    };
+    crate::counters::bump(crate::counters::Counter::AnimatedPropsApplied);
+    node.update(cx, |node, cx| {
+        if props.has_opacity {
+            node.set_animated_opacity(props.opacity);
+        }
+        if props.has_background_color {
+            node.set_animated_background_color(props.background_color);
+        }
+        if props.has_text_color {
+            node.set_animated_text_color(props.text_color);
+        }
+        if props.has_transform {
+            node.set_animated_transform(Some(props.transform));
+        } else if props.reset_transform {
+            node.set_animated_transform(None);
+        }
+        cx.notify();
+    });
 }
 
 #[cfg(test)]
@@ -1814,7 +1851,8 @@ mod test_app_context_tests {
         store_with_layout_owner, store_with_root,
     };
     use super::{
-        LayoutEventOwner, OverlayHost, StoreGlobal, SurfaceKind, SurfaceRootView, ViewStore,
+        flush_host_reports, LayoutEventOwner, OverlayHost, StoreGlobal, SurfaceKind,
+        SurfaceRootView, ViewStore,
     };
     use crate::{frame::FrameHook, host::Host};
     use gpui::{px, AppContext, TestAppContext};
@@ -2209,13 +2247,13 @@ mod test_app_context_tests {
             let delivered = delivered.clone();
             sender.send(move || delivered.set(delivered.get() + 1));
         }
-        store.update(cx, |store, cx| store.flush_host_reports(cx));
+        cx.update(|cx| flush_host_reports(&store, cx));
         assert_eq!(delivered.get(), 2, "the node is mounted");
 
         apply(cx, &store, vec![remove(1, -1), delete(1)]);
         let late = delivered.clone();
         sender.send(move || late.set(late.get() + 1));
-        store.update(cx, |store, cx| store.flush_host_reports(cx));
+        cx.update(|cx| flush_host_reports(&store, cx));
         assert_eq!(delivered.get(), 2, "the node is gone");
         assert!(queue.is_empty());
     }
