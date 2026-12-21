@@ -19,7 +19,13 @@ pub(crate) fn hidden_by_active_modal(tag: i32, cx: &App) -> bool {
         .is_some_and(|state| state.active.is_some() && !state.visible.contains(&tag))
 }
 
-fn collect_modal(tree: &NodeTree, tag: i32, tags: &mut HashSet<i32>, focus: &mut Vec<FocusHandle>) {
+fn collect_modal(
+    tree: &NodeTree,
+    tag: i32,
+    tags: &mut HashSet<i32>,
+    focus: &mut Vec<FocusHandle>,
+    has_pending_focus: &mut bool,
+) {
     let Some(node) = tree.nodes.get(&tag) else {
         return;
     };
@@ -30,16 +36,18 @@ fn collect_modal(tree: &NodeTree, tag: i32, tags: &mut HashSet<i32>, focus: &mut
         return;
     }
     tags.insert(node.tag);
-    if node.focusable
-        && !node.view.accessibility_disabled
-        && node.view.accessibility_responds_to_interaction
-    {
-        if let Some(handle) = node.accessibility_focus_handle() {
-            focus.push(handle);
+    if node.focusable && !node.view.accessibility_disabled {
+        if node.pending_text_input_focus == Some(true) {
+            *has_pending_focus = true;
+        }
+        if node.view.accessibility_responds_to_interaction {
+            if let Some(handle) = node.accessibility_focus_handle() {
+                focus.push(handle);
+            }
         }
     }
     for &child in &node.children {
-        collect_modal(tree, child, tags, focus);
+        collect_modal(tree, child, tags, focus, has_pending_focus);
     }
 }
 
@@ -49,7 +57,7 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
         return;
     };
     let tree_rc = store.read(cx).tree.clone();
-    let (active, descendants, visible, targets, fallback, focused) = {
+    let (active, descendants, visible, targets, fallback, focused, has_pending_focus) = {
         let store = store.read(cx);
         #[cfg(feature = "visual-capture")]
         if std::env::var_os("RN_GPUI_DEBUG_A11Y_TREE").is_some() {
@@ -76,8 +84,15 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
         let mut targets = Vec::new();
         let mut visible = HashSet::new();
         let mut fallback = None;
+        let mut has_pending_focus = false;
         if let Some(modal_tag) = active {
-            collect_modal(&tree, modal_tag, &mut descendants, &mut targets);
+            collect_modal(
+                &tree,
+                modal_tag,
+                &mut descendants,
+                &mut targets,
+                &mut has_pending_focus,
+            );
             visible.clone_from(&descendants);
             if let Some(modal) = tree.nodes.get(&modal_tag) {
                 fallback = modal.accessibility_focus_handle();
@@ -96,16 +111,27 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
                 .filter(|handle| handle.is_focused(window))
                 .map(|handle| (*tag, handle))
         });
-        (active, descendants, visible, targets, fallback, focused)
+        (
+            active,
+            descendants,
+            visible,
+            targets,
+            fallback,
+            focused,
+            has_pending_focus,
+        )
     };
     if cx.try_global::<ModalFocusState>().is_none() {
         cx.set_global(ModalFocusState::default());
     }
+    let focused_in_modal = focused
+        .as_ref()
+        .is_some_and(|(tag, _)| descendants.contains(tag));
     let state = cx.global_mut::<ModalFocusState>();
     let changed = state.active != active;
     let tree_changed = state.visible != visible;
     if changed && state.active.is_none() && active.is_some() {
-        state.restore = focused;
+        state.restore = focused.filter(|(tag, _)| !descendants.contains(tag));
     }
     if changed {
         state.pending_focus = active.is_some();
@@ -135,7 +161,9 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
     }
     if changed || pending_focus {
         if active.is_some() {
-            if let Some(target) = targets.first().cloned().or(fallback) {
+            if focused_in_modal || has_pending_focus {
+                cx.global_mut::<ModalFocusState>().pending_focus = false;
+            } else if let Some(target) = targets.first().cloned().or(fallback) {
                 target.focus(window, cx);
                 cx.global_mut::<ModalFocusState>().pending_focus = false;
             } else {
