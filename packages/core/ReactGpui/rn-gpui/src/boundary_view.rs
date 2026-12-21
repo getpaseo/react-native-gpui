@@ -861,6 +861,11 @@ fn finish_node_render(
     // Focus tracking and keyboard event listeners.
     let mut focus_child = None;
     if needs_focus_setup {
+        let had_focus_handle = tree
+            .borrow()
+            .nodes
+            .get(&tag)
+            .is_some_and(|node| node.focus_handle.is_some());
         let handle = ensure_focus_handle(tree, focus_registry, tag, window, cx);
         if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
             let tab_allowed = !hidden_by_active_modal
@@ -869,7 +874,9 @@ fn finish_node_render(
                 && !node.inherited.hidden_by_hidden_ancestor
                 && !node.inherited.hidden_by_accessible_ancestor;
             node.set_accessibility_tab_stop_allowed(tab_allowed);
-            node.pending_text_input_focus = None;
+            if pending_focus != Some(true) {
+                node.pending_text_input_focus = None;
+            }
         }
         if let Some(handle) = handle {
             if accessibility_active || is_scroll || is_text_input {
@@ -879,7 +886,32 @@ fn finish_node_render(
             }
             if let Some(focus) = pending_focus {
                 if focus {
-                    handle.focus(window, cx);
+                    // Defer focus on a newly created handle until after flush_effects
+                    // activates its on_focus listener; otherwise DrawPhase::Focus runs
+                    // while the listener is still pending and never fires topFocus.
+                    if !had_focus_handle {
+                        let tree_focus = tree.clone();
+                        let expected_handle = handle.clone();
+                        window.defer(cx, move |window, cx| {
+                            let should_focus = {
+                                let mut tree = tree_focus.borrow_mut();
+                                match tree.nodes.get_mut(&tag) {
+                                    Some(node)
+                                        if node.pending_text_input_focus == Some(true)
+                                            && node.focus_handle.as_ref()
+                                                == Some(&expected_handle) =>
+                                    {
+                                        node.pending_text_input_focus = None;
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            if should_focus {
+                                expected_handle.focus(window, cx);
+                            }
+                        });
+                    }
                 } else if handle.is_focused(window) {
                     window.blur(cx);
                 }

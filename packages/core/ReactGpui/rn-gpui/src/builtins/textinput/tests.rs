@@ -896,3 +896,379 @@ fn a_commit_applies_a_text_only_when_it_changes(cx: &mut TestAppContext) {
     assert_eq!(input.text(cx), "next");
     assert_eq!(input.caret(cx), 4);
 }
+
+fn next_frame(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, app| {
+        window.simulate_next_frame(app);
+    })
+    .unwrap();
+}
+
+fn make_text_input(tag: i32, text: &str) -> rn_gpui_sys::ffi::MountOp {
+    let mut input = create(tag, "TextInput");
+    input.frame = rn_gpui_sys::ffi::RectF {
+        x: 0.0,
+        y: 0.0,
+        w: 200.0,
+        h: 32.0,
+    };
+    input.extension_props_json = serde_json::json!({
+        "text": text,
+        "multiline": false,
+        "eventCount": 0,
+    })
+    .to_string();
+    input.has_paragraph = true;
+    input.paragraph = paragraph(text, "monospace", 14.0, 20.0);
+    input
+}
+
+#[gpui::test]
+fn autofocus_before_first_render_fires_focus_event_and_shows_caret(cx: &mut TestAppContext) {
+    cx.update(crate::text::install_measure_handler);
+    let (store, _root) = store_with_root(cx);
+    let window = cx.read_entity(&store, |store, _| store.window);
+    activate(cx, window);
+
+    let (tree, focus_registry) = cx.read_entity(&store, |store, _| {
+        (store.tree.clone(), store.focus_registry.downgrade())
+    });
+    let store_clone = store.clone();
+    cx.update_window(window, |_, window, app| {
+        store_clone.update(app, |store, cx| {
+            store.apply_batch(
+                rn_gpui_sys::ffi::MountBatch {
+                    surface_id: 1,
+                    ops: vec![make_text_input(1, ""), insert(1, -1)],
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        crate::node_view::apply_text_input_focus_command_by_tag(
+            &tree,
+            &focus_registry,
+            1,
+            true,
+            window,
+            app,
+        );
+        let t = tree.borrow();
+        assert!(t.nodes[&1].focus_handle.is_none());
+        assert_eq!(t.nodes[&1].pending_text_input_focus, Some(true));
+    })
+    .unwrap();
+
+    draw(cx, window);
+    draw(cx, window);
+
+    let (focused, caret_visible, events) = cx.read_entity(&store, |store, _| {
+        let tree = store.tree.borrow();
+        let node = &tree.nodes[&1];
+        (
+            node.focused.get(),
+            node.input().caret_visible,
+            store.host.take_dispatched_events(),
+        )
+    });
+    assert_eq!(
+        crate::store::test_support::focused_tag(cx, &store, window),
+        Some(1)
+    );
+    assert!(focused, "node.focused should be true after autoFocus");
+    assert!(
+        caret_visible,
+        "caret_visible should be true after autoFocus"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(tag, name, _)| *tag == 1 && name == "topFocus"),
+        "expected topFocus event for tag 1, got {events:?}"
+    );
+}
+
+#[gpui::test]
+fn modal_autofocus_input_keeps_focus_over_backdrop_and_restores_pre_modal_focus(
+    cx: &mut TestAppContext,
+) {
+    cx.update(crate::text::install_measure_handler);
+    let (store, _root) = store_with_root(cx);
+    let window = cx.read_entity(&store, |store, _| store.window);
+    activate(cx, window);
+
+    let mut trigger = create(1, "View");
+    trigger.view.focusable = true;
+    apply(cx, &store, vec![trigger, insert(1, -1)]);
+    draw(cx, window);
+    focus_node(cx, &store, window, 1);
+
+    let mut modal = create(10, "View");
+    modal.view.accessibility_modal = true;
+    let mut backdrop = create(11, "View");
+    backdrop.view.focusable = true;
+    backdrop.view.accessible = true;
+    backdrop.view.accessibility_responds_to_interaction = true;
+    let mut input = make_text_input(12, "");
+    input.view.accessible = true;
+    input.view.accessibility_responds_to_interaction = true;
+
+    let (tree, focus_registry) = cx.read_entity(&store, |store, _| {
+        (store.tree.clone(), store.focus_registry.downgrade())
+    });
+    let store_clone = store.clone();
+    cx.update_window(window, |_, window, app| {
+        store_clone.update(app, |store, cx| {
+            store.apply_batch(
+                rn_gpui_sys::ffi::MountBatch {
+                    surface_id: 1,
+                    ops: vec![
+                        modal,
+                        backdrop,
+                        input,
+                        insert(10, -1),
+                        insert(11, 10),
+                        insert(12, 10),
+                    ],
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        crate::node_view::apply_text_input_focus_command_by_tag(
+            &tree,
+            &focus_registry,
+            12,
+            true,
+            window,
+            app,
+        );
+        // Simulate real-platform next-frame callback firing before Frame 1 draws.
+        window.simulate_next_frame(app);
+    })
+    .unwrap();
+
+    for _ in 0..3 {
+        next_frame(cx, window);
+        draw(cx, window);
+    }
+
+    let (focused, caret_visible, events, boundary) = cx.read_entity(&store, |store, _| {
+        let tree = store.tree.borrow();
+        let node = &tree.nodes[&12];
+        (
+            node.focused.get(),
+            node.input().caret_visible,
+            store.host.take_dispatched_events(),
+            tree.boundaries[&12].clone(),
+        )
+    });
+    assert_eq!(
+        crate::store::test_support::focused_tag(cx, &store, window),
+        Some(12),
+        "modal backdrop must not steal focus from autoFocus TextInput"
+    );
+    assert!(focused, "modal TextInput node.focused should be true");
+    assert!(
+        caret_visible,
+        "modal TextInput caret_visible should be true"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(tag, name, _)| *tag == 12 && name == "topFocus"),
+        "expected topFocus event for tag 12, got {events:?}"
+    );
+
+    cx.update_window(window, |_, window, app| {
+        boundary.update(app, |node, cx| {
+            node.replace_text_in_range(None, "hello", window, cx);
+        });
+    })
+    .unwrap();
+    draw(cx, window);
+    let text = cx.read_entity(&store, |store, _| {
+        store.tree.borrow().nodes[&12].input().text.clone()
+    });
+    assert_eq!(text, "hello");
+
+    let mut remove_12 = op(MountKind::Remove);
+    remove_12.tag = 12;
+    remove_12.parent_tag = 10;
+    let mut delete_12 = op(MountKind::Delete);
+    delete_12.tag = 12;
+    let mut remove_11 = op(MountKind::Remove);
+    remove_11.tag = 11;
+    remove_11.parent_tag = 10;
+    let mut delete_11 = op(MountKind::Delete);
+    delete_11.tag = 11;
+    let mut remove_10 = op(MountKind::Remove);
+    remove_10.tag = 10;
+    remove_10.parent_tag = -1;
+    let mut delete_10 = op(MountKind::Delete);
+    delete_10.tag = 10;
+    apply(
+        cx,
+        &store,
+        vec![
+            remove_12, delete_12, remove_11, delete_11, remove_10, delete_10,
+        ],
+    );
+    next_frame(cx, window);
+    draw(cx, window);
+
+    assert_eq!(
+        crate::store::test_support::focused_tag(cx, &store, window),
+        Some(1),
+        "closing modal should restore focus to pre-modal trigger"
+    );
+}
+
+#[gpui::test]
+fn blur_before_deferred_focus_cancels_autofocus(cx: &mut TestAppContext) {
+    cx.update(crate::text::install_measure_handler);
+    let (store, _root) = store_with_root(cx);
+    let window = cx.read_entity(&store, |store, _| store.window);
+    activate(cx, window);
+
+    let (tree, focus_registry) = cx.read_entity(&store, |store, _| {
+        (store.tree.clone(), store.focus_registry.downgrade())
+    });
+    let store_clone = store.clone();
+    cx.update_window(window, |_, window, app| {
+        store_clone.update(app, |store, cx| {
+            store.apply_batch(
+                rn_gpui_sys::ffi::MountBatch {
+                    surface_id: 1,
+                    ops: vec![
+                        make_text_input(1, ""),
+                        make_text_input(2, ""),
+                        insert(1, -1),
+                        insert(2, -1),
+                    ],
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        // Cancel before the first render creates a focus handle.
+        crate::node_view::apply_text_input_focus_command_by_tag(
+            &tree,
+            &focus_registry,
+            1,
+            true,
+            window,
+            app,
+        );
+        crate::node_view::apply_text_input_focus_command_by_tag(
+            &tree,
+            &focus_registry,
+            1,
+            false,
+            window,
+            app,
+        );
+        // Cancel after the first render creates a focus handle, before flush_effects runs.
+        crate::node_view::apply_text_input_focus_command_by_tag(
+            &tree,
+            &focus_registry,
+            2,
+            true,
+            window,
+            app,
+        );
+        window.draw(app).clear(app);
+        crate::node_view::apply_text_input_focus_command_by_tag(
+            &tree,
+            &focus_registry,
+            2,
+            false,
+            window,
+            app,
+        );
+    })
+    .unwrap();
+    draw(cx, window);
+
+    let (focused_1, caret_1, focused_2, caret_2, events) = cx.read_entity(&store, |store, _| {
+        let tree = store.tree.borrow();
+        let n1 = &tree.nodes[&1];
+        let n2 = &tree.nodes[&2];
+        (
+            n1.focused.get(),
+            n1.input().caret_visible,
+            n2.focused.get(),
+            n2.input().caret_visible,
+            store.host.take_dispatched_events(),
+        )
+    });
+    assert_eq!(
+        crate::store::test_support::focused_tag(cx, &store, window),
+        None
+    );
+    assert!(!focused_1 && !caret_1, "tag 1 focus should be cancelled");
+    assert!(!focused_2 && !caret_2, "tag 2 focus should be cancelled");
+    assert!(
+        !events.iter().any(|(_, name, _)| name == "topFocus"),
+        "cancelled focus must not emit topFocus, got {events:?}"
+    );
+}
+
+#[gpui::test]
+fn modal_sync_skips_restore_when_focus_is_already_in_modal(cx: &mut TestAppContext) {
+    cx.update(crate::text::install_measure_handler);
+    let (store, _root) = store_with_root(cx);
+    let window = cx.read_entity(&store, |store, _| store.window);
+    activate(cx, window);
+
+    let mut modal = create(10, "View");
+    modal.view.accessibility_modal = true;
+    let mut backdrop = create(11, "View");
+    backdrop.view.focusable = true;
+    backdrop.view.accessible = true;
+    backdrop.view.accessibility_responds_to_interaction = true;
+    let mut input = make_text_input(12, "");
+    input.view.accessible = true;
+    input.view.accessibility_responds_to_interaction = true;
+
+    apply(
+        cx,
+        &store,
+        vec![
+            modal,
+            backdrop,
+            input,
+            insert(10, -1),
+            insert(11, 10),
+            insert(12, 10),
+        ],
+    );
+    // Draw before sync_modal_focus so handles exist, then focus inside the modal.
+    draw(cx, window);
+    focus_node(cx, &store, window, 12);
+
+    next_frame(cx, window);
+    draw(cx, window);
+    assert_eq!(
+        crate::store::test_support::focused_tag(cx, &store, window),
+        Some(12),
+        "sync_modal_focus must not steal focus already inside the modal"
+    );
+
+    // Move focus to the backdrop, then close the modal flag while keeping both nodes mounted.
+    focus_node(cx, &store, window, 11);
+    let mut close = op(MountKind::Update);
+    close.tag = 10;
+    close.component = "View";
+    close.view.accessibility_modal = false;
+    close.view.opacity = 1.0;
+    apply(cx, &store, vec![close]);
+    next_frame(cx, window);
+    draw(cx, window);
+
+    assert_eq!(
+        crate::store::test_support::focused_tag(cx, &store, window),
+        Some(11),
+        "closing modal must not restore focus to the modal's own descendant"
+    );
+}

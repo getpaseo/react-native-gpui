@@ -659,7 +659,7 @@ pub(crate) fn apply_text_input_focus_command_by_tag(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let handle = {
+    let (handle, wait_for_deferred_focus) = {
         let mut tree_mut = tree.borrow_mut();
         let Some(node) = tree_mut.nodes.get_mut(&tag) else {
             return;
@@ -668,10 +668,20 @@ pub(crate) fn apply_text_input_focus_command_by_tag(
             return;
         }
         match node.focus_handle.clone() {
-            Some(handle) => Some(handle),
+            Some(handle) => {
+                if focus {
+                    // A deferred focus is already queued for this newly created handle.
+                    let waiting = node.pending_text_input_focus == Some(true);
+                    (Some(handle), waiting)
+                } else {
+                    // Cancel any deferred focus queued before flush_effects runs.
+                    node.pending_text_input_focus = None;
+                    (Some(handle), false)
+                }
+            }
             None => {
                 node.pending_text_input_focus = Some(focus);
-                None
+                (None, false)
             }
         }
     };
@@ -680,7 +690,9 @@ pub(crate) fn apply_text_input_focus_command_by_tag(
         return;
     };
     if focus {
-        handle.focus(window, cx);
+        if !wait_for_deferred_focus {
+            handle.focus(window, cx);
+        }
     } else if handle.is_focused(window) {
         window.blur(cx);
     }
