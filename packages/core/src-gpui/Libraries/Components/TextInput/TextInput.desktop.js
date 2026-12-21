@@ -7,6 +7,7 @@ import * as React from 'react';
 import { StyleSheet } from 'react-native';
 import * as NativeComponentRegistry from '../../NativeComponent/NativeComponentRegistry';
 import codegenNativeCommands from '../../Utilities/codegenNativeCommands';
+import useMergeRefs from '../../Utilities/useMergeRefs';
 import RCTTextInputViewConfig from './RCTTextInputViewConfig';
 import TextInputState from './TextInputState';
 
@@ -17,6 +18,9 @@ const NativeTextInput = NativeComponentRegistry.get('TextInput', () => ({
 const Commands = codegenNativeCommands({
   supportedCommands: ['focus', 'blur', 'clear', 'setTextAndSelection'],
 });
+
+/** Hosts that already have the `TextInput` methods, so they get them once. */
+const inputsWithMethods = new WeakSet();
 
 /** The `selection` prop or argument with its optional `end` filled in. */
 function toRange(selection) {
@@ -111,6 +115,50 @@ const TextInput = React.forwardRef(function GPUITextInput(props, ref) {
     );
   }, []);
 
+  // As in React Native, the ref is the host instance with the `TextInput`
+  // methods added to it. It runs again for the same instance whenever `ref`
+  // changes.
+  const setHostRef = React.useCallback(
+    instance => {
+      nativeRef.current = instance;
+      if (instance == null || inputsWithMethods.has(instance)) return;
+      inputsWithMethods.add(instance);
+      const setHostNativeProps = instance.setNativeProps;
+      Object.assign(instance, {
+        focus() {
+          Commands.focus(instance);
+        },
+        blur() {
+          Commands.blur(instance);
+        },
+        clear() {
+          Commands.clear(instance);
+        },
+        isFocused() {
+          return focusedRef.current;
+        },
+        getNativeRef() {
+          return instance;
+        },
+        setSelection(start, end) {
+          setTextAndSelection(null, { start, end });
+        },
+        // Fabric keeps what `setNativeProps` sets and merges it into every
+        // later render, so `text` and `selection` go by command instead.
+        setNativeProps({ text: nextText, selection: nextSelection, ...rest }) {
+          if (nextText != null || nextSelection != null) {
+            setTextAndSelection(nextText ?? null, toRange(nextSelection));
+          }
+          if (Object.keys(rest).length > 0) {
+            setHostNativeProps.call(instance, rest);
+          }
+        },
+      });
+    },
+    [setTextAndSelection],
+  );
+  const mergedRef = useMergeRefs(setHostRef, ref);
+
   const controlledText = value == null ? null : text;
   React.useLayoutEffect(() => {
     if (controlledText != null && controlledText !== nativeTextRef.current) {
@@ -140,11 +188,12 @@ const TextInput = React.forwardRef(function GPUITextInput(props, ref) {
       eventCountRef.current = eventCount;
       nativeTextRef.current = nextText;
       setMostRecentEventCount(eventCount);
-      if (value == null) setUncontrolledValue(nextText);
+      // Also while controlled: it is the text if `value` is later removed.
+      setUncontrolledValue(nextText);
       onChangeText?.(nextText);
       onChange?.(event);
     },
-    [onChange, onChangeText, value],
+    [onChange, onChangeText],
   );
   const handleSelectionChange = React.useCallback(
     event => {
@@ -169,49 +218,10 @@ const TextInput = React.forwardRef(function GPUITextInput(props, ref) {
     },
     [onBlur],
   );
-  React.useImperativeHandle(ref, () => {
-    const instance = nativeRef.current;
-    if (instance == null) return null;
-    const setHostNativeProps = instance.setNativeProps;
-    // Preserve the native host instance (and its measure/setNativeProps
-    // methods) while matching RN TextInput's imperative ref API.
-    Object.assign(instance, {
-      focus() {
-        Commands.focus(instance);
-      },
-      blur() {
-        Commands.blur(instance);
-      },
-      clear() {
-        Commands.clear(instance);
-      },
-      isFocused() {
-        return focusedRef.current;
-      },
-      getNativeRef() {
-        return instance;
-      },
-      setSelection(start, end) {
-        setTextAndSelection(null, { start, end });
-      },
-      // Fabric keeps what `setNativeProps` sets and merges it into every later
-      // render, so `text` and `selection` go by command instead.
-      setNativeProps({ text: nextText, selection: nextSelection, ...rest }) {
-        if (nextText != null || nextSelection != null) {
-          setTextAndSelection(nextText ?? null, toRange(nextSelection));
-        }
-        if (Object.keys(rest).length > 0) {
-          setHostNativeProps.call(instance, rest);
-        }
-      },
-    });
-    return instance;
-  }, [setTextAndSelection]);
-
   return (
     <NativeTextInput
       {...nativeProps}
-      ref={nativeRef}
+      ref={mergedRef}
       text={text}
       mostRecentEventCount={mostRecentEventCount}
       selection={initialSelection}

@@ -1,12 +1,13 @@
 import React, { useRef, useState } from 'react';
-import { TextInput, View } from 'react-native';
+import { Text, TextInput, View } from 'react-native';
 
-type KeyPressEvent = { nativeEvent: { key: string } };
+type KeyPressEvent = { nativeEvent: { key: string }; target: unknown };
 
 type InputRef = React.ElementRef<typeof TextInput> & {
   setNativeProps(props: {
     text?: string;
     selection?: { start: number; end: number };
+    style?: { width: number };
   }): void;
 };
 
@@ -19,11 +20,9 @@ const style = {
   color: '#0f172a',
 };
 
-/** Runs `action` when F2 is pressed, so the input keeps its focus and caret. */
-function onF2(action: () => void) {
-  return (event: KeyPressEvent) => {
-    if (event.nativeEvent.key === 'F2') action();
-  };
+/** Runs an action on its key, so the input keeps its focus and caret. */
+function onKey(actions: Record<string, (event: KeyPressEvent) => void>) {
+  return (event: KeyPressEvent) => actions[event.nativeEvent.key]?.(event);
 }
 
 export default function TextInputProgrammaticWritesFixture() {
@@ -34,6 +33,18 @@ export default function TextInputProgrammaticWritesFixture() {
   const [controlled, setControlled] = useState('');
   const [lettersOnly, setLettersOnly] = useState('');
   const [selection, setSelection] = useState({ start: 0, end: 0 });
+  const inline = useRef<InputRef | null>(null);
+  /** Every `setNativeProps` the inline ref has been handed. */
+  const inlineMethods = useRef(new Set<unknown>());
+  const [inlineMethodCount, setInlineMethodCount] = useState(0);
+  const [, setInlineDraft] = useState('');
+  const [released, setReleased] = useState(false);
+  const [held, setHeld] = useState('');
+
+  const writeInline = (props: Parameters<InputRef['setNativeProps']>[0]) => {
+    inline.current?.setNativeProps(props);
+    setInlineMethodCount(inlineMethods.current.size);
+  };
 
   return (
     <View style={{ flex: 1, padding: 16, gap: 8, backgroundColor: '#ffffff' }}>
@@ -42,30 +53,32 @@ export default function TextInputProgrammaticWritesFixture() {
         accessible
         ref={nativeSelection}
         style={style}
-        onKeyPress={onF2(() =>
-          nativeSelection.current?.setNativeProps({
-            selection: { start: 15, end: 15 },
-          }),
-        )}
+        onKeyPress={onKey({
+          F2: () =>
+            nativeSelection.current?.setNativeProps({
+              selection: { start: 15, end: 15 },
+            }),
+        })}
       />
       <TextInput
         testID="writes-set-selection"
         accessible
         ref={command}
         style={style}
-        onKeyPress={onF2(() => command.current?.setSelection?.(2, 2))}
+        onKeyPress={onKey({ F2: () => command.current?.setSelection?.(2, 2) })}
       />
       <TextInput
         testID="writes-native-text"
         accessible
         ref={replace}
         style={style}
-        onKeyPress={onF2(() =>
-          replace.current?.setNativeProps({
-            text: 'check @src/app.ts ',
-            selection: { start: 18, end: 18 },
-          }),
-        )}
+        onKeyPress={onKey({
+          F2: () =>
+            replace.current?.setNativeProps({
+              text: 'check @src/app.ts ',
+              selection: { start: 18, end: 18 },
+            }),
+        })}
       />
       <TextInput
         testID="writes-controlled"
@@ -73,7 +86,7 @@ export default function TextInputProgrammaticWritesFixture() {
         style={style}
         value={controlled}
         onChangeText={setControlled}
-        onKeyPress={onF2(() => setControlled('replaced'))}
+        onKeyPress={onKey({ F2: () => setControlled('replaced') })}
       />
       <TextInput
         testID="writes-rejecting"
@@ -89,14 +102,55 @@ export default function TextInputProgrammaticWritesFixture() {
         defaultValue="world"
         // A new object on every render, as inline props are.
         selection={{ start: selection.start, end: selection.end }}
-        onKeyPress={onF2(() => setSelection({ start: 4, end: 4 }))}
+        onKeyPress={onKey({ F2: () => setSelection({ start: 4, end: 4 }) })}
       />
       <TextInput
         testID="writes-clear"
         accessible
         ref={cleared}
         style={style}
-        onKeyPress={onF2(() => cleared.current?.clear())}
+        onKeyPress={onKey({ F2: () => cleared.current?.clear() })}
+      />
+      <TextInput
+        testID="writes-inline-ref"
+        accessible
+        // A new function on every render, and typing renders this component.
+        ref={node => {
+          inline.current = node as InputRef | null;
+          if (node)
+            inlineMethods.current.add((node as InputRef).setNativeProps);
+        }}
+        style={style}
+        onChangeText={setInlineDraft}
+        onKeyPress={onKey({
+          F2: () => writeInline({ style: { width: 300 } }),
+          F3: () => writeInline({ selection: { start: 2, end: 2 } }),
+          F4: () =>
+            writeInline({
+              selection: { start: 0, end: 0 },
+              style: { width: 200 },
+            }),
+        })}
+      />
+      <Text testID="writes-inline-ref-methods">{inlineMethodCount}</Text>
+      <TextInput
+        testID="writes-no-ref"
+        accessible
+        style={style}
+        onKeyPress={onKey({
+          F2: event =>
+            (event.target as InputRef).setNativeProps({
+              selection: { start: 2, end: 2 },
+            }),
+        })}
+      />
+      <TextInput
+        testID="writes-released"
+        accessible
+        style={style}
+        value={released ? undefined : held}
+        onChangeText={setHeld}
+        onKeyPress={onKey({ F2: () => setReleased(true) })}
       />
     </View>
   );

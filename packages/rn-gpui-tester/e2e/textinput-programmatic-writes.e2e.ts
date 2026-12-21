@@ -22,7 +22,7 @@ beforeAll(async () => {
     offscreen: true,
   });
   await app.setWindowSize(1024, 768);
-  await desktopExpect(app.getByTestId('writes-clear')).toBeVisible();
+  await desktopExpect(app.getByTestId('writes-released')).toBeVisible();
 });
 
 afterAll(() => app?.close());
@@ -48,7 +48,7 @@ async function focusInput(testID: string) {
       await app.press(key);
       await app.waitForIdle();
     },
-    text: () => locator.textContent(),
+    expectText: (text: string) => desktopExpect(locator).toHaveText(text),
   };
 }
 
@@ -58,7 +58,7 @@ test('typing advances after setNativeProps moves the caret', async () => {
   await input.press('f2');
   await input.type('required');
 
-  expect(await input.text()).toBe('abcdefghij12345required');
+  await input.expectText('abcdefghij12345required');
 });
 
 test('setSelection moves the caret once', async () => {
@@ -67,44 +67,44 @@ test('setSelection moves the caret once', async () => {
   await input.press('f2');
   await input.type('XY');
 
-  expect(await input.text()).toBe('heXYllo ');
+  await input.expectText('heXYllo ');
 });
 
 test('setNativeProps replaces text after typing', async () => {
   const input = await focusInput('writes-native-text');
   await input.type('check @f');
   await input.press('f2');
-  expect(await input.text()).toBe('check @src/app.ts ');
+  await input.expectText('check @src/app.ts ');
 
   await input.type('now');
-  expect(await input.text()).toBe('check @src/app.ts now');
+  await input.expectText('check @src/app.ts now');
 });
 
 test('a controlled value replaces text after typing', async () => {
   const input = await focusInput('writes-controlled');
   await input.type('abc');
   await input.press('f2');
-  expect(await input.text()).toBe('replaced');
+  await input.expectText('replaced');
 
   await input.type('!');
-  expect(await input.text()).toBe('replaced!');
+  await input.expectText('replaced!');
 });
 
 test('a controlled value rejects what was typed', async () => {
   const input = await focusInput('writes-rejecting');
   await input.type('a1b2c');
 
-  expect(await input.text()).toBe('abc');
+  await input.expectText('abc');
 });
 
 test('the selection prop applies when its value changes', async () => {
   const input = await focusInput('writes-selection-prop');
   await input.type('ab');
-  expect(await input.text()).toBe('abworld');
+  await input.expectText('abworld');
 
   await input.press('f2');
   await input.type('cd');
-  expect(await input.text()).toBe('abwocdrld');
+  await input.expectText('abwocdrld');
 });
 
 test('clear empties the input after typing', async () => {
@@ -113,5 +113,45 @@ test('clear empties the input after typing', async () => {
   await input.press('f2');
   await input.type('de');
 
-  expect(await input.text()).toBe('de');
+  await input.expectText('de');
+});
+
+test('an inline callback ref keeps one setNativeProps across renders', async () => {
+  const input = await focusInput('writes-inline-ref');
+  const width = async () =>
+    (await app.query('testID', 'writes-inline-ref', true))[0]!.frame.width;
+  await input.type('hello ');
+
+  await input.press('f2');
+  await expect.poll(width).toBe(300);
+  await input.press('f3');
+  await input.type('XY');
+  await input.expectText('heXYllo ');
+
+  await input.press('f4');
+  await expect.poll(width).toBe(200);
+  await input.type('!');
+  await input.expectText('!heXYllo ');
+
+  await desktopExpect(app.getByTestId('writes-inline-ref-methods')).toHaveText(
+    '1',
+  );
+});
+
+test('an input without a ref writes a selection once too', async () => {
+  const input = await focusInput('writes-no-ref');
+  await input.type('hello ');
+  await input.press('f2');
+  await input.type('XY');
+
+  await input.expectText('heXYllo ');
+});
+
+test('letting go of a controlled value keeps what was typed', async () => {
+  const input = await focusInput('writes-released');
+  await input.type('abc');
+  await input.press('f2');
+  await input.type('d');
+
+  await input.expectText('abcd');
 });
