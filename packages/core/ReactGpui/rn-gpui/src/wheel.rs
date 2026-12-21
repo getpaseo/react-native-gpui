@@ -1,7 +1,7 @@
 use crate::events::{self, ModifierState, Target};
 use crate::node_tree::NodeTree;
 use crate::node_view::RNNode;
-use crate::store::store_from;
+use crate::store::{store_from, OverlayHost};
 use gpui::{
     px, AnyWindowHandle, App, AppContext as _, AsyncApp, DispatchPhase, PinchEvent, PlatformInput,
     Point, ScrollDelta, ScrollEvent, TouchPhase, Window,
@@ -174,10 +174,16 @@ fn clipped_out(tree: &NodeTree, tag: i32, page: Point<gpui::Pixels>) -> bool {
     false
 }
 
-/// Where a node sits in paint order: its index among its siblings at each level,
-/// from the root. A later sibling paints over an earlier one, and a node over its
-/// ancestors, which is how the vectors compare.
-fn paint_path(tree: &NodeTree, tag: i32) -> Vec<usize> {
+/// Where a node sits in paint order: its visible portal rank in `OverlayHost`
+/// (above main-surface nodes, with later portals stacked higher), followed by
+/// its index among its siblings at each level from the root. Detached hidden
+/// portals return `None`. A later sibling paints over an earlier one, and a
+/// node over its ancestors, which is how the tuples compare.
+fn paint_path(
+    tree: &NodeTree,
+    overlay_host: &OverlayHost,
+    tag: i32,
+) -> Option<(Option<usize>, Vec<usize>)> {
     let mut path = Vec::new();
     let mut current = tag;
     while let Some(parent_tag) = tree.nodes.get(&current).and_then(|n| n.parent) {
@@ -193,7 +199,16 @@ fn paint_path(tree: &NodeTree, tag: i32) -> Vec<usize> {
         current = parent_tag;
     }
     path.reverse();
-    path
+    if tree.portal_tags.contains(&current) {
+        let rank = overlay_host.portal_rank(current)?;
+        return Some((Some(rank), path));
+    }
+    let surface_id = tree.nodes.get(&current)?.surface_id;
+    let in_surface_root = tree
+        .root_tags
+        .get(&surface_id)
+        .is_some_and(|roots| roots.contains(&current));
+    in_surface_root.then_some((None, path))
 }
 
 static SCROLL_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -262,12 +277,13 @@ fn find_target(cx: &App, position: Point<gpui::Pixels>) -> Option<Target> {
     let store = store_from(cx)?;
     let store = store.read(cx);
     let tree = store.tree.borrow();
+    let overlay_host = store.overlay_host.read(cx);
     let conversion = tree
         .nodes
         .keys()
         .find_map(|&tag| events::target(&tree, tag))?;
     let page = conversion.page(position);
-    let mut hit: Option<(Vec<usize>, i32)> = None;
+    let mut hit: Option<((Option<usize>, Vec<usize>), i32)> = None;
     for (&tag, node) in &tree.nodes {
         if node.view.display_none {
             continue;
@@ -275,7 +291,9 @@ fn find_target(cx: &App, position: Point<gpui::Pixels>) -> Option<Target> {
         if !contains(node, page) || clipped_out(&tree, tag, page) {
             continue;
         }
-        let path = paint_path(&tree, tag);
+        let Some(path) = paint_path(&tree, overlay_host, tag) else {
+            continue;
+        };
         if hit.as_ref().map_or(true, |(best, _)| path > *best) {
             hit = Some((path, tag));
         }
@@ -457,4 +475,211 @@ fn replay(queued: Queued, window: &mut Window, cx: &mut App) {
     STATE.with_borrow_mut(|state| state.replaying = true);
     window.dispatch_event(PlatformInput::Scroll(event), cx);
     STATE.with_borrow_mut(|state| state.replaying = false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::FrameHook;
+    use crate::host::Host;
+    use crate::mount_harness::{apply_ops, op};
+    use crate::store::{
+        LayoutEventOwner, OverlayHost, StoreGlobal, SurfaceRootView, ViewStore, APP_SURFACE_ID,
+    };
+    use gpui::{point, size, Entity, TestAppContext};
+    use rn_gpui_sys::ffi::{MountKind, MountOp, RectF};
+
+    fn make_node(
+        tag: i32,
+        parent: i32,
+        index: i32,
+        component: &'static str,
+        [x, y, w, h]: [f32; 4],
+        change: impl FnOnce(&mut MountOp),
+    ) -> [MountOp; 2] {
+        let mut create = op(MountKind::Create, tag, -1, component);
+        create.frame = RectF { x, y, w, h };
+        change(&mut create);
+        let mut insert = op(MountKind::Insert, tag, parent, component);
+        insert.index = index;
+        [create, insert]
+    }
+
+    fn mount_window(cx: &mut TestAppContext, ops: Vec<[MountOp; 2]>) -> (Entity<ViewStore>, Host) {
+        crate::builtins::modal::register();
+        let overlay_host = cx.new(|_| OverlayHost::new());
+        let window = cx.open_window(size(px(500.0), px(400.0)), {
+            let overlay_host = overlay_host.clone();
+            move |_, _| SurfaceRootView::new(APP_SURFACE_ID).with_overlay_host(overlay_host)
+        });
+        let root = window.root(cx).expect("surface root exists");
+        let host = Host::test_stub();
+        let frame_hook = FrameHook::new(host.clone());
+        let store = cx.new(|cx| {
+            ViewStore::new(
+                host.clone(),
+                window,
+                frame_hook,
+                overlay_host,
+                LayoutEventOwner::ShadowTree,
+                cx,
+            )
+        });
+        cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
+        store.update(cx, |store, _| store.register_root(APP_SURFACE_ID, root));
+        let flat: Vec<MountOp> = ops.into_iter().flatten().collect();
+        apply_ops(cx, &store, flat);
+        cx.update(|cx| {
+            let _ = window.update(cx, |_, window, cx| window.draw(cx));
+        });
+        (store, host)
+    }
+
+    fn dispatch_wheel_at(
+        cx: &mut TestAppContext,
+        store: &Entity<ViewStore>,
+        host: &Host,
+        x: f32,
+        y: f32,
+    ) -> i32 {
+        let window = store.read_with(cx, |store, _| store.window);
+        cx.update(|cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: point(px(x), px(y)),
+                        delta: ScrollDelta::Pixels(point(px(0.0), px(-10.0))),
+                        modifiers: Default::default(),
+                        touch_phase: TouchPhase::Moved,
+                        source: gpui::ScrollSource::Pointer,
+                    }),
+                    cx,
+                );
+            });
+        });
+        STATE.with_borrow_mut(|state| {
+            state.in_flight = None;
+            state.queue.clear();
+            state.after_lift = false;
+            state.replaying = false;
+        });
+        let wheels = host.take_dispatched_wheels();
+        assert_eq!(wheels.len(), 1, "expected one dispatched wheel event");
+        wheels[0].0
+    }
+
+    #[gpui::test]
+    fn visible_portal_wheel_beats_higher_sibling_background(cx: &mut TestAppContext) {
+        let mut ops = vec![make_node(
+            1,
+            -1,
+            0,
+            "View",
+            [0.0, 0.0, 500.0, 400.0],
+            |_| {},
+        )];
+        for i in 0..10 {
+            ops.push(make_node(
+                100 + i,
+                1,
+                i,
+                "View",
+                [0.0, 0.0, 10.0, 10.0],
+                |_| {},
+            ));
+        }
+        ops.push(make_node(
+            110,
+            1,
+            10,
+            "View",
+            [0.0, 0.0, 500.0, 400.0],
+            |op| {
+                op.view.on_wheel = true;
+            },
+        ));
+        ops.push(make_node(
+            200,
+            1,
+            0,
+            "ModalHostView",
+            [0.0, 0.0, 500.0, 400.0],
+            |op| {
+                op.extension_props_json = r#"{"visible":true}"#.into();
+            },
+        ));
+        ops.push(make_node(
+            201,
+            200,
+            0,
+            "View",
+            [0.0, 0.0, 500.0, 400.0],
+            |op| {
+                op.view.on_wheel = true;
+            },
+        ));
+
+        let (store, host) = mount_window(cx, ops);
+        let hit = dispatch_wheel_at(cx, &store, &host, 200.0, 150.0);
+        assert_eq!(
+            hit, 201,
+            "visible portal canvas must win wheel hit-test over background sibling 10"
+        );
+    }
+
+    #[gpui::test]
+    fn stacked_portals_rank_topmost_first_and_preserve_sibling_order(cx: &mut TestAppContext) {
+        let ops = vec![
+            make_node(1, -1, 0, "View", [0.0, 0.0, 500.0, 400.0], |_| {}),
+            make_node(10, 1, 0, "View", [0.0, 0.0, 500.0, 400.0], |op| {
+                op.view.on_wheel = true;
+            }),
+            make_node(11, 1, 1, "View", [0.0, 0.0, 500.0, 400.0], |op| {
+                op.view.on_wheel = true;
+            }),
+            make_node(200, 1, 0, "ModalHostView", [0.0, 0.0, 500.0, 400.0], |op| {
+                op.extension_props_json = r#"{"visible":true}"#.into();
+            }),
+            make_node(201, 200, 0, "View", [0.0, 0.0, 500.0, 400.0], |op| {
+                op.view.on_wheel = true;
+            }),
+            make_node(202, 200, 1, "View", [0.0, 0.0, 500.0, 400.0], |op| {
+                op.view.on_wheel = true;
+            }),
+            make_node(300, 1, 0, "ModalHostView", [0.0, 0.0, 500.0, 400.0], |op| {
+                op.extension_props_json = r#"{"visible":true}"#.into();
+            }),
+            make_node(301, 300, 0, "View", [0.0, 0.0, 500.0, 400.0], |op| {
+                op.view.on_wheel = true;
+            }),
+        ];
+
+        let (store, host) = mount_window(cx, ops);
+        // Top-most portal (300) wins over lower portal (200) even though 200 has sibling 1.
+        assert_eq!(dispatch_wheel_at(cx, &store, &host, 200.0, 150.0), 301);
+
+        // Hiding top-most portal drops hit to lower portal's later sibling (202 > 201).
+        let mut hide_top = op(MountKind::Update, 300, -1, "ModalHostView");
+        hide_top.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 500.0,
+            h: 400.0,
+        };
+        hide_top.extension_props_json = r#"{"visible":false}"#.into();
+        apply_ops(cx, &store, vec![hide_top]);
+        assert_eq!(dispatch_wheel_at(cx, &store, &host, 200.0, 150.0), 202);
+
+        // Hiding lower portal drops hit to main surface's later sibling (11 > 10).
+        let mut hide_bottom = op(MountKind::Update, 200, -1, "ModalHostView");
+        hide_bottom.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 500.0,
+            h: 400.0,
+        };
+        hide_bottom.extension_props_json = r#"{"visible":false}"#.into();
+        apply_ops(cx, &store, vec![hide_bottom]);
+        assert_eq!(dispatch_wheel_at(cx, &store, &host, 200.0, 150.0), 11);
+    }
 }

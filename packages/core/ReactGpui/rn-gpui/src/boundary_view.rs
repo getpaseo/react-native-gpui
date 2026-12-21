@@ -2584,7 +2584,7 @@ fn apply_accessibility_attributes(
                 .collect::<Vec<_>>(),
         );
         #[cfg(feature = "visual-capture")]
-        if std::env::var_os("RN_GPUI_DEBUG_A11Y_TREE").is_some() {
+        if crate::accessibility::debug_a11y_tree_enabled() {
             let snapshot = serde_json::json!({
                 "tag": accessibility_tag,
                 "id": accessibility.test_id,

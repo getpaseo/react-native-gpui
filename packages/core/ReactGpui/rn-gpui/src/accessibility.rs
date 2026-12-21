@@ -4,6 +4,12 @@ use crate::{
 };
 use gpui::{App, FocusHandle, Global, Window};
 use std::collections::HashSet;
+use std::sync::OnceLock;
+
+pub(crate) fn debug_a11y_tree_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RN_GPUI_DEBUG_A11Y_TREE").is_some())
+}
 
 #[derive(Default)]
 struct ModalFocusState {
@@ -60,7 +66,7 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
     let (active, descendants, visible, targets, fallback, focused, has_pending_focus) = {
         let store = store.read(cx);
         #[cfg(feature = "visual-capture")]
-        if std::env::var_os("RN_GPUI_DEBUG_A11Y_TREE").is_some() {
+        if debug_a11y_tree_enabled() {
             log::info!(
                 "[accessibility] sync modal tags={:?}",
                 store.accessibility_modal_tags

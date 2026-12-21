@@ -26,6 +26,8 @@ pub struct Host {
     #[cfg(test)]
     dispatched_events: Arc<Mutex<Vec<(i32, String, serde_json::Value)>>>,
     #[cfg(test)]
+    dispatched_wheels: Arc<Mutex<Vec<(i32, u64, serde_json::Value)>>>,
+    #[cfg(test)]
     frames: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -70,6 +72,7 @@ impl Host {
         Self {
             inner: Arc::new(Mutex::new(cxx::UniquePtr::null())),
             dispatched_events: Arc::new(Mutex::new(Vec::new())),
+            dispatched_wheels: Arc::new(Mutex::new(Vec::new())),
             frames: Arc::default(),
         }
     }
@@ -83,6 +86,11 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn take_dispatched_events(&self) -> Vec<(i32, String, serde_json::Value)> {
         std::mem::take(&mut self.dispatched_events.lock().unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_dispatched_wheels(&self) -> Vec<(i32, u64, serde_json::Value)> {
+        std::mem::take(&mut self.dispatched_wheels.lock().unwrap())
     }
 
     pub fn load_script(&self, bundle: &str, url: &str) -> bool {
@@ -324,7 +332,10 @@ impl Host {
 
     pub fn dispatch_wheel(&self, tag: i32, id: u64, payload: &serde_json::Value) {
         #[cfg(test)]
-        let _ = (self, tag, id, payload);
+        self.dispatched_wheels
+            .lock()
+            .unwrap()
+            .push((tag, id, payload.clone()));
         #[cfg(not(test))]
         self.lock().dispatch_wheel(tag, id, &payload.to_string());
         self.on_render();

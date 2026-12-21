@@ -73,7 +73,7 @@ pub(crate) fn sync_accessibility_active(
     {
         host.emit_device_event_bool("screenReaderChanged", accessibility_active);
     }
-    if std::env::var_os("RN_GPUI_DEBUG_A11Y_TREE").is_some()
+    if crate::accessibility::debug_a11y_tree_enabled()
         && !A11Y_TREE_DUMP_COMPLETE.load(Ordering::Relaxed)
         && A11Y_TREE_DUMP_SCHEDULED
             .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
