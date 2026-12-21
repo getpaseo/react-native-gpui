@@ -66,18 +66,18 @@ async function scrollStrategy(id: string) {
   return props.scrollStrategy;
 }
 
-test('a scroll view holding only translucent leaves keeps the composited scroll', async () => {
-  expect(await scrollStrategy('opacity-scroll-leaf')).toBe('GpuiLayer');
+test('a scroll view holding only translucent leaves draws with direct offset scroll', async () => {
+  expect(await scrollStrategy('opacity-scroll-leaf')).toBe('ManualOffset');
   expect(await faded('opacity-scroll-leaf')).toBeGreaterThan(200);
 });
 
-test('a translucent view is a group only while it holds children', async () => {
+test('a translucent view in a scroll view toggles children without breaking group opacity', async () => {
   expect(await scrollStrategy('opacity-scroll-group')).toBe('ManualOffset');
   await app.getByTestId('opacity-scroll-ungroup').click();
   await desktopExpect(
     app.getByTestId('opacity-scroll-ungroup-label'),
   ).toHaveText('Add child');
-  expect(await scrollStrategy('opacity-scroll-group')).toBe('GpuiLayer');
+  expect(await scrollStrategy('opacity-scroll-group')).toBe('ManualOffset');
   await app.getByTestId('opacity-scroll-ungroup').click();
   await desktopExpect(
     app.getByTestId('opacity-scroll-ungroup-label'),

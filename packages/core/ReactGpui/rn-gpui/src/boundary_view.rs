@@ -1501,19 +1501,23 @@ fn finish_node_render(
                         gpui::ScrollDelta::Pixels(delta) => f32::from(delta.y),
                         gpui::ScrollDelta::Lines(lines) => lines.y * 40.0,
                     };
-                    let moved = {
+                    let (moved, payload, host) = {
                         let mut tree = tree_ti.borrow_mut();
+                        let host = tree.host.clone();
                         if let Some(node) = tree.nodes.get_mut(&tag) {
                             let before = node.input().scroll_y;
-                            crate::builtins::textinput::input::scroll_input_to_node(
+                            let payload = crate::builtins::textinput::input::scroll_input_to_node(
                                 node,
                                 before - delta,
                             );
-                            node.input().scroll_y != before
+                            (node.input().scroll_y != before, payload, host)
                         } else {
-                            false
+                            (false, None, host)
                         }
                     };
+                    if let Some(payload) = payload {
+                        host.dispatch_event(tag, "topScroll", &payload);
+                    }
                     if moved {
                         notify_tag(&tree_ti, tag, cx);
                         cx.stop_propagation();
@@ -1583,9 +1587,14 @@ fn finish_node_render(
         }
     }
 
-    // Gate `.id(tag)` and `a11y` attributes strictly on `accessibility_active`
-    // (or `on_hover` on scroll/window-control elements).
-    let needs_stateful_id = accessibility_active || !hover_on_stateful.is_empty();
+    // Gate `.id(tag)` and `a11y` attributes on `accessibility_active`,
+    // stateful hover listeners, or host/extension components whose inner GPUI
+    // elements may reuse static string element IDs across sibling instances.
+    let has_component_renderer = crate::extensions::component_renderer(&component).is_some();
+    let needs_stateful_id = accessibility_active
+        || !hover_on_stateful.is_empty()
+        || has_host_component
+        || has_component_renderer;
     let element_any = if needs_stateful_id {
         let mut stateful = element.id(tag);
         if !hover_on_stateful.is_empty() {

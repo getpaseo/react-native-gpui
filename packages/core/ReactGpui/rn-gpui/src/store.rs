@@ -364,6 +364,7 @@ impl ViewStore {
                 tree.boundaries.clear();
                 tree.root_tags.clear();
                 tree.portal_tags.clear();
+                tree.scrollbars.clear();
                 tree.enclosing_boundary.clear();
                 tree.focused_tag.set(None);
             }
@@ -411,6 +412,7 @@ impl ViewStore {
                 tree.boundaries.remove(&tag);
                 tree.enclosing_boundary.remove(&tag);
                 tree.portal_tags.remove(&tag);
+                tree.scrollbars.remove(&tag);
                 if tree.focused_tag.get() == Some(tag) {
                     tree.focused_tag.set(None);
                 }
@@ -883,9 +885,17 @@ impl ViewStore {
                     let node = RNNode::from_op(op, surface_id, host_reports, Some(&mut **cx))
                         .with_surface_origin(origin);
                     let wants_boundary = NodeTree::needs_boundary(&node, is_visible_portal);
+                    let is_scrollbar =
+                        node.component == crate::builtins::desktop_scroll_bar::COMPONENT;
                     let component_node =
                         (!observers.is_empty()).then(|| node.component_node_shallow());
-                    self.tree.borrow_mut().nodes.insert(op.tag, node);
+                    {
+                        let mut tree = self.tree.borrow_mut();
+                        tree.nodes.insert(op.tag, node);
+                        if is_scrollbar {
+                            tree.scrollbars.insert(op.tag);
+                        }
+                    }
                     if wants_boundary {
                         let _ = self.ensure_boundary_for(op.tag, surface_id, &store, cx);
                     }
@@ -899,6 +909,7 @@ impl ViewStore {
                 MountKind::Delete => {
                     {
                         let mut tree = self.tree.borrow_mut();
+                        tree.scrollbars.remove(&op.tag);
                         Self::clear_scrollbar_for_tag(&mut tree, op.tag, &mut dirty);
                     }
                     if portal_spec.is_some() {
@@ -1345,6 +1356,13 @@ impl ViewStore {
         }
 
         self.restore_scroll_anchors(anchors, cx);
+        {
+            let mut tree = self.tree.borrow_mut();
+            let scrollbars: Vec<i32> = tree.scrollbars.iter().copied().collect();
+            for bar_tag in scrollbars {
+                Self::sync_scrollbar_for_tag(&mut tree, bar_tag, &mut dirty);
+            }
+        }
         for observer in &observers {
             let tree = self.tree_view(cx);
             observer.after_batch(&tree, &handle, cx);

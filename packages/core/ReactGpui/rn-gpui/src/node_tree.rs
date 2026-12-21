@@ -203,6 +203,10 @@ pub(crate) struct NodeTree {
     pub(crate) root_tags: HashMap<i32, Vec<i32>>,
     /// Tags currently spliced into `OverlayHost` as visible portals.
     pub(crate) portal_tags: HashSet<i32>,
+    /// Mounted `DesktopScrollBar` node tags, synced to their nearest ancestor
+    /// `ScrollView` after each mount batch regardless of insertion order or
+    /// viewport culling.
+    pub(crate) scrollbars: HashSet<i32>,
     /// Cached per-node enclosing boundary tag (`Some(boundary_tag)` for the
     /// nearest strict ancestor boundary, or `None` => `SurfaceRootView`).
     pub(crate) enclosing_boundary: HashMap<i32, Option<i32>>,
@@ -222,6 +226,7 @@ impl NodeTree {
             boundaries: HashMap::new(),
             root_tags: HashMap::new(),
             portal_tags: HashSet::new(),
+            scrollbars: HashSet::new(),
             enclosing_boundary: HashMap::new(),
             roots: HashMap::new(),
             focused_tag: Rc::new(Cell::new(None)),
