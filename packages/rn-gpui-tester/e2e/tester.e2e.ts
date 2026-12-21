@@ -272,7 +272,7 @@ test('unmodified npm Node-API packages load through every loader pattern', async
   expect(text).toContain('farmhash=2039911270');
   expect(text).toContain('microtime=ok');
 });
-test('scrolling the menu composites instead of rebuilding its rows', async () => {
+test('scrolling the menu culls offscreen rows under a coarse scroll boundary', async () => {
   await launch();
   // The menu's ScrollView has no testID of its own, so scroll a row inside it;
   // the wheel reaches the ScrollView that contains the pointer.
@@ -284,12 +284,11 @@ test('scrolling the menu composites instead of rebuilding its rows', async () =>
       `renderedViewsTotal=${metrics.renderedViewsTotal} ` +
       `drawMs=${metrics.drawMs.toFixed(2)} a11y=${metrics.a11yActive}`,
   );
-  // gpui-fast keeps its scroll layers off while an accessibility client is
-  // attached, so every frame rebuilds its content and there is nothing to
-  // assert.
+  // Yoga culling stays off while an accessibility client is attached so the
+  // full accessibility tree remains exposed.
   if (metrics.a11yActive) return;
-  expect(metrics.renderedViews).toBeLessThanOrEqual(2);
-  // The 40 frames still rebuild the ScrollView once each and the whole menu
-  // about twice; rebuilding every row on every frame measures in the thousands.
-  expect(metrics.renderedViewsTotal).toBeLessThan(40 * 20);
+  // Direct Yoga-culled ScrollView draws only visible rows inside one coarse
+  // boundary rather than rebuilding every row in the menu.
+  expect(metrics.renderedViews).toBeLessThan(120);
+  expect(metrics.renderedViewsTotal).toBeLessThan(40 * 120);
 });

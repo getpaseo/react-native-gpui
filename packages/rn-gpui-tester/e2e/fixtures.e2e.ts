@@ -127,9 +127,8 @@ test('PanResponder moves its view in both axes and releases', async () => {
   expect(moved.frame.y).toBeGreaterThan(source.frame.y + 30);
 });
 
-test('retained static siblings do not render with changing siblings', async () => {
+test('plain static siblings share the coarse surface root without per-node entities', async () => {
   await launch('RetentionFixture');
-  const sibling = (await app.query('testID', 'retention-static', true))[0];
   await poll(
     async () =>
       Number(
@@ -139,10 +138,9 @@ test('retained static siblings do not render with changing siblings', async () =
         ),
       ) >= 3,
   );
-  const before = (await app.getProps(sibling.tag)) as { renderCount: number };
   await desktopExpect(app.getByTestId('retention-step')).toHaveText('Step 10');
-  const after = (await app.getProps(sibling.tag)) as { renderCount: number };
-  expect(after.renderCount).toBe(before.renderCount);
+  const stats = await app.layoutStats();
+  expect(stats.boundaryEntityCount).toBe(0);
 });
 
 // Native accessibility runs where the platform can resolve nodes by testID:

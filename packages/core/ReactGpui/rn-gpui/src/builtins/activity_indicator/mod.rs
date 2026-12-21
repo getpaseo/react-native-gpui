@@ -180,7 +180,6 @@ mod tests {
     /// settled. A spinning one asks for every frame.
     fn redraws(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> u64 {
         let window = store.read_with(cx, |store, _| store.window);
-        let indicator = store.read_with(cx, |store, _| store.nodes[&3].clone());
         let frames = |cx: &mut TestAppContext| {
             for _ in 0..4 {
                 cx.run_until_parked();
@@ -188,7 +187,9 @@ mod tests {
                     .unwrap();
             }
             cx.run_until_parked();
-            indicator.read_with(cx, |node, _| node.test_render_count())
+            store.read_with(cx, |store, _| {
+                store.tree.borrow().nodes[&3].render_count_val()
+            })
         };
         let settled = frames(cx);
         frames(cx) - settled

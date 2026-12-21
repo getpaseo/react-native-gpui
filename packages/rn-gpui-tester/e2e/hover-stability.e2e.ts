@@ -48,12 +48,12 @@ test('a pointer jittering under a pointerEvents none overlay stays hovered', asy
   );
 });
 
-test('a scroll view with invisible hover actions scrolls on its layer', async () => {
+test('a scroll view with invisible hover actions scrolls smoothly with coarse boundaries', async () => {
   const [scroll] = await app.query('testID', 'hover-stability-scroll', true);
   const props = (await app.getProps(scroll.tag)) as {
     scrollStrategy: string | null;
   };
-  expect(props.scrollStrategy).toBe('GpuiLayer');
+  expect(props.scrollStrategy).toBe('ManualOffset');
   await app.scroll(scroll.tag, 0, -3, 4, 'moved', 16);
   await app.waitForIdle();
   await app.layoutStats({ reset: true });
@@ -61,5 +61,5 @@ test('a scroll view with invisible hover actions scrolls on its layer', async ()
   await app.waitForIdle();
   const stats = await app.layoutStats({ reset: true });
   expect(stats.layersDemoted).toBe(0);
-  expect(stats.layerFramesComposited).toBeGreaterThan(20);
+  expect(stats.boundaryEntityCount).toBeLessThanOrEqual(4);
 });

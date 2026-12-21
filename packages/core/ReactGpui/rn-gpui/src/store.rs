@@ -1,10 +1,12 @@
+use crate::boundary_view::RNBoundaryView;
 use crate::frame::FrameHook;
 use crate::host::Host;
-use crate::node_view::{inherit, InheritInput, Inherited, RNNodeView};
+use crate::node_tree::{notify_tag, DirtyBoundaries, FocusRegistry, NodeTree};
+use crate::node_view::{inherit, InheritInput, Inherited, RNNode};
 use gpui::deferred;
 use gpui::{
     div, point, prelude::*, px, AnyWindowHandle, App, Context, Entity, Global, IntoElement,
-    MouseButton, NavigationDirection, Pixels, Point, Subscription, Window,
+    MouseButton, NavigationDirection, Pixels, Point, Subscription, WeakEntity, Window,
 };
 use rn_gpui_sys::ffi::{MountBatch, MountKind, MountOp};
 use std::cell::{Cell, RefCell};
@@ -22,10 +24,26 @@ pub(crate) fn benchmark_mode() -> Option<&'static str> {
 pub const APP_SURFACE_ID: i32 = 1;
 
 pub struct StoreGlobal(pub Entity<ViewStore>);
+impl Global for StoreGlobal {}
+
+/// Static global holding the shared `NodeTree`, `FocusRegistry`, and weak
+/// `ViewStore` handle. Set once when `ViewStore` is constructed and never
+/// mutated, so `SurfaceRootView::render()` and `NativeRootRenderer::content()`
+/// can read `NodeTree` without ever calling `store.read(cx)`.
+pub(crate) struct TreeGlobal {
+    pub(crate) tree: Rc<RefCell<NodeTree>>,
+    pub(crate) focus_registry: WeakEntity<FocusRegistry>,
+    pub(crate) store: WeakEntity<ViewStore>,
+}
+impl Global for TreeGlobal {}
+
+pub(crate) fn tree_from(cx: &App) -> Option<Rc<RefCell<NodeTree>>> {
+    cx.try_global::<TreeGlobal>()
+        .map(|global| global.tree.clone())
+}
 
 /// How often a surface is sent a new size during a live resize.
 const RESIZE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-impl Global for StoreGlobal {}
 
 /// The queue every host component report goes into, and the store's one
 /// delivery point for them.
@@ -34,21 +52,12 @@ pub(crate) type HostReportQueue = crate::host_component::HostReportQueue;
 /// How a surface's root is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceKind {
-    /// The root of a window: the menu bar, the overlay slot, the performance
-    /// monitor and the app key context belong to it.
     Window,
-    /// Shown above a window's content through its overlay slot (LogBox).
     Overlay,
-    /// Owned by a `ReactSurface`: GPUI places it inside any tree, and it carries
-    /// none of the window's chrome.
     Embedded,
 }
 
 /// Which layer dispatches `topLayout` for laid-out nodes.
-///
-/// Fabric's `ShadowTree::emitLayoutEvents` already emits `topLayout` when
-/// `BaseViewProps::onLayout` is set; Loom has no `ShadowTree`, so `ViewStore`
-/// dispatches `topLayout` from mount ops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutEventOwner {
     ShadowTree,
@@ -71,15 +80,14 @@ pub struct ViewStore {
     pub frame_hook: FrameHook,
     pub window: AnyWindowHandle,
     pub windows: HashMap<i32, AnyWindowHandle>,
-    /// Fabric tags are unique across the surfaces of one React instance.
-    pub nodes: HashMap<i32, Entity<RNNodeView>>,
+    /// Plain Fabric node arena + coarse GPUI boundary entities.
+    pub(crate) tree: Rc<RefCell<NodeTree>>,
+    /// Zero-render entity owning `Window` focus/blur subscriptions.
+    pub(crate) focus_registry: Entity<FocusRegistry>,
     pub(crate) accessibility_modal_tags: BTreeSet<i32>,
     pub roots: HashMap<i32, Entity<SurfaceRootView>>,
     pub primary_surface_id: i32,
-    /// The size each surface's root was laid out at, as the last mount batch
-    /// reported it. A `FitContent` surface reads this to size its leaf.
     pub surface_content_sizes: HashMap<i32, (f32, f32)>,
-    /// Embedded surfaces that report their content size, by surface id.
     surface_size_observers: HashMap<
         i32,
         (
@@ -87,56 +95,28 @@ pub struct ViewStore {
             gpui::WeakEntity<crate::surface::ReactSurface>,
         ),
     >,
-    /// Where each embedded surface's box is in its window, shared with its nodes.
     surface_origins: HashMap<i32, crate::surface::SurfaceOrigin>,
     pub overlay_host: Entity<OverlayHost>,
-    /// Interior mutability on purpose: pointer movement must not update the store
-    /// entity, which nearly every node reads while rendering.
     pub hovered: RefCell<Vec<i32>>,
     pub pointer: Cell<Point<Pixels>>,
-    /// Whether the pointer is over the window, as the last pointer event left it.
     pub pointer_inside: Cell<bool>,
-    /// The mouse buttons held, as the DOM's `buttons` mask: 1 left, 2 right, 4 middle.
     pub(crate) buttons_held: Cell<i32>,
-    /// Where a press of a button other than the left one started, which its
-    /// moves and its release follow.
     pub(crate) button_target: RefCell<Option<crate::events::Target>>,
     pub(crate) hover_retarget_pending: Rc<Cell<bool>>,
-    /// When a user scroll last moved content, until it has settled and hover
-    /// has been worked out against where it came to rest.
     pub(crate) scrolled_at: Rc<Cell<Option<std::time::Instant>>>,
-    /// Nodes a transition was started on and has not been seen to finish, for
-    /// the test driver to keep drawing without scanning every node.
     pub(crate) transitioning: RefCell<std::collections::HashSet<i32>>,
     pub top_inset: f32,
-    /// Target fixed at primary-button down. RN keeps a touch's target stable
-    /// across drags, so responder moves/releases must still reach this node
-    /// after the pointer leaves its bounds.
     pub active_touch_target: Option<crate::events::Target>,
-    /// The screen whose Escape dismissal already announced its lifecycle
-    /// events. The following Fabric Remove should not announce it twice.
     pub(crate) retained_subtrees: HashMap<i32, Vec<i32>>,
-    /// What a `TreeView` reports about each mounted node, kept in step with
-    /// `nodes` as a batch is applied.
-    ///
-    /// Building this on demand copies every node in the tree, so doing it once
-    /// per insert and once per remove made a first mount of N nodes cost O(N²).
-    /// A batch now writes the entries it touches, and a hook borrows the map.
     snapshots: HashMap<i32, crate::extensions::NodeSnapshot>,
     log_mount_ops: bool,
-    /// A dropped `Subscription` unsubscribes, so the store owns it.
     pub window_bounds_subscription: Option<Subscription>,
-    /// The main window's maximized / minimized / fullscreen observer.
     pub window_state_subscription: Option<Subscription>,
     pub window_appearance_subscription: Option<Subscription>,
     pub navigation_keyboard_subscription: Option<Subscription>,
-    /// Every host component report waiting to be applied, in order.
     pub(crate) host_reports: HostReportQueue,
-    /// When each surface was last sent a size.
     resizes_in_flight: HashMap<i32, std::time::Instant>,
-    /// The latest size of each surface held back until then.
     pending_resizes: HashMap<i32, (f32, f32, f32)>,
-    /// The latest size each surface was given, in React's points.
     sent_sizes: HashMap<i32, (f32, f32)>,
 }
 
@@ -147,16 +127,31 @@ impl ViewStore {
         frame_hook: FrameHook,
         overlay_host: Entity<OverlayHost>,
         layout_event_owner: LayoutEventOwner,
+        cx: &mut Context<Self>,
     ) -> Self {
         let window = window.into();
         note_surface_window(APP_SURFACE_ID, Some(window));
+        let tree = Rc::new(RefCell::new(NodeTree::new(
+            host.clone(),
+            frame_hook.clone(),
+        )));
+        let focused_tag = tree.borrow().focused_tag.clone();
+        let focus_registry = cx.new(|_| {
+            FocusRegistry::new(tree.clone(), host.clone(), frame_hook.clone(), focused_tag)
+        });
+        cx.set_global(TreeGlobal {
+            tree: tree.clone(),
+            focus_registry: focus_registry.downgrade(),
+            store: cx.entity().downgrade(),
+        });
         Self {
             host,
             layout_event_owner,
             frame_hook,
             window,
             windows: HashMap::from([(APP_SURFACE_ID, window)]),
-            nodes: HashMap::new(),
+            tree,
+            focus_registry,
             accessibility_modal_tags: BTreeSet::new(),
             roots: HashMap::new(),
             primary_surface_id: APP_SURFACE_ID,
@@ -188,7 +183,53 @@ impl ViewStore {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn boundary_stats(&self, _cx: &App) -> (usize, usize) {
+        self.tree.borrow().boundary_stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn node_render_count(&self, tag: i32, _cx: &App) -> u64 {
+        self.tree
+            .borrow()
+            .nodes
+            .get(&tag)
+            .map_or(0, RNNode::render_count_val)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_render_count(&self, surface_id: i32, cx: &App) -> u64 {
+        self.roots
+            .get(&surface_id)
+            .map_or(0, |root| root.read(cx).render_count.get())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn node_scroll_offset(&self, tag: i32, _cx: &App) -> Point<f32> {
+        self.tree
+            .borrow()
+            .nodes
+            .get(&tag)
+            .map_or_else(Point::default, RNNode::scroll_offset)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notify_all_boundaries(&self, cx: &mut Context<Self>) {
+        let boundaries: Vec<_> = self.tree.borrow().boundaries.values().cloned().collect();
+        for boundary in boundaries {
+            boundary.update(cx, |_, cx| cx.notify());
+        }
+        let roots: Vec<_> = self.roots.values().cloned().collect();
+        for root in roots {
+            root.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     pub fn register_root(&mut self, surface_id: i32, root: Entity<SurfaceRootView>) {
+        self.tree
+            .borrow_mut()
+            .roots
+            .insert(surface_id, root.downgrade());
         self.roots.insert(surface_id, root);
     }
 
@@ -217,9 +258,6 @@ impl ViewStore {
             .collect()
     }
 
-    /// Fabric references the `RootView` as a parent that is never itself mounted,
-    /// so the root view is created the first time a node is spliced into it.
-    /// Lets `observer` be told when `surface_id`'s root changes size.
     pub fn observe_surface_content_size(
         &mut self,
         surface_id: i32,
@@ -233,7 +271,6 @@ impl ViewStore {
             .insert(surface_id, (observer, surface));
     }
 
-    /// The root entity for `surface_id`, making one if needed.
     pub fn ensure_root(
         &mut self,
         surface_id: i32,
@@ -242,9 +279,6 @@ impl ViewStore {
         self.root_for(surface_id, cx)
     }
 
-    /// The root of an embedded surface: a surface GPUI places inside its own
-    /// tree. Unlike the root a mount batch creates for an unknown surface, it is
-    /// not shown through the overlay slot, and it carries no window chrome.
     pub fn ensure_embedded_root(
         &mut self,
         surface_id: i32,
@@ -254,18 +288,18 @@ impl ViewStore {
             return root.clone();
         }
         let root = cx.new(|_| SurfaceRootView::with_kind(surface_id, SurfaceKind::Embedded));
+        self.tree
+            .borrow_mut()
+            .roots
+            .insert(surface_id, root.downgrade());
         self.roots.insert(surface_id, root.clone());
         root
     }
 
-    /// Uses `origin` as the box of `surface_id` in its window. Called before the
-    /// surface's first node mounts, so each node shares the cell.
     pub fn use_surface_origin(&mut self, surface_id: i32, origin: crate::surface::SurfaceOrigin) {
         self.surface_origins.insert(surface_id, origin);
     }
 
-    /// The origin cell nodes of `surface_id` share. A surface that was never
-    /// placed by GPUI (a window root) keeps the zero origin it starts with.
     fn origin_for(&mut self, surface_id: i32) -> crate::surface::SurfaceOrigin {
         self.surface_origins.entry(surface_id).or_default().clone()
     }
@@ -274,9 +308,6 @@ impl ViewStore {
         if let Some(root) = self.roots.get(&surface_id) {
             return root.clone();
         }
-        // A surface with no registered window belongs to the main window. That
-        // covers LogBox (surface 2), which C++ starts directly, and any surface
-        // that mounted before the window registry adopted it.
         let window = self.window_for(surface_id).unwrap_or(self.window);
         let overlay = surface_id != self.primary_surface_id && window == self.window;
         let kind = if overlay {
@@ -285,6 +316,10 @@ impl ViewStore {
             SurfaceKind::Window
         };
         let root = cx.new(|_| SurfaceRootView::with_kind(surface_id, kind));
+        self.tree
+            .borrow_mut()
+            .roots
+            .insert(surface_id, root.downgrade());
         self.roots.insert(surface_id, root.clone());
         if overlay {
             log::info!("[store] surface {surface_id} registered as an overlay");
@@ -296,15 +331,43 @@ impl ViewStore {
         root
     }
 
-    /// Fabric emits no `Delete` mutations for a dying surface. On a reload every
-    /// node must go, or the new instance would reuse tags on top of the stale tree.
+    fn ensure_boundary_for(
+        &self,
+        tag: i32,
+        _surface_id: i32,
+        store: &WeakEntity<ViewStore>,
+        cx: &mut Context<Self>,
+    ) -> Entity<RNBoundaryView> {
+        if let Some(existing) = self.tree.borrow().boundaries.get(&tag).cloned() {
+            return existing;
+        }
+        let tree = self.tree.clone();
+        let focus_registry = self.focus_registry.downgrade();
+        let store = store.clone();
+        let entity = cx.new(|_| RNBoundaryView::new(tag, tree, focus_registry, store));
+        self.tree
+            .borrow_mut()
+            .boundaries
+            .insert(tag, entity.clone());
+        entity
+    }
+
     pub fn surface_stopped(&mut self, surface_id: i32, cx: &mut Context<Self>) {
         if surface_id == rn_gpui_sys::ALL_SURFACES {
+            let count = self.tree.borrow().nodes.len();
             log::info!(
-                "[store] React instance going away: dropping {} nodes and every root child",
-                self.nodes.len()
+                "[store] React instance going away: dropping {count} nodes and every root child"
             );
-            self.nodes.clear();
+            {
+                let mut tree = self.tree.borrow_mut();
+                tree.nodes.clear();
+                tree.boundaries.clear();
+                tree.root_tags.clear();
+                tree.portal_tags.clear();
+                tree.scrollbars.clear();
+                tree.enclosing_boundary.clear();
+                tree.focused_tag.set(None);
+            }
             self.snapshots.clear();
             self.accessibility_modal_tags.clear();
             self.hovered.borrow_mut().clear();
@@ -326,9 +389,11 @@ impl ViewStore {
         }
 
         let stale: Vec<i32> = self
+            .tree
+            .borrow()
             .nodes
             .iter()
-            .filter(|(_, node)| node.read(cx).surface_id == surface_id)
+            .filter(|(_, node)| node.surface_id == surface_id)
             .map(|(tag, _)| *tag)
             .collect();
         let dropped = stale.len();
@@ -340,8 +405,22 @@ impl ViewStore {
             self.active_touch_target = None;
             crate::interaction::clear();
         }
-        for tag in stale {
-            self.nodes.remove(&tag);
+        {
+            let mut tree = self.tree.borrow_mut();
+            for &tag in &stale {
+                tree.nodes.remove(&tag);
+                tree.boundaries.remove(&tag);
+                tree.enclosing_boundary.remove(&tag);
+                tree.portal_tags.remove(&tag);
+                tree.scrollbars.remove(&tag);
+                if tree.focused_tag.get() == Some(tag) {
+                    tree.focused_tag.set(None);
+                }
+            }
+            tree.root_tags.remove(&surface_id);
+            tree.roots.remove(&surface_id);
+        }
+        for &tag in &stale {
             crate::live_scroll::remove(tag);
             self.snapshots.remove(&tag);
             self.accessibility_modal_tags.remove(&tag);
@@ -350,7 +429,7 @@ impl ViewStore {
                 cx.notify();
             });
         }
-        let live: HashSet<i32> = self.nodes.keys().copied().collect();
+        let live: HashSet<i32> = self.tree.borrow().nodes.keys().copied().collect();
         self.hovered.borrow_mut().retain(|tag| live.contains(tag));
         if let Some(root) = self.roots.remove(&surface_id) {
             self.overlay_host.update(cx, |host, cx| {
@@ -367,7 +446,6 @@ impl ViewStore {
         cx.notify();
     }
 
-    /// Redraws the surfaces of a window whose layout changed outside React.
     pub fn notify_window_roots(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
         for surface_id in self.surfaces_in_window(window) {
             let root = self.root_for(surface_id, cx);
@@ -375,11 +453,6 @@ impl ViewStore {
         }
     }
 
-    /// Sizes each surface of `window`. A live resize reports a size every
-    /// frame, faster than React commits the layout of a large tree, and the
-    /// queued commits trip React's nested update limit; so a surface gets a
-    /// new size at most every [`RESIZE_INTERVAL`], and the latest one waits
-    /// for the end of it.
     pub fn resize_window(
         &mut self,
         window: AnyWindowHandle,
@@ -388,9 +461,6 @@ impl ViewStore {
         scale: f32,
         cx: &mut Context<Self>,
     ) {
-        // Per surface, not per call: the menu bar can be hidden in one window and
-        // shown in another, so the inset has to follow the window the surface
-        // belongs to.
         for surface_id in self.surfaces_in_window(window) {
             let frame = crate::desktop::window_frame::insets_of(surface_id);
             let zoom = crate::desktop::zoom::get(surface_id);
@@ -419,16 +489,12 @@ impl ViewStore {
         }
     }
 
-    /// Whether a surface still has a size held back from React: the resize
-    /// interval has not ended, so its layout has not been asked for yet.
     pub fn has_pending_resize(&self) -> bool {
         !self.pending_resizes.is_empty()
     }
 
-    /// Whether React has laid `window`'s surfaces out at the size they were
-    /// last given: none has a size held back, and the top views of each fill
-    /// it. A surface given no size since it started has nothing to wait for.
     pub fn window_layout_matches_size(&self, window: AnyWindowHandle, cx: &gpui::App) -> bool {
+        let tree = self.tree.borrow();
         self.surfaces_in_window(window)
             .into_iter()
             .all(|surface_id| {
@@ -441,11 +507,13 @@ impl ViewStore {
                 ) else {
                     return true;
                 };
-                let children = &root.read(cx).children;
-                children.is_empty()
-                    || children.iter().any(|(_, node)| {
-                        let frame = node.read(cx).frame;
-                        (frame.w - width).abs() <= 0.5 && (frame.h - height).abs() <= 0.5
+                let root_tags = &root.read(cx).root_tags;
+                root_tags.is_empty()
+                    || root_tags.iter().any(|tag| {
+                        tree.nodes.get(tag).is_some_and(|node| {
+                            (node.frame.w - width).abs() <= 0.5
+                                && (node.frame.h - height).abs() <= 0.5
+                        })
                     })
             })
     }
@@ -461,7 +529,6 @@ impl ViewStore {
         self.host.set_surface_size(surface_id, width, height, scale);
     }
 
-    /// Sends the size held back for `surface_id`, if any.
     fn flush_resize(&mut self, surface_id: i32) {
         self.resizes_in_flight.remove(&surface_id);
         if let Some((width, height, scale)) = self.pending_resizes.remove(&surface_id) {
@@ -469,7 +536,6 @@ impl ViewStore {
         }
     }
 
-    /// Sends the size held back for `surface_id` once the interval is over.
     fn flush_resize_later(&mut self, surface_id: i32, cx: &mut Context<Self>) {
         cx.spawn(async move |store, cx| {
             cx.background_executor().timer(RESIZE_INTERVAL).await;
@@ -488,46 +554,47 @@ impl ViewStore {
         .detach();
     }
 
-    /// Carries a change in whether `parent` is painted as a group, after a
-    /// child was inserted into it or removed from it, to its ancestors.
     fn carry_child_effect_group_change(
         &mut self,
         surface_id: i32,
-        parent: &Entity<RNNodeView>,
+        parent_tag: i32,
         effects: i64,
+        dirty: &mut DirtyBoundaries,
         cx: &mut Context<Self>,
     ) {
         let (counted, grandparent) = {
-            let parent = parent.read(cx);
-            (parent.native_surface_counted, parent.parent_tag_cached())
+            let tree = self.tree.borrow();
+            tree.nodes.get(&parent_tag).map_or((false, None), |parent| {
+                (parent.native_surface_counted, parent.parent)
+            })
         };
         if counted {
-            self.carry_native_surface_delta(surface_id, grandparent, 0, effects, cx);
+            self.carry_native_surface_delta(surface_id, grandparent, 0, effects, dirty, cx);
         }
     }
 
-    /// Carries `native` more native surfaces and `effects` more nodes painted
-    /// as groups from `parent_tag` up to the surface root.
     fn carry_native_surface_delta(
         &mut self,
         surface_id: i32,
         parent_tag: Option<i32>,
         native: i64,
         effects: i64,
+        dirty: &mut DirtyBoundaries,
         cx: &mut Context<Self>,
     ) {
         if native == 0 && effects == 0 {
             return;
         }
-        let mut parent = parent_tag;
-        while let Some(tag) = parent {
-            let Some(node) = self.nodes.get(&tag).cloned() else {
-                break;
-            };
-            crate::counters::bump(crate::counters::Counter::NativeSurfaceWalkNodes);
-            let mut next = None;
-            node.update(cx, |node, cx| {
-                next = node.parent_tag_cached();
+        {
+            let mut tree = self.tree.borrow_mut();
+            let mut parent = parent_tag;
+            let mut crossed_tags = Vec::new();
+            while let Some(tag) = parent {
+                let Some(node) = tree.nodes.get_mut(&tag) else {
+                    break;
+                };
+                crate::counters::bump(crate::counters::Counter::NativeSurfaceWalkNodes);
+                let next = node.parent;
                 let mut crossed = false;
                 if native > 0 {
                     crossed |= node.add_native_surface_descendants(native as u32);
@@ -540,10 +607,13 @@ impl ViewStore {
                     crossed |= node.sub_effect_group_descendants((-effects) as u32);
                 }
                 if crossed {
-                    cx.notify();
+                    crossed_tags.push(tag);
                 }
-            });
-            parent = next;
+                parent = next;
+            }
+            for tag in crossed_tags {
+                dirty.mark_tag(&tree, tag);
+            }
         }
         if native == 0 {
             return;
@@ -562,88 +632,133 @@ impl ViewStore {
         }
     }
 
-    /// Claims what `tag`'s subtree owes, so it is counted exactly once: its
-    /// native surfaces and its nodes painted as groups.
-    fn claim_native_surface_contribution(
-        &mut self,
-        tag: i32,
-        cx: &mut Context<Self>,
-    ) -> (u32, u32) {
-        let Some(node) = self.nodes.get(&tag).cloned() else {
+    fn claim_native_surface_contribution(&mut self, tag: i32) -> (u32, u32) {
+        let mut tree = self.tree.borrow_mut();
+        let Some(node) = tree.nodes.get_mut(&tag) else {
             return (0, 0);
         };
-        let (counted, native, effects) = {
-            let node = node.read(cx);
-            (
-                node.native_surface_counted,
-                node.native_surface_descendants,
-                node.effect_group_descendants,
-            )
-        };
-        if !counted {
+        if !node.native_surface_counted {
             return (0, 0);
         }
-        node.update(cx, |node, _cx| {
-            node.take_native_surface_contribution();
-        });
+        let effects = node.effect_group_descendants;
+        let native = node.take_native_surface_contribution();
         (native, effects)
     }
 
-    /// Adds what `tag`'s subtree contributes to its ancestors.
     fn add_native_surface_to_ancestors(
         &mut self,
         surface_id: i32,
         tag: i32,
         parent_tag: Option<i32>,
+        dirty: &mut DirtyBoundaries,
         cx: &mut Context<Self>,
     ) {
-        let Some(node) = self.nodes.get(&tag).cloned() else {
-            return;
-        };
-        let (counted, native, effects) = {
-            let node = node.read(cx);
+        let contribution = {
+            let mut tree = self.tree.borrow_mut();
+            let Some(node) = tree.nodes.get_mut(&tag) else {
+                return;
+            };
+            if node.native_surface_counted {
+                return;
+            }
+            node.mark_native_surface_counted();
             (
-                node.native_surface_counted,
                 node.native_surface_descendants,
                 node.effect_group_descendants,
             )
         };
-        if counted {
-            return;
-        }
-        node.update(cx, |node, _cx| node.mark_native_surface_counted());
         self.carry_native_surface_delta(
             surface_id,
             parent_tag,
-            i64::from(native),
-            i64::from(effects),
+            i64::from(contribution.0),
+            i64::from(contribution.1),
+            dirty,
             cx,
         );
     }
 
-    /// Takes what `tag`'s subtree contributes back off its ancestors.
     fn remove_native_surface_from_ancestors(
         &mut self,
         surface_id: i32,
         tag: i32,
         parent_tag: Option<i32>,
+        dirty: &mut DirtyBoundaries,
         cx: &mut Context<Self>,
     ) {
-        let (native, effects) = self.claim_native_surface_contribution(tag, cx);
+        let (native, effects) = self.claim_native_surface_contribution(tag);
         self.carry_native_surface_delta(
             surface_id,
             parent_tag,
             -i64::from(native),
             -i64::from(effects),
+            dirty,
             cx,
         );
     }
 
-    /// Fabric emits `Create`/`Update` before the `Insert` that splices a node in,
-    /// so a parent always exists when its children arrive.
-    /// Works out what the pointer is over again once the tree it is over has
-    /// changed, the way a browser does after a layout: a view that mounts under
-    /// a still pointer is hovered without the pointer moving.
+    /// Syncs a `DesktopScrollBar` child's spec to its nearest ancestor `ScrollView`.
+    fn sync_scrollbar_for_tag(tree: &mut NodeTree, bar_tag: i32, dirty: &mut DirtyBoundaries) {
+        let (spec, mut cursor) = match tree.nodes.get(&bar_tag) {
+            Some(node) if node.component == crate::builtins::desktop_scroll_bar::COMPONENT => (
+                crate::scroll_indicator::ScrollbarSpec::from_props(&node.extension_props),
+                node.parent,
+            ),
+            _ => return,
+        };
+        while let Some(ancestor_tag) = cursor {
+            let is_scroll = tree
+                .nodes
+                .get(&ancestor_tag)
+                .is_some_and(|n| n.scroll.is_some());
+            if is_scroll {
+                let changed = {
+                    let node = tree.nodes.get_mut(&ancestor_tag).unwrap();
+                    let parts = node.parts_mut();
+                    if parts.scrollbar != spec || parts.scrollbar_tag != Some(bar_tag) {
+                        parts.scrollbar = spec;
+                        parts.scrollbar_tag = Some(bar_tag);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    dirty.mark_tag(tree, ancestor_tag);
+                }
+                return;
+            }
+            cursor = tree.nodes.get(&ancestor_tag).and_then(|n| n.parent);
+        }
+    }
+
+    /// Clears a removed/deleted `DesktopScrollBar` from its ancestor `ScrollView`.
+    fn clear_scrollbar_for_tag(tree: &mut NodeTree, bar_tag: i32, dirty: &mut DirtyBoundaries) {
+        let mut cursor = match tree.nodes.get(&bar_tag) {
+            Some(node) if node.component == crate::builtins::desktop_scroll_bar::COMPONENT => {
+                node.parent
+            }
+            _ => return,
+        };
+        while let Some(ancestor_tag) = cursor {
+            let matches = tree.nodes.get(&ancestor_tag).is_some_and(|n| {
+                n.scroll_parts
+                    .as_ref()
+                    .is_some_and(|parts| parts.scrollbar_tag == Some(bar_tag))
+            });
+            if matches {
+                if let Some(node) = tree.nodes.get_mut(&ancestor_tag) {
+                    if let Some(parts) = node.scroll_parts.as_deref_mut() {
+                        parts.scrollbar = Default::default();
+                        parts.scrollbar_tag = None;
+                    }
+                }
+                dirty.mark_tag(tree, ancestor_tag);
+                return;
+            }
+            cursor = tree.nodes.get(&ancestor_tag).and_then(|n| n.parent);
+        }
+    }
+
     pub(crate) fn schedule_hover_retarget(&self, cx: &mut Context<Self>) {
         if !self.pointer_inside.get()
             || self.active_touch_target.is_some()
@@ -661,20 +776,19 @@ impl ViewStore {
         });
     }
 
-    /// Whether `batch` is only Fabric handing scroll views back the offsets it
-    /// was told once they came to rest.
-    fn is_scroll_echo(&self, batch: &MountBatch, cx: &App) -> bool {
+    fn is_scroll_echo(&self, batch: &MountBatch) -> bool {
         let resizes = batch.has_content_size
             && self.surface_content_sizes.get(&batch.surface_id)
                 != Some(&(batch.content_width, batch.content_height));
+        let tree = self.tree.borrow();
         !resizes
             && !batch.ops.is_empty()
             && batch.ops.iter().all(|op| {
                 op.kind == MountKind::Update
-                    && self
+                    && tree
                         .nodes
                         .get(&op.tag)
-                        .is_some_and(|node| node.read(cx).is_scroll_echo(op))
+                        .is_some_and(|node| node.is_scroll_echo(op))
             })
     }
 
@@ -699,7 +813,7 @@ impl ViewStore {
         let store = cx.entity().downgrade();
         let commands: std::sync::Arc<std::sync::Mutex<Vec<crate::extensions::Command>>> =
             Default::default();
-        let handle = crate::extensions::StoreHandle::queued(store, commands.clone());
+        let handle = crate::extensions::StoreHandle::queued(store.clone(), commands.clone());
         let host_reports = self.host_reports.clone();
         let observers = crate::extensions::observers_reading(&batch);
         if !observers.is_empty() {
@@ -736,18 +850,20 @@ impl ViewStore {
             let pending: Vec<i32> =
                 PENDING_RETAIN.with(|pending| pending.borrow_mut().drain().collect());
             for tag in pending {
-                self.retain_subtree(tag, cx);
+                self.retain_subtree(tag);
             }
         }
-        let anchors = self.capture_scroll_anchors(cx);
+        let anchors = self.capture_scroll_anchors();
+        let mut dirty = DirtyBoundaries::default();
+
         for op in batch.ops.iter() {
+            let portal_spec = crate::extensions::component_portal(
+                &op.component,
+                &crate::extensions::parse_extension_props(&op.extension_props_json),
+            );
+            let is_visible_portal = portal_spec.as_ref().is_some_and(|portal| portal.visible);
             match op.kind {
                 MountKind::Create | MountKind::Update => {
-                    let is_visible_portal = crate::extensions::component_portal(
-                        &op.component,
-                        &crate::extensions::parse_extension_props(&op.extension_props_json),
-                    )
-                    .is_some_and(|portal| portal.visible);
                     if op.view.accessibility_modal || is_visible_portal {
                         self.accessibility_modal_tags.insert(op.tag);
                     } else {
@@ -766,14 +882,24 @@ impl ViewStore {
                 MountKind::Create => {
                     let host_reports = host_reports.clone();
                     let origin = self.origin_for(surface_id);
-                    let node = cx.new(|cx| {
-                        RNNodeView::from_op(op, surface_id, host_reports, Some(&mut **cx))
-                            .with_surface_origin(origin)
-                    });
-                    self.nodes.insert(op.tag, node.clone());
-                    self.record_subtree_nodes(&[op.tag], cx);
+                    let node = RNNode::from_op(op, surface_id, host_reports, Some(&mut **cx))
+                        .with_surface_origin(origin);
+                    let wants_boundary = NodeTree::needs_boundary(&node, is_visible_portal);
+                    let is_scrollbar =
+                        node.component == crate::builtins::desktop_scroll_bar::COMPONENT;
                     let component_node =
-                        (!observers.is_empty()).then(|| node.read(cx).component_node_shallow());
+                        (!observers.is_empty()).then(|| node.component_node_shallow());
+                    {
+                        let mut tree = self.tree.borrow_mut();
+                        tree.nodes.insert(op.tag, node);
+                        if is_scrollbar {
+                            tree.scrollbars.insert(op.tag);
+                        }
+                    }
+                    if wants_boundary {
+                        let _ = self.ensure_boundary_for(op.tag, surface_id, &store, cx);
+                    }
+                    self.record_subtree_nodes(&[op.tag]);
                     for observer in &observers {
                         let component_node = component_node.as_ref().expect("observers");
                         observer.on_mount(component_node, &handle, cx);
@@ -781,42 +907,68 @@ impl ViewStore {
                     }
                 }
                 MountKind::Delete => {
-                    if crate::extensions::component_portal(
-                        &op.component,
-                        &crate::extensions::parse_extension_props(&op.extension_props_json),
-                    )
-                    .is_some()
                     {
+                        let mut tree = self.tree.borrow_mut();
+                        tree.scrollbars.remove(&op.tag);
+                        Self::clear_scrollbar_for_tag(&mut tree, op.tag, &mut dirty);
+                    }
+                    if portal_spec.is_some() {
+                        self.tree.borrow_mut().portal_tags.remove(&op.tag);
                         self.overlay_host.update(cx, |host, cx| {
                             host.remove_portal(op.tag);
                             cx.notify();
                         });
                     }
-                    if let Some(node) = self.nodes.get(&op.tag).cloned() {
-                        let parent_tag = node.read(cx).parent_tag_cached();
-                        let (native, effects) = self.claim_native_surface_contribution(op.tag, cx);
+                    let parent_tag = self
+                        .tree
+                        .borrow()
+                        .nodes
+                        .get(&op.tag)
+                        .and_then(|node| node.parent);
+                    if self.tree.borrow().nodes.contains_key(&op.tag) {
+                        let (native, effects) = self.claim_native_surface_contribution(op.tag);
                         self.carry_native_surface_delta(
                             surface_id,
                             parent_tag,
                             -i64::from(native),
                             -i64::from(effects),
+                            &mut dirty,
                             cx,
                         );
                         if native + effects > 0 {
-                            if let Some(parent) =
-                                parent_tag.and_then(|tag| self.nodes.get(&tag).cloned())
-                            {
-                                let effects = parent.update(cx, |parent, cx| {
-                                    cx.notify();
-                                    parent.remove_child(op.tag)
-                                });
+                            if let Some(ptag) = parent_tag {
+                                let child_effects = {
+                                    let mut tree = self.tree.borrow_mut();
+                                    let eff = tree
+                                        .nodes
+                                        .get_mut(&ptag)
+                                        .map_or(0, |p| p.remove_child(op.tag));
+                                    dirty.mark_tag(&tree, ptag);
+                                    eff
+                                };
                                 self.carry_child_effect_group_change(
-                                    surface_id, &parent, effects, cx,
+                                    surface_id,
+                                    ptag,
+                                    child_effects,
+                                    &mut dirty,
+                                    cx,
                                 );
                             }
+                        } else if let Some(ptag) = parent_tag {
+                            let tree = self.tree.borrow();
+                            dirty.mark_tag(&tree, ptag);
                         }
                     }
-                    self.nodes.remove(&op.tag);
+                    {
+                        let mut tree = self.tree.borrow_mut();
+                        tree.nodes.remove(&op.tag);
+                        tree.boundaries.remove(&op.tag);
+                        tree.enclosing_boundary.remove(&op.tag);
+                        tree.portal_tags.remove(&op.tag);
+                        if tree.focused_tag.get() == Some(op.tag) {
+                            tree.focused_tag.set(None);
+                        }
+                    }
                     crate::live_scroll::remove(op.tag);
                     self.drop_snapshot(op.tag);
                     for observer in &observers {
@@ -825,60 +977,96 @@ impl ViewStore {
                     }
                 }
                 MountKind::Insert => {
-                    let Some(child) = self.nodes.get(&op.tag).cloned() else {
+                    if !self.tree.borrow().nodes.contains_key(&op.tag) {
                         log::warn!("[store] insert of unknown tag {}", op.tag);
                         continue;
-                    };
-                    if op.layout_changed || op.layout_patch != 0 {
-                        child.update(cx, |child, _cx| child.apply_insert_layout(op));
                     }
                     {
-                        let node = child.read(cx);
-                        let is_visible_portal = crate::extensions::component_portal(
-                            &op.component,
-                            &crate::extensions::parse_extension_props(&op.extension_props_json),
-                        )
-                        .is_some_and(|portal| portal.visible);
-                        if node.view.accessibility_modal || is_visible_portal {
+                        let mut tree = self.tree.borrow_mut();
+                        let child = tree.nodes.get_mut(&op.tag).unwrap();
+                        if op.layout_changed || op.layout_patch != 0 {
+                            child.apply_insert_layout(op);
+                        }
+                        if child.view.accessibility_modal || is_visible_portal {
                             self.accessibility_modal_tags.insert(op.tag);
                         }
                     }
-                    if let Some(portal) = crate::extensions::component_portal(
-                        &op.component,
-                        &crate::extensions::parse_extension_props(&op.extension_props_json),
-                    ) {
-                        child.update(cx, |child, _cx| child.set_parent(None, None));
+                    let portal_for_insert = {
+                        let tree = self.tree.borrow();
+                        tree.nodes.get(&op.tag).and_then(|node| {
+                            crate::extensions::component_portal(
+                                &node.component,
+                                &node.extension_props,
+                            )
+                        })
+                    };
+                    if let Some(portal) = portal_for_insert {
                         if portal.visible {
+                            self.accessibility_modal_tags.insert(op.tag);
+                        }
+                        {
+                            let mut tree = self.tree.borrow_mut();
+                            if let Some(child) = tree.nodes.get_mut(&op.tag) {
+                                child.set_parent(None);
+                            }
+                            if portal.visible {
+                                tree.portal_tags.insert(op.tag);
+                            }
+                        }
+                        if portal.visible {
+                            let boundary = self.ensure_boundary_for(op.tag, surface_id, &store, cx);
+                            self.tree
+                                .borrow_mut()
+                                .recompute_enclosing_boundaries(op.tag);
                             self.overlay_host.update(cx, |host, cx| {
-                                host.insert_portal(op.tag, child.clone());
+                                host.insert_portal(op.tag, boundary);
                                 cx.notify();
                             });
                         }
                         continue;
                     }
                     let index = op.index.max(0) as usize;
-                    if let Some(parent) = self.nodes.get(&op.parent_tag).cloned() {
+                    let has_parent = self.tree.borrow().nodes.contains_key(&op.parent_tag);
+                    if has_parent {
                         self.add_native_surface_to_ancestors(
                             surface_id,
                             op.tag,
                             Some(op.parent_tag),
+                            &mut dirty,
                             cx,
                         );
-                        let parent_ref = parent.downgrade();
-                        let previous_children = parent.read(cx).child_tags();
-                        let effects = parent.update(cx, |parent, cx| {
-                            cx.notify();
-                            parent.insert_child(index, op.tag, child.clone())
-                        });
-                        self.carry_child_effect_group_change(surface_id, &parent, effects, cx);
-                        child.update(cx, |child, _cx| {
-                            child.set_parent(Some(parent_ref), Some(op.parent_tag))
-                        });
-                        // `on_insert` sees the tree with the splice applied, so
-                        // both the parent and the child are re-recorded first.
-                        self.record_subtree_nodes(&[op.parent_tag, op.tag], cx);
-                        {
-                            let inserted = child.read(cx).component_node_shallow();
+                        let (previous_children, effects, inserted) = {
+                            let mut tree = self.tree.borrow_mut();
+                            let previous_children =
+                                tree.nodes.get(&op.parent_tag).unwrap().child_tags();
+                            let effects = tree
+                                .nodes
+                                .get_mut(&op.parent_tag)
+                                .unwrap()
+                                .insert_child(index, op.tag);
+                            tree.nodes
+                                .get_mut(&op.tag)
+                                .unwrap()
+                                .set_parent(Some(op.parent_tag));
+                            tree.recompute_enclosing_boundaries(op.tag);
+                            Self::sync_scrollbar_for_tag(&mut tree, op.tag, &mut dirty);
+                            dirty.mark_tag(&tree, op.parent_tag);
+                            if tree.is_boundary(op.tag) {
+                                dirty.mark_tag(&tree, op.tag);
+                            }
+                            let inserted = (!observers.is_empty())
+                                .then(|| tree.nodes.get(&op.tag).unwrap().component_node_shallow());
+                            (previous_children, effects, inserted)
+                        };
+                        self.carry_child_effect_group_change(
+                            surface_id,
+                            op.parent_tag,
+                            effects,
+                            &mut dirty,
+                            cx,
+                        );
+                        self.record_subtree_nodes(&[op.parent_tag, op.tag]);
+                        if let Some(inserted) = inserted {
                             for observer in &observers {
                                 let tree = self.tree_view(cx);
                                 observer.on_insert(
@@ -896,7 +1084,7 @@ impl ViewStore {
                         let root = self.root_for(surface_id, cx);
                         let (root_surface, before) = {
                             let root_ref = root.read(cx);
-                            (root_ref.surface_id, root_ref.children.len())
+                            (root_ref.surface_id, root_ref.root_tags.len())
                         };
                         log::info!(
                             "[store-debug] root child tag={} batch_surface={} root_surface={} children={}",
@@ -906,20 +1094,27 @@ impl ViewStore {
                             before
                         );
                         root.update(cx, |root, cx| {
-                            root.insert_child(index, op.tag, child.clone());
+                            root.insert_child(index, op.tag);
                             cx.notify();
                         });
-                        child.update(cx, |child, _cx| child.set_parent(None, None));
-                        self.add_native_surface_to_ancestors(surface_id, op.tag, None, cx);
+                        {
+                            let mut tree = self.tree.borrow_mut();
+                            let list = tree.root_tags.entry(surface_id).or_default();
+                            let idx = index.min(list.len());
+                            list.insert(idx, op.tag);
+                            if let Some(child) = tree.nodes.get_mut(&op.tag) {
+                                child.set_parent(None);
+                            }
+                            tree.recompute_enclosing_boundaries(op.tag);
+                        }
+                        self.add_native_surface_to_ancestors(
+                            surface_id, op.tag, None, &mut dirty, cx,
+                        );
                     }
                 }
                 MountKind::Remove => {
-                    if crate::extensions::component_portal(
-                        &op.component,
-                        &crate::extensions::parse_extension_props(&op.extension_props_json),
-                    )
-                    .is_some()
-                    {
+                    if portal_spec.is_some() {
+                        self.tree.borrow_mut().portal_tags.remove(&op.tag);
                         self.overlay_host.update(cx, |host, cx| {
                             host.remove_portal(op.tag);
                             cx.notify();
@@ -938,56 +1133,61 @@ impl ViewStore {
                         );
                         self.apply_commands(&commands, cx);
                     }
-                    if let Some(parent) = self.nodes.get(&op.parent_tag).cloned() {
+                    {
+                        let mut tree = self.tree.borrow_mut();
+                        Self::clear_scrollbar_for_tag(&mut tree, op.tag, &mut dirty);
+                    }
+                    let has_parent = self.tree.borrow().nodes.contains_key(&op.parent_tag);
+                    if has_parent {
                         self.remove_native_surface_from_ancestors(
                             surface_id,
                             op.tag,
                             Some(op.parent_tag),
+                            &mut dirty,
                             cx,
                         );
-                        let effects = parent.update(cx, |parent, cx| {
-                            cx.notify();
-                            parent.remove_child(op.tag)
-                        });
-                        self.carry_child_effect_group_change(surface_id, &parent, effects, cx);
-                        self.record_subtree_nodes(&[op.parent_tag], cx);
+                        let effects = {
+                            let mut tree = self.tree.borrow_mut();
+                            let eff = tree
+                                .nodes
+                                .get_mut(&op.parent_tag)
+                                .unwrap()
+                                .remove_child(op.tag);
+                            dirty.mark_tag(&tree, op.parent_tag);
+                            eff
+                        };
+                        self.carry_child_effect_group_change(
+                            surface_id,
+                            op.parent_tag,
+                            effects,
+                            &mut dirty,
+                            cx,
+                        );
+                        self.record_subtree_nodes(&[op.parent_tag]);
                     } else if let Some(root) = self.roots.get(&surface_id).cloned() {
-                        self.remove_native_surface_from_ancestors(surface_id, op.tag, None, cx);
-                        // The app's whole tree leaving its surface is what a blank
-                        // window is: say so, with what is left, so a log answers
-                        // "when did it go" without a debugger.
+                        self.remove_native_surface_from_ancestors(
+                            surface_id, op.tag, None, &mut dirty, cx,
+                        );
                         log::warn!(
                             "[store] surface {surface_id} root child tag={} ({}) removed; {} child(ren) were mounted",
                             op.tag,
                             op.component,
-                            root.read(cx).children.len()
+                            root.read(cx).root_tags.len()
                         );
+                        if let Some(list) = self.tree.borrow_mut().root_tags.get_mut(&surface_id) {
+                            list.retain(|tag| *tag != op.tag);
+                        }
                         root.update(cx, |root, cx| {
                             root.remove_child(op.tag);
                             cx.notify();
                         });
                     }
-                    // The node itself stays mounted until Fabric deletes it, so
-                    // its snapshot stays too: `is_live` and the parent's
-                    // `children` kept answering this way when the tree was
-                    // copied out on every call, and a retained card has to keep
-                    // painting from its snapshot after the removal.
                 }
                 MountKind::Update => {
-                    if let Some(node) = self.nodes.get(&op.tag).cloned() {
-                        let previous_node =
-                            (!observers.is_empty()).then(|| node.read(cx).component_node_shallow());
-                        let (counted, before, effects_before) = {
-                            let node = node.read(cx);
-                            (
-                                node.native_surface_counted,
-                                node.native_surface_descendants,
-                                node.effect_group_descendants,
-                            )
-                        };
-                        let unchanged = {
-                            let node = node.read(cx);
-                            !op.props_changed
+                    let existing = {
+                        let tree = self.tree.borrow();
+                        tree.nodes.get(&op.tag).map(|node| {
+                            let unchanged = !op.props_changed
                                 && !op.has_paragraph
                                 && !op.layout_changed
                                 && op.layout_patch == 0
@@ -995,37 +1195,135 @@ impl ViewStore {
                                 && op.host_changed_more.iter().all(|word| *word == 0)
                                 && op.host_props_handle == 0
                                 && node.frame == op.frame
-                                && node.has_extension_props_json(&op.extension_props_json)
-                        };
-                        if !unchanged {
-                            node.update(cx, |node, cx| {
-                                node.update_from_op(op, Some(&mut **cx));
-                                node.sync_effect_group();
-                                cx.notify();
-                                node.notify_slot_owner(cx);
-                            });
-                        }
-                        let (after, effects_after) = {
-                            let node = node.read(cx);
+                                && node.has_extension_props_json(&op.extension_props_json);
                             (
+                                (!observers.is_empty()).then(|| node.component_node_shallow()),
+                                node.native_surface_counted,
                                 node.native_surface_descendants,
                                 node.effect_group_descendants,
+                                node.frame,
+                                node.view.display_none,
+                                node.is_transparent(),
+                                tree.is_boundary(op.tag),
+                                unchanged,
+                            )
+                        })
+                    };
+                    if let Some((
+                        previous_node,
+                        counted,
+                        before,
+                        effects_before,
+                        old_frame,
+                        old_display_none,
+                        old_transparent,
+                        old_boundary,
+                        unchanged,
+                    )) = existing
+                    {
+                        let pending_host = if !unchanged {
+                            let mut tree = self.tree.borrow_mut();
+                            let node = tree.nodes.get_mut(&op.tag).unwrap();
+                            node.update_from_op_without_host(op)
+                        } else {
+                            None
+                        };
+                        if let Some(pending) = pending_host {
+                            let result = crate::node_view::RNNode::run_pending_host_update(
+                                pending,
+                                op,
+                                Some(&mut **cx),
+                            );
+                            if let Some(node) = self.tree.borrow_mut().nodes.get_mut(&op.tag) {
+                                node.finish_host_update(result);
+                            }
+                        }
+                        let (
+                            new_frame,
+                            new_display_none,
+                            new_transparent,
+                            new_boundary,
+                            after,
+                            effects_after,
+                            parent_tag,
+                            updated_node,
+                            is_native_slot,
+                        ) = {
+                            let mut tree = self.tree.borrow_mut();
+                            let node = tree.nodes.get_mut(&op.tag).unwrap();
+                            if !unchanged {
+                                node.sync_effect_group();
+                            }
+                            let new_frame = node.frame;
+                            let new_display_none = node.view.display_none;
+                            let new_transparent = node.is_transparent();
+                            let new_boundary = NodeTree::needs_boundary(node, is_visible_portal);
+                            let after = node.native_surface_descendants;
+                            let effects_after = node.effect_group_descendants;
+                            let parent_tag = node.parent;
+                            let is_native_slot =
+                                node.component == crate::builtins::native_slot::COMPONENT;
+                            let updated_node = previous_node
+                                .as_ref()
+                                .map(|_| node.component_node_shallow());
+                            if !unchanged {
+                                Self::sync_scrollbar_for_tag(&mut tree, op.tag, &mut dirty);
+                            }
+                            (
+                                new_frame,
+                                new_display_none,
+                                new_transparent,
+                                new_boundary,
+                                after,
+                                effects_after,
+                                parent_tag,
+                                updated_node,
+                                is_native_slot,
                             )
                         };
+
+                        if old_boundary != new_boundary {
+                            if new_boundary {
+                                let _ = self.ensure_boundary_for(op.tag, surface_id, &store, cx);
+                            } else {
+                                self.tree.borrow_mut().boundaries.remove(&op.tag);
+                            }
+                            self.tree
+                                .borrow_mut()
+                                .recompute_enclosing_boundaries(op.tag);
+                        }
+
+                        if !unchanged || old_boundary != new_boundary {
+                            let tree = self.tree.borrow();
+                            dirty.mark_tag(&tree, op.tag);
+                            if old_transparent != new_transparent {
+                                dirty.mark_descendant_boundaries(&tree, op.tag);
+                            }
+                            if is_native_slot {
+                                if let Some(ptag) = parent_tag {
+                                    dirty.mark_tag(&tree, ptag);
+                                }
+                            }
+                            if (new_boundary || old_boundary)
+                                && (old_frame != new_frame
+                                    || old_display_none != new_display_none
+                                    || old_boundary != new_boundary)
+                            {
+                                dirty.mark_parent_of(&tree, op.tag);
+                            }
+                        }
+
                         if counted && (after != before || effects_after != effects_before) {
-                            let parent_tag = node.read(cx).parent_tag_cached();
                             self.carry_native_surface_delta(
                                 surface_id,
                                 parent_tag,
                                 i64::from(after) - i64::from(before),
                                 i64::from(effects_after) - i64::from(effects_before),
+                                &mut dirty,
                                 cx,
                             );
                         }
-                        let updated_node = previous_node
-                            .as_ref()
-                            .map(|_| node.read(cx).component_node_shallow());
-                        self.record_subtree_nodes(&[op.tag], cx);
+                        self.record_subtree_nodes(&[op.tag]);
                         if let (Some(updated_node), Some(previous_node)) =
                             (&updated_node, &previous_node)
                         {
@@ -1034,34 +1332,40 @@ impl ViewStore {
                                 self.apply_commands(&commands, cx);
                             }
                         }
-                        if let Some(portal) = crate::extensions::component_portal(
-                            &op.component,
-                            &crate::extensions::parse_extension_props(&op.extension_props_json),
-                        ) {
-                            self.overlay_host.update(cx, |host, cx| {
-                                if portal.visible {
-                                    host.insert_portal(op.tag, node.clone());
-                                } else {
+                        if let Some(portal) = portal_spec {
+                            if portal.visible {
+                                let boundary =
+                                    self.ensure_boundary_for(op.tag, surface_id, &store, cx);
+                                self.tree.borrow_mut().portal_tags.insert(op.tag);
+                                self.tree
+                                    .borrow_mut()
+                                    .recompute_enclosing_boundaries(op.tag);
+                                self.overlay_host.update(cx, |host, cx| {
+                                    host.insert_portal(op.tag, boundary);
+                                    cx.notify();
+                                });
+                            } else {
+                                self.tree.borrow_mut().portal_tags.remove(&op.tag);
+                                self.overlay_host.update(cx, |host, cx| {
                                     host.remove_portal(op.tag);
-                                }
-                                cx.notify();
-                            });
+                                    cx.notify();
+                                });
+                            }
                         }
                     }
                 }
                 _ => log::warn!("[store] unknown mount kind {}", op.kind.repr),
             }
-            // Fabric emits `topLayout` from `ShadowTree::emitLayoutEvents` using
-            // `BaseViewProps::onLayout`. Loom has no `ShadowTree`, so the store
-            // dispatches `topLayout` for any laid-out node that asked for `onLayout`.
             if self.layout_event_owner == LayoutEventOwner::Store
                 && op.layout_changed
                 && !matches!(op.kind, MountKind::Delete | MountKind::Remove)
             {
                 let wants_layout = self
+                    .tree
+                    .borrow()
                     .nodes
                     .get(&op.tag)
-                    .is_some_and(|node| node.read(cx).view.on_layout);
+                    .is_some_and(|node| node.view.on_layout);
                 if wants_layout {
                     self.host.dispatch_event(
                         op.tag,
@@ -1078,17 +1382,25 @@ impl ViewStore {
                 }
             }
         }
+
         self.restore_scroll_anchors(anchors, cx);
+        {
+            let mut tree = self.tree.borrow_mut();
+            let scrollbars: Vec<i32> = tree.scrollbars.iter().copied().collect();
+            for bar_tag in scrollbars {
+                Self::sync_scrollbar_for_tag(&mut tree, bar_tag, &mut dirty);
+            }
+        }
         for observer in &observers {
             let tree = self.tree_view(cx);
             observer.after_batch(&tree, &handle, cx);
             self.apply_commands(&commands, cx);
         }
-        self.refresh_inherited(surface_id, cx);
+        self.refresh_inherited_into(surface_id, &mut dirty, cx);
+        dirty.flush(cx);
+
         self.deliver_own_host_reports(cx);
         self.host.on_render();
-        // A mount moves views against their scroll views; the store is borrowed
-        // here, so the modes are looked at once it is not.
         cx.defer(crate::virtual_view::update);
         let hook = self.frame_hook.clone();
         let target = self.window_for(surface_id).unwrap_or(self.window);
@@ -1100,17 +1412,15 @@ impl ViewStore {
         crate::builtins::native_root::draw_settling_now(target, cx);
     }
 
-    /// The scroll views that keep their visible content in place, with the
-    /// item each is anchored to before a batch moves things.
-    fn capture_scroll_anchors(&self, cx: &Context<Self>) -> Vec<ScrollAnchor> {
-        self.nodes
+    fn capture_scroll_anchors(&self) -> Vec<ScrollAnchor> {
+        let tree = self.tree.borrow();
+        tree.nodes
             .iter()
-            .filter_map(|(tag, node)| {
-                let node = node.read(cx);
+            .filter_map(|(&tag, node)| {
                 let (min_index, threshold) = node.maintain_visible()?;
-                let (anchor, start) = node.visible_anchor(min_index, cx)?;
+                let (anchor, start) = tree.visible_anchor(tag, min_index)?;
                 Some(ScrollAnchor {
-                    scroll: *tag,
+                    scroll: tag,
                     anchor,
                     start,
                     threshold,
@@ -1121,25 +1431,24 @@ impl ViewStore {
 
     fn restore_scroll_anchors(&mut self, anchors: Vec<ScrollAnchor>, cx: &mut Context<Self>) {
         let host = self.host.clone();
+        let tree = self.tree.clone();
         for anchor in anchors {
-            if let Some(node) = self.nodes.get(&anchor.scroll).cloned() {
-                node.update(cx, |node, cx| {
-                    node.keep_anchor(anchor.anchor, anchor.start, anchor.threshold, &host, cx);
-                });
-            }
+            crate::node_view::keep_anchor_by_tag(
+                &tree,
+                anchor.scroll,
+                anchor.anchor,
+                anchor.start,
+                anchor.threshold,
+                &host,
+                cx,
+            );
         }
     }
 
-    /// Applies every host component report queued so far, in order.
-    fn deliver_own_host_reports(&self, cx: &mut App) {
-        deliver_host_reports(
-            &self.host_reports,
-            |tag, _| self.nodes.get(&tag).cloned(),
-            cx,
-        );
+    fn deliver_own_host_reports(&self, _cx: &mut App) {
+        deliver_host_reports(&self.host_reports, &self.tree);
     }
 
-    /// Lets an event sent outside a host call ask for its own delivery.
     fn install_report_waker(&self, cx: &mut Context<Self>) {
         let queue = std::rc::Rc::downgrade(&self.host_reports);
         let app = cx.to_async();
@@ -1153,8 +1462,6 @@ impl ViewStore {
                         queue.release_flush();
                         if let Some(store) = store_from(cx) {
                             flush_host_reports(&store, cx);
-                            // React Native buffers events until its next event
-                            // beat; nothing else is about to tick it.
                             store.read(cx).host.on_render();
                         }
                     });
@@ -1178,12 +1485,19 @@ impl ViewStore {
                     start_component_transition_here(self, tag, transition, cx);
                 }
                 crate::extensions::Command::ClearTransition { tag } => {
-                    if let Some(node) = self.nodes.get(&tag).cloned() {
-                        node.update(cx, |node, cx| {
+                    let existed = {
+                        let mut tree = self.tree.borrow_mut();
+                        if let Some(node) = tree.nodes.get_mut(&tag) {
                             node.transition = None;
-                            cx.notify();
-                        });
-                        self.record_subtree_nodes(&[tag], cx);
+                            tree.recompute_subtree_bounds_for_tag(tag);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if existed {
+                        notify_tag(&self.tree, tag, cx);
+                        self.record_subtree_nodes(&[tag]);
                     }
                 }
                 crate::extensions::Command::Dispatch { tag, name, payload } => {
@@ -1206,12 +1520,13 @@ impl ViewStore {
         }
     }
 
-    pub(crate) fn retain_subtree(&mut self, tag: i32, cx: &App) {
+    pub(crate) fn retain_subtree(&mut self, tag: i32) {
+        let tree = self.tree.borrow();
         let mut descendants = Vec::new();
-        let mut stack: Vec<i32> = self
+        let mut stack: Vec<i32> = tree
             .nodes
             .get(&tag)
-            .map(|node| node.read(cx).child_tags())
+            .map(RNNode::child_tags)
             .unwrap_or_default();
         let mut seen = HashSet::new();
         while let Some(child) = stack.pop() {
@@ -1219,8 +1534,8 @@ impl ViewStore {
                 continue;
             }
             descendants.push(child);
-            if let Some(node) = self.nodes.get(&child) {
-                stack.extend(node.read(cx).child_tags());
+            if let Some(node) = tree.nodes.get(&child) {
+                stack.extend(node.child_tags());
             }
         }
         self.retained_subtrees.insert(tag, descendants);
@@ -1230,53 +1545,42 @@ impl ViewStore {
         self.tree_view_at(None, cx)
     }
 
-    /// Re-records the tags a batch just changed, so the next `TreeView` reports
-    /// them without reading the entities.
-    ///
-    /// Every mutation a snapshot covers has to call this: the batch writes here
-    /// what it used to copy out of the whole tree on every operation.
-    fn record_subtree_nodes(&mut self, tags: &[i32], cx: &App) {
+    fn record_subtree_nodes(&mut self, tags: &[i32]) {
+        let tree = self.tree.borrow();
         for tag in tags {
-            if let Some(entity) = self.nodes.get(tag) {
+            if let Some(node) = tree.nodes.get(tag) {
                 crate::counters::bump(crate::counters::Counter::SnapshotsCopied);
-                let snapshot = entity.read(cx).snapshot();
+                let snapshot = node.snapshot();
                 self.snapshots.insert(*tag, snapshot);
             }
         }
     }
 
-    /// Forgets a node, and every tag below it that Fabric no longer reports.
     fn drop_snapshot(&mut self, tag: i32) {
         self.snapshots.remove(&tag);
     }
 
-    /// Re-reads every node, for the paths that mutate the tree outside a batch.
-    fn rebuild_snapshots(&mut self, cx: &App) {
+    fn rebuild_snapshots(&mut self) {
         self.snapshots.clear();
+        let tree = self.tree.borrow();
         crate::counters::add(
             crate::counters::Counter::SnapshotsCopied,
-            self.nodes.len() as u64,
+            tree.nodes.len() as u64,
         );
-        for (tag, entity) in &self.nodes {
-            let snapshot = entity.read(cx).snapshot();
-            self.snapshots.insert(*tag, snapshot);
+        for (&tag, node) in &tree.nodes {
+            self.snapshots.insert(tag, node.snapshot());
         }
     }
 
-    /// A view of the tree for a hook.
-    ///
-    /// The nodes are copied into `snapshots` as the batch applies them, before
-    /// any hook runs, because a hook is handed `&mut App` and a tree that kept
-    /// entity handles would let it read a node that the same call is updating.
     pub(crate) fn tree_view_at<'a>(
         &'a self,
-        current: Option<(i32, &'a RNNodeView)>,
+        current: Option<(i32, &'a RNNode)>,
         cx: &App,
     ) -> crate::extensions::TreeView<'a> {
         let root_tags = self
             .roots
             .values()
-            .flat_map(|root| root.read(cx).children.iter().map(|(tag, _)| *tag))
+            .flat_map(|root| root.read(cx).root_tags.iter().copied())
             .collect();
         crate::extensions::TreeView {
             nodes: std::borrow::Cow::Borrowed(&self.snapshots),
@@ -1293,30 +1597,44 @@ impl ViewStore {
         !cx.reduce_motion() && !crate::animation_policy::animations_disabled()
     }
 
-    /// Writes a node only when its value changed, and notifies it only when a
-    /// value its own `render` reads changed.
+    /// Top-down `Inherited` pass + bottom-up `subtree_bounds` pass, flushing
+    /// dirty boundaries once at the end.
     pub(crate) fn refresh_inherited(&mut self, surface_id: i32, cx: &mut Context<Self>) {
-        let mut roots: Vec<Entity<RNNodeView>> = Vec::new();
+        let mut dirty = DirtyBoundaries::default();
+        self.refresh_inherited_into(surface_id, &mut dirty, cx);
+        dirty.flush(cx);
+    }
+
+    fn refresh_inherited_into(
+        &mut self,
+        surface_id: i32,
+        dirty: &mut DirtyBoundaries,
+        cx: &mut Context<Self>,
+    ) {
+        let mut roots: Vec<i32> = Vec::new();
         if let Some(root) = self.roots.get(&surface_id) {
-            roots.extend(root.read(cx).children.iter().map(|(_, node)| node.clone()));
+            roots.extend(root.read(cx).root_tags.iter().copied());
         }
-        for (_, portal) in self.overlay_host.read(cx).portals.iter() {
-            if portal.read(cx).surface_id == surface_id && portal.read(cx).parent.is_none() {
-                roots.push(portal.clone());
+        {
+            let tree = self.tree.borrow();
+            for &portal_tag in &tree.portal_tags {
+                if let Some(node) = tree.nodes.get(&portal_tag) {
+                    if node.surface_id == surface_id && node.parent.is_none() {
+                        roots.push(portal_tag);
+                    }
+                }
             }
         }
-        // The pass runs while this entity is being updated, so `origin_frame`
-        // cannot read the store back out of the global; hand it the value.
         let top_inset = self.top_inset;
-        let root_tags = self
+        let root_tags: Vec<i32> = self
             .roots
             .values()
-            .flat_map(|root| root.read(cx).children.iter().map(|(tag, _)| *tag))
+            .flat_map(|root| root.read(cx).root_tags.iter().copied())
             .collect();
         let animations_enabled =
             !cx.reduce_motion() && !crate::animation_policy::animations_disabled();
-        self.rebuild_snapshots(cx);
-        let tree = crate::extensions::TreeView {
+        self.rebuild_snapshots();
+        let tree_view = crate::extensions::TreeView {
             nodes: std::borrow::Cow::Borrowed(&self.snapshots),
             root_tags,
             top_inset,
@@ -1324,148 +1642,101 @@ impl ViewStore {
             current: None,
             retained: &self.retained_subtrees,
         };
-        for root in roots {
-            refresh_inherited_tree(root, top_inset, None, &tree, cx);
+
+        let mut tree = self.tree.borrow_mut();
+        for &root_tag in &roots {
+            refresh_inherited_subtree(&mut tree, root_tag, top_inset, &tree_view, dirty);
+            tree.compute_subtree_bounds_postorder(root_tag);
         }
     }
 }
 
-fn modal_children(view: &RNNodeView, cx: &App) -> usize {
-    view.children
-        .iter()
-        .filter(|(_, child)| child.read(cx).view.accessibility_modal)
-        .count()
-}
-
-/// What `child` inherits from its parent's own input.
-fn child_input(
-    parent: &InheritInput,
-    modal_children: usize,
-    child: &Entity<RNNodeView>,
-    cx: &App,
-) -> InheritInput {
-    let mut input = parent.clone();
-    input.other_modal_child = modal_children > usize::from(child.read(cx).view.accessibility_modal);
-    input
-}
-
-/// One node's refreshed state, computed while the tree is alive and applied
-/// after it is dropped.
-struct InheritedUpdate {
-    node: Entity<RNNodeView>,
-    inherited: Inherited,
-    hides_self: bool,
-    renderer_frame: Option<rn_gpui_sys::ffi::RectF>,
-    renderer_decoration: Option<crate::extensions::Decoration>,
-    changed: bool,
-    render_affecting: bool,
-    renderer_changed: bool,
-    drawn_from_elsewhere: bool,
-}
-
-fn refresh_inherited_tree(
-    node: Entity<RNNodeView>,
+fn refresh_inherited_subtree(
+    tree: &mut NodeTree,
+    root_tag: i32,
     top_inset: f32,
-    parent: Option<(Inherited, InheritInput)>,
-    tree: &crate::extensions::TreeView,
-    cx: &mut Context<ViewStore>,
+    tree_view: &crate::extensions::TreeView,
+    dirty: &mut DirtyBoundaries,
 ) {
-    let mut updates: Vec<InheritedUpdate> = Vec::new();
-    let mut pending: Vec<(Entity<RNNodeView>, Option<(Inherited, InheritInput)>)> =
-        vec![(node, parent)];
+    let mut pending: Vec<(i32, Option<(Inherited, InheritInput)>)> = vec![(root_tag, None)];
 
-    while let Some((node, parent)) = pending.pop() {
+    while let Some((tag, parent)) = pending.pop() {
         crate::counters::bump(crate::counters::Counter::InheritedNodesWalked);
-        let own = node.read(cx).inherit_input(tree);
+        let Some(node) = tree.nodes.get(&tag) else {
+            continue;
+        };
+        let own = node.inherit_input(tree_view);
         let inherited = inherit(parent.as_ref().map(|(p, i)| (p, i)), &own);
-        let children: Vec<Entity<RNNodeView>> = node
-            .read(cx)
-            .children
+        let children = node.children.clone();
+        let modal_count = children
             .iter()
-            .map(|(_, child)| child.clone())
-            .collect();
-        let modal_children = modal_children(node.read(cx), cx);
-        let renderer = crate::extensions::component_renderer(&node.read(cx).component);
+            .filter(|child_tag| {
+                tree.nodes
+                    .get(child_tag)
+                    .is_some_and(|child| child.view.accessibility_modal)
+            })
+            .count();
+        let renderer = crate::extensions::component_renderer(&node.component);
         let drawn_from_elsewhere = renderer
             .as_ref()
             .is_some_and(|r| !r.draws_from_node_alone());
-        let (renderer_frame, renderer_decoration, changed, render_affecting, renderer_changed) = {
-            let view = node.read(cx);
-            let frame = renderer
-                .as_ref()
-                .and_then(|r| r.layout_frame(&view.component_node_shallow(), tree));
-            let decoration = renderer
-                .as_ref()
-                .map(|r| r.decorate(&view.component_node_shallow(), tree));
-            let renderer_changed =
-                view.renderer_frame != frame || view.renderer_decoration != decoration;
-            (
-                frame,
-                decoration,
-                !view.inherited.same(&inherited),
-                !view.inherited.same_render_affecting(&inherited),
-                renderer_changed,
-            )
-        };
-        for child in children {
-            let parent_input = child_input(&own, modal_children, &child, cx);
-            pending.push((child, Some((inherited.clone(), parent_input))));
-        }
-        updates.push(InheritedUpdate {
-            node,
-            inherited,
-            hides_self: own.hides_subtree,
-            renderer_frame,
-            renderer_decoration,
-            changed,
-            render_affecting,
-            renderer_changed,
-            drawn_from_elsewhere,
-        });
-    }
+        let renderer_frame = renderer
+            .as_ref()
+            .and_then(|r| r.layout_frame(&node.component_node_shallow(), tree_view));
+        let renderer_decoration = renderer
+            .as_ref()
+            .map(|r| r.decorate(&node.component_node_shallow(), tree_view));
+        let renderer_changed = node.renderer_frame != renderer_frame
+            || node.renderer_decoration != renderer_decoration;
+        let old_parent_scale = node.inherited.parent_scale;
+        let old_renderer_frame = node.renderer_frame;
+        let changed = !node.inherited.same(&inherited);
+        let render_affecting = !node.inherited.same_render_affecting(&inherited);
 
-    // Updating a node rebuilds the scroll layer that holds it, even with no
-    // notify, so an unchanged node is left alone unless its renderer draws
-    // state from elsewhere.
-    for update in updates {
-        if !(update.changed
-            || update.render_affecting
-            || update.renderer_changed
-            || update.drawn_from_elsewhere)
-        {
-            continue;
+        for child_tag in children {
+            let mut input = own.clone();
+            let child_is_modal = tree
+                .nodes
+                .get(&child_tag)
+                .is_some_and(|child| child.view.accessibility_modal);
+            input.other_modal_child = modal_count > usize::from(child_is_modal);
+            pending.push((child_tag, Some((inherited.clone(), input))));
         }
-        update.node.update(cx, |view, cx| {
-            view.renderer_frame = update.renderer_frame;
-            view.renderer_decoration = update.renderer_decoration;
-            if update.changed {
-                view.inherited = update.inherited.clone();
-                view.inherited.window_top_inset = top_inset;
-                view.inherited.hides_subtree_self = update.hides_self;
+
+        let is_boundary = tree.is_boundary(tag);
+        if changed || render_affecting || renderer_changed || drawn_from_elsewhere {
+            if let Some(node_mut) = tree.nodes.get_mut(&tag) {
+                node_mut.renderer_frame = renderer_frame;
+                node_mut.renderer_decoration = renderer_decoration;
+                if changed {
+                    node_mut.inherited = inherited.clone();
+                    node_mut.inherited.window_top_inset = top_inset;
+                    node_mut.inherited.hides_subtree_self = own.hides_subtree;
+                }
             }
-            if update.render_affecting || update.renderer_changed {
-                cx.notify();
+            if render_affecting || renderer_changed || drawn_from_elsewhere {
+                dirty.mark_tag(tree, tag);
             }
-        });
+            if is_boundary
+                && (old_parent_scale != inherited.parent_scale
+                    || old_renderer_frame != renderer_frame)
+            {
+                dirty.mark_parent_of(tree, tag);
+            }
+        }
     }
 }
 
-/// Applies every host component report queued so far, in order. Delivery only
-/// reads the store: writing it rebuilds every view that reads it while drawing.
+/// Applies every host component report queued so far, in order.
 pub(crate) fn flush_host_reports(store: &Entity<ViewStore>, cx: &mut App) {
-    let queue = store.read(cx).host_reports.clone();
-    deliver_host_reports(
-        &queue,
-        |tag, cx| store.read(cx).nodes.get(&tag).cloned(),
-        cx,
-    );
+    let (queue, tree) = {
+        let s = store.read(cx);
+        (s.host_reports.clone(), s.tree.clone())
+    };
+    deliver_host_reports(&queue, &tree);
 }
 
-fn deliver_host_reports(
-    queue: &HostReportQueue,
-    node_of: impl Fn(i32, &App) -> Option<Entity<RNNodeView>>,
-    cx: &mut App,
-) {
+fn deliver_host_reports(queue: &HostReportQueue, tree: &Rc<RefCell<NodeTree>>) {
     if !crate::host_component::any_host_components() {
         return;
     }
@@ -1473,10 +1744,8 @@ fn deliver_host_reports(
     let reports = queue.take();
     let mut delivered = 0;
     for report in reports {
-        // An event for a node that unmounted since it was sent has no one to
-        // receive it.
         if let crate::host_component::HostReport::Event { tag, .. } = &report {
-            if node_of(*tag, cx).is_none() {
+            if !tree.borrow().nodes.contains_key(tag) {
                 continue;
             }
         }
@@ -1484,8 +1753,8 @@ fn deliver_host_reports(
         match report {
             crate::host_component::HostReport::Size { tag, width, height } => {
                 crate::host_component::apply_size(tag, width, height);
-                if let Some(node) = node_of(tag, cx) {
-                    node.update(cx, |node, _| node.set_intrinsic_size(width, height));
+                if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
+                    node.set_intrinsic_size(width, height);
                 }
             }
             crate::host_component::HostReport::Insets {
@@ -1508,16 +1777,7 @@ pub(crate) fn start_component_transition(
     cx: &mut App,
 ) {
     store.update(cx, |store, cx| {
-        if let Some(node) = store.nodes.get(&tag).cloned() {
-            node.update(cx, |node, cx| {
-                let forward = transition.to.opacity >= transition.from.opacity;
-                node.transition = Some((transition, Instant::now()));
-                node.transition_forward = forward;
-                cx.notify();
-            });
-            store.transitioning.borrow_mut().insert(tag);
-            store.record_subtree_nodes(&[tag], cx);
-        }
+        start_component_transition_here(store, tag, transition, cx);
     });
 }
 
@@ -1527,24 +1787,40 @@ fn start_component_transition_here(
     transition: crate::extensions::Transition,
     cx: &mut Context<ViewStore>,
 ) {
-    if let Some(node) = store.nodes.get(&tag).cloned() {
-        node.update(cx, |node, cx| {
+    let updated = {
+        let mut tree = store.tree.borrow_mut();
+        if let Some(node) = tree.nodes.get_mut(&tag) {
+            let forward = transition.to.opacity >= transition.from.opacity;
             node.transition = Some((transition, Instant::now()));
-            cx.notify();
-        });
+            node.transition_forward = forward;
+            tree.recompute_subtree_bounds_for_tag(tag);
+            true
+        } else {
+            false
+        }
+    };
+    if updated {
+        notify_tag(&store.tree, tag, cx);
         store.transitioning.borrow_mut().insert(tag);
-        store.record_subtree_nodes(&[tag], cx);
+        store.record_subtree_nodes(&[tag]);
     }
 }
 
 pub(crate) fn clear_node_transition(store: &Entity<ViewStore>, tag: i32, cx: &mut App) {
     store.update(cx, |store, cx| {
-        if let Some(node) = store.nodes.get(&tag).cloned() {
-            node.update(cx, |node, cx| {
+        let updated = {
+            let mut tree = store.tree.borrow_mut();
+            if let Some(node) = tree.nodes.get_mut(&tag) {
                 node.transition = None;
-                cx.notify();
-            });
-            store.record_subtree_nodes(&[tag], cx);
+                tree.recompute_subtree_bounds_for_tag(tag);
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            notify_tag(&store.tree, tag, cx);
+            store.record_subtree_nodes(&[tag]);
         }
     });
 }
@@ -1565,52 +1841,43 @@ pub(crate) fn release_retained_subtree(store: &Entity<ViewStore>, tag: i32, cx: 
 }
 
 fn release_retained_subtree_here(store: &mut ViewStore, tag: i32, cx: &mut Context<ViewStore>) {
-    let Some(descendants) = store.retained_subtrees.remove(&tag) else {
+    let Some(_descendants) = store.retained_subtrees.remove(&tag) else {
         return;
     };
-    let _ = descendants;
-    let parent_tag = store
-        .nodes
-        .get(&tag)
-        .and_then(|node| node.read(cx).parent_tag_cached());
-    let surface_id = store
-        .nodes
-        .get(&tag)
-        .map(|node| node.read(cx).surface_id)
-        .unwrap_or(rn_gpui_sys::ALL_SURFACES);
-    store.remove_native_surface_from_ancestors(surface_id, tag, parent_tag, cx);
-    if let Some(parent) = store
-        .nodes
-        .get(&tag)
-        .and_then(|node| node.read(cx).parent.clone())
-        .and_then(|parent| parent.upgrade())
-    {
-        let effects = parent.update(cx, |parent, cx| {
-            cx.notify();
-            parent.remove_child(tag)
-        });
-        store.carry_child_effect_group_change(surface_id, &parent, effects, cx);
+    let (parent_tag, surface_id) = {
+        let tree = store.tree.borrow();
+        match tree.nodes.get(&tag) {
+            Some(node) => (node.parent, node.surface_id),
+            None => (None, rn_gpui_sys::ALL_SURFACES),
+        }
+    };
+    let mut dirty = DirtyBoundaries::default();
+    store.remove_native_surface_from_ancestors(surface_id, tag, parent_tag, &mut dirty, cx);
+    if let Some(ptag) = parent_tag {
+        let effects = {
+            let mut tree = store.tree.borrow_mut();
+            let eff = tree.nodes.get_mut(&ptag).map_or(0, |p| p.remove_child(tag));
+            dirty.mark_tag(&tree, ptag);
+            eff
+        };
+        store.carry_child_effect_group_change(surface_id, ptag, effects, &mut dirty, cx);
     }
-    let surface_id = store
-        .nodes
-        .get(&tag)
-        .map(|node| node.read(cx).surface_id)
-        .unwrap_or(rn_gpui_sys::ALL_SURFACES);
     log::info!("[extensions] retained subtree released tag={tag}");
-    store.refresh_inherited(surface_id, cx);
+    store.refresh_inherited_into(surface_id, &mut dirty, cx);
+    dirty.flush(cx);
 }
 
 /// Applies a batch Fabric mounted, unless it would change nothing on screen.
-/// Writing the store rebuilds every view that reads it while drawing.
 pub(crate) fn apply_mount_batch(store: &Entity<ViewStore>, batch: MountBatch, cx: &mut App) {
-    if store.read(cx).is_scroll_echo(&batch, cx) {
+    if store.read(cx).is_scroll_echo(&batch) {
         return;
     }
     store.update(cx, |store, cx| store.apply_batch(batch, cx));
 }
 
-/// Writes the props a native animation produced straight to their node, without
-/// a React commit.
+/// Writes the props a native animation produced straight to their node in
+/// `NodeTree`, without touching `Entity<ViewStore>` and notifying only the
+/// node's enclosing coarse boundary.
 pub(crate) fn apply_animated_props(
     store: &Entity<ViewStore>,
     props: &rn_gpui_sys::ffi::AnimatedPropsFlat,
@@ -1624,17 +1891,18 @@ pub(crate) fn apply_animated_props(
     {
         return;
     }
-    // Every write to the store, notified or not, rebuilds the views that read
-    // it while drawing, so an animation frame only reads it.
-    let Some(node) = store.read(cx).nodes.get(&props.tag).cloned() else {
-        return;
-    };
-    // A driver ticks every frame, also while it holds a position.
-    if !node.read(cx).animated_props_differ(props) {
-        return;
-    }
-    crate::counters::bump(crate::counters::Counter::AnimatedPropsApplied);
-    node.update(cx, |node, cx| {
+    let tree = store.read(cx).tree.clone();
+    let dirty = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(node) = tree_mut.nodes.get_mut(&props.tag) else {
+            return;
+        };
+        if !node.animated_props_differ(props) {
+            return;
+        }
+        crate::counters::bump(crate::counters::Counter::AnimatedPropsApplied);
+        let was_transparent = node.is_transparent();
+        let was_backface_hidden = node.backface_hidden();
         if props.has_opacity {
             node.set_animated_opacity(props.opacity);
         }
@@ -1649,8 +1917,604 @@ pub(crate) fn apply_animated_props(
         } else if props.reset_transform {
             node.set_animated_transform(None);
         }
-        cx.notify();
+        let now_transparent = node.is_transparent();
+        let now_backface_hidden = node.backface_hidden();
+        if props.has_transform || props.reset_transform {
+            tree_mut.recompute_subtree_bounds_for_tag(props.tag);
+        }
+        let mut dirty = DirtyBoundaries::default();
+        dirty.mark_tag(&tree_mut, props.tag);
+        if was_backface_hidden != now_backface_hidden {
+            dirty.mark_parent_of(&tree_mut, props.tag);
+        }
+        if was_transparent != now_transparent {
+            dirty.mark_descendant_boundaries(&tree_mut, props.tag);
+        }
+        dirty
+    };
+    dirty.flush(cx);
+}
+
+fn log_mount_op(op: &MountOp) {
+    log::debug!(
+        "[store]   {:<6} tag={} parent={} index={} {:<30} frame=({:.1},{:.1} {:.1}x{:.1}) props_changed={} props={}",
+        kind_name(op.kind),
+        op.tag,
+        op.parent_tag,
+        op.index,
+        op.component,
+        op.frame.x,
+        op.frame.y,
+        op.frame.w,
+        op.frame.h,
+        op.props_changed,
+        op.extension_props_json,
+    );
+}
+
+fn kind_name(kind: MountKind) -> &'static str {
+    match kind {
+        MountKind::Create => "Create",
+        MountKind::Delete => "Delete",
+        MountKind::Insert => "Insert",
+        MountKind::Remove => "Remove",
+        MountKind::Update => "Update",
+        _ => "Unknown",
+    }
+}
+
+pub struct OverlayHost {
+    overlays: Vec<(i32, Entity<SurfaceRootView>)>,
+    portals: Vec<(i32, Entity<RNBoundaryView>)>,
+}
+
+impl OverlayHost {
+    pub fn new() -> Self {
+        Self {
+            overlays: Vec::new(),
+            portals: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overlay_count(&self) -> usize {
+        self.overlays.len()
+    }
+
+    pub fn insert(&mut self, surface_id: i32, overlay: Entity<SurfaceRootView>) {
+        if !self.overlays.iter().any(|(id, _)| *id == surface_id) {
+            self.overlays.push((surface_id, overlay));
+        }
+    }
+
+    pub fn remove(&mut self, surface_id: i32) {
+        self.overlays.retain(|(id, _)| *id != surface_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.overlays.clear();
+        self.portals.clear();
+    }
+
+    pub fn insert_portal(&mut self, tag: i32, portal: Entity<RNBoundaryView>) {
+        if !self.portals.iter().any(|(existing, _)| *existing == tag) {
+            self.portals.push((tag, portal));
+        }
+    }
+
+    pub fn remove_portal(&mut self, tag: i32) {
+        self.portals.retain(|(existing, _)| *existing != tag);
+    }
+}
+
+impl Render for OverlayHost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let host = div().absolute().top_0().left_0();
+        if self.overlays.is_empty() && self.portals.is_empty() {
+            host
+        } else {
+            host.size_full()
+                .children(self.portals.iter().map(|(_, portal)| portal.clone()))
+                .children(self.overlays.iter().map(|(_, overlay)| overlay.clone()))
+        }
+    }
+}
+
+pub struct SurfaceRootView {
+    surface_id: i32,
+    pub(crate) kind: SurfaceKind,
+    pub(crate) render_count: Cell<u64>,
+    pub root_tags: Vec<i32>,
+    native_surfaces: u32,
+    app_content: Option<gpui::AnyView>,
+    pub overlay_host: Option<Entity<OverlayHost>>,
+    pub perf_monitor: Option<Entity<crate::desktop::perf_monitor::PerfMonitor>>,
+    pub menu_bar: Option<Entity<crate::desktop::gpui_menu::MenuBar>>,
+    pub menu_bar_activation_subscription: Option<Subscription>,
+    focus_restore: Option<Subscription>,
+    #[cfg(all(target_os = "macos", feature = "visual-capture"))]
+    native_view_probe: Option<Entity<crate::native_view_probe::NativeViewCompositionProbeView>>,
+}
+
+impl SurfaceRootView {
+    pub fn new(surface_id: i32) -> Self {
+        Self::with_kind(surface_id, SurfaceKind::Window)
+    }
+
+    pub fn with_kind(surface_id: i32, kind: SurfaceKind) -> Self {
+        Self {
+            surface_id,
+            kind,
+            render_count: Cell::new(0),
+            root_tags: Vec::new(),
+            native_surfaces: 0,
+            app_content: None,
+            overlay_host: None,
+            perf_monitor: None,
+            menu_bar: None,
+            menu_bar_activation_subscription: None,
+            focus_restore: None,
+            #[cfg(all(target_os = "macos", feature = "visual-capture"))]
+            native_view_probe: None,
+        }
+    }
+
+    pub fn set_app_content(&mut self, view: gpui::AnyView) {
+        self.app_content = Some(view);
+    }
+
+    pub fn with_overlay_host(mut self, overlay_host: Entity<OverlayHost>) -> Self {
+        self.overlay_host = Some(overlay_host);
+        self
+    }
+
+    #[cfg(all(target_os = "macos", feature = "visual-capture"))]
+    pub fn with_native_view_probe(
+        mut self,
+        native_view_probe: Entity<crate::native_view_probe::NativeViewCompositionProbeView>,
+    ) -> Self {
+        self.native_view_probe = Some(native_view_probe);
+        self
+    }
+
+    pub fn insert_child(&mut self, index: usize, tag: i32) {
+        let index = index.min(self.root_tags.len());
+        self.root_tags.insert(index, tag);
+    }
+
+    pub fn remove_child(&mut self, tag: i32) {
+        self.root_tags.retain(|child_tag| *child_tag != tag);
+    }
+
+    pub fn clear_children(&mut self) {
+        self.root_tags.clear();
+        self.native_surfaces = 0;
+    }
+
+    pub(crate) fn add_native_surfaces(&mut self, delta: u32) -> bool {
+        let before = self.native_surfaces;
+        self.native_surfaces = before.saturating_add(delta);
+        before == 0 && self.native_surfaces != 0
+    }
+
+    pub(crate) fn sub_native_surfaces(&mut self, delta: u32) -> bool {
+        let before = self.native_surfaces;
+        self.native_surfaces = before.saturating_sub(delta);
+        before != 0 && self.native_surfaces == 0
+    }
+
+    pub(crate) fn has_native_surface(&self) -> bool {
+        self.native_surfaces > 0
+    }
+
+    fn render_root_children(&self, window: &mut Window, cx: &mut App) -> Vec<gpui::AnyElement> {
+        let Some((tree, focus_registry, store)) = cx
+            .try_global::<TreeGlobal>()
+            .map(|g| (g.tree.clone(), g.focus_registry.clone(), g.store.clone()))
+        else {
+            return Vec::new();
+        };
+        let has_native = self.has_native_surface();
+        let mut above = None;
+        let mut elements = Vec::with_capacity(self.root_tags.len());
+        for &tag in &self.root_tags {
+            let mut element = crate::boundary_view::render_node(
+                &tree,
+                &focus_registry,
+                &store,
+                None,
+                tag,
+                None,
+                &[],
+                false,
+                window,
+                cx,
+            );
+            if let Some(surface) = above {
+                element =
+                    crate::native_surface::OnSurface::new(element, surface).into_any_element();
+            }
+            if has_native {
+                above = tree.borrow().surface_after(tag).or(above);
+            }
+            elements.push(element);
+        }
+        elements
+    }
+
+    fn zoomed(root: gpui::Div, surface_id: i32, window: &Window) -> gpui::AnyElement {
+        let zoom = crate::desktop::zoom::get(surface_id);
+        if (zoom - 1.0).abs() < f32::EPSILON {
+            return root.into_any_element();
+        }
+        let viewport = window.viewport_size();
+        let frame = crate::desktop::window_frame::insets_of(surface_id);
+        let width = f32::from(viewport.width) - frame.horizontal();
+        let height = f32::from(viewport.height)
+            - frame.vertical()
+            - crate::desktop::gpui_menu::menu_bar_inset_for_window_id(surface_id as u32);
+        let matrix = gpui::TransformationMatrix {
+            rotation_scale: [[zoom, 0.0], [0.0, zoom]],
+            translation: [0.0, 0.0],
+        };
+        div()
+            .size_full()
+            .overflow_hidden()
+            .child(crate::transform::Transformed::new(
+                root.w(px((width / zoom).max(1.0)))
+                    .h(px((height / zoom).max(1.0)))
+                    .into_any_element(),
+                matrix,
+            ))
+            .into_any_element()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resize_border(window: &mut Window) -> Option<gpui::AnyElement> {
+    if !matches!(
+        window.window_decorations(),
+        gpui::Decorations::Client { .. }
+    ) {
+        return None;
+    }
+    if !window.is_resizable() {
+        return None;
+    }
+    let size = window.viewport_size();
+    let (width, height) = (f32::from(size.width), f32::from(size.height));
+    let mut border = div().absolute().inset_0().size_full();
+    for edge in crate::desktop::client_frame::EDGES {
+        let bounds = crate::desktop::client_frame::border_bounds(edge, width, height);
+        border = border.child(
+            div()
+                .absolute()
+                .left(bounds.origin.x)
+                .top(bounds.origin.y)
+                .w(bounds.size.width)
+                .h(bounds.size.height)
+                .cursor(crate::desktop::client_frame::edge_cursor(edge))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    move |event: &gpui::MouseDownEvent, window, cx| {
+                        if event.click_count > 1 {
+                            return;
+                        }
+                        window.start_window_resize(edge);
+                        cx.stop_propagation();
+                    },
+                ),
+        );
+    }
+    Some(border.into_any_element())
+}
+
+#[cfg(target_os = "linux")]
+fn framed(
+    content: gpui::Div,
+    tiling: gpui::Tiling,
+    surface_id: i32,
+    window: &mut Window,
+) -> gpui::AnyElement {
+    use crate::desktop::window_frame;
+
+    let frame = window_frame::frame();
+    let insets = window_frame::insets_of(surface_id);
+    let placement = window_frame::placement_of(surface_id);
+    let tiling = if placement.is_some() {
+        gpui::Tiling::default()
+    } else {
+        tiling
+    };
+    let bare = placement.is_some_and(|placement| placement.bare);
+    let radius = px(if bare { 0.0 } else { frame.radius });
+    let round = |element: gpui::Div| {
+        element
+            .when(!(tiling.top || tiling.left), |element| {
+                element.rounded_tl(radius)
+            })
+            .when(!(tiling.top || tiling.right), |element| {
+                element.rounded_tr(radius)
+            })
+            .when(!(tiling.bottom || tiling.left), |element| {
+                element.rounded_bl(radius)
+            })
+            .when(!(tiling.bottom || tiling.right), |element| {
+                element.rounded_br(radius)
+            })
+    };
+    let mut body = round(
+        div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .overflow_clips_corners(),
+    )
+    .when(
+        !bare && !tiling.is_tiled() && frame.shadow_alpha > 0.0,
+        |element| {
+            element.shadow(vec![gpui::BoxShadow::new(
+                px(0.0),
+                px(frame.shadow_dy),
+                gpui::hsla(0.0, 0.0, 0.0, frame.shadow_alpha),
+            )
+            .blur_radius(px(frame.shadow_blur))
+            .spread_radius(px(frame.shadow_spread))])
+        },
+    )
+    .child(content);
+    if !bare && !tiling.is_tiled() {
+        body = body.child(
+            round(div().absolute().inset_0())
+                .border_1()
+                .border_color(gpui::rgba(frame.border)),
+        );
+    }
+    let mut shell = div()
+        .size_full()
+        .relative()
+        .pl(px(insets.left))
+        .pt(px(insets.top))
+        .pr(px(insets.right))
+        .pb(px(insets.bottom));
+    if let Some(placement) = placement {
+        window.set_input_region(Some(&[gpui::Bounds {
+            origin: gpui::point(px(insets.left), px(insets.top)),
+            size: gpui::size(px(placement.size.0), px(placement.size.1)),
+        }]));
+    }
+    shell = shell.child(body);
+    if let Some(border) = resize_border(window) {
+        shell = shell.child(border);
+    }
+    shell.into_any_element()
+}
+
+impl Render for SurfaceRootView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count.set(self.render_count.get() + 1);
+        if self.kind == SurfaceKind::Window && self.focus_restore.is_none() {
+            self.focus_restore = Some(crate::focus_restore::restore_on_focus_lost(window, cx));
+        }
+        let child_elements = self.render_root_children(window, &mut **cx);
+        if self.kind == SurfaceKind::Embedded {
+            return div()
+                .size_full()
+                .relative()
+                .capture_any_mouse_down(|_, _, _| crate::events::begin_press())
+                .capture_any_mouse_up(|_, _, _| crate::events::begin_press_dispatch())
+                .children(child_elements)
+                .into_any_element();
+        }
+        let has_fabric_native_view = self.has_native_surface();
+        let mut root = div()
+            .size_full()
+            .relative()
+            .capture_any_mouse_down(|_, window, cx| {
+                crate::tooltip::dismiss(window, cx);
+                crate::events::begin_press()
+            })
+            .capture_any_mouse_up(|_, _, _| crate::events::begin_press_dispatch())
+            .on_mouse_exit(cx.listener(|_this, _event, window, cx| {
+                crate::events::leave_root(window, cx);
+            }))
+            .capture_key_down(|event, window, cx| {
+                if event.keystroke.key == "escape" && crate::drag_drop::cancel(window, cx) {
+                    cx.stop_propagation();
+                }
+            })
+            .on_drag_move::<gpui::ExternalPaths>(|event, _window, cx| {
+                crate::file_drop::moved(event.drag(cx).paths());
+            })
+            .on_drop::<gpui::ExternalPaths>(|_, window, cx| crate::file_drop::dropped(window, cx))
+            .on_file_drop_exit(|_, window, cx| crate::file_drop::exited(window, cx))
+            .on_mouse_move(|event, window, cx| {
+                if crate::drag_drop::tracking() {
+                    crate::drag_drop::moved(
+                        window,
+                        cx,
+                        None,
+                        event.position,
+                        event.pressed_button.is_some(),
+                    );
+                    return;
+                }
+                if crate::file_drop::active() {
+                    crate::file_drop::left_unanswered(window, cx, event.position);
+                    return;
+                }
+                if event.pressed_button.is_none() || crate::events::press_belongs_to_window() {
+                    return;
+                }
+                crate::events::move_pressed(
+                    window,
+                    cx,
+                    None,
+                    event.position,
+                    crate::node_view::modifier_state(event.modifiers),
+                );
+            })
+            .on_mouse_up(gpui::MouseButton::Left, |event, window, cx| {
+                if crate::drag_drop::tracking() {
+                    if crate::drag_drop::released(window, cx, None, event.position) {
+                        return;
+                    }
+                }
+                if crate::events::press_belongs_to_window() {
+                    return;
+                }
+                if let Some(target) = crate::events::active_touch_target(cx) {
+                    crate::events::send(
+                        window,
+                        cx,
+                        &target,
+                        event.position,
+                        crate::events::Phase::End,
+                        Some(crate::events::Button::Left),
+                        crate::node_view::modifier_state(event.modifiers),
+                    );
+                }
+            })
+            .child(crate::events::outside_window_pointer())
+            .children(self.app_content.clone())
+            .children(child_elements);
+        #[cfg(all(target_os = "macos", feature = "visual-capture"))]
+        if let Some(native_view_probe) = &self.native_view_probe {
+            root = root.child(native_view_probe.clone());
+        }
+        if let Some(overlay_host) = &self.overlay_host {
+            let has_native_composition = has_fabric_native_view || {
+                #[cfg(all(target_os = "macos", feature = "visual-capture"))]
+                {
+                    self.native_view_probe.is_some()
+                }
+                #[cfg(not(all(target_os = "macos", feature = "visual-capture")))]
+                {
+                    false
+                }
+            };
+            if has_native_composition {
+                root = root.child(deferred(overlay_host.clone()).priority(100));
+            } else {
+                root = root.child(overlay_host.clone());
+            }
+        }
+        if let Some(monitor) = self.perf_monitor.clone() {
+            root = root.child(monitor);
+        }
+        if crate::node_view::is_a11y_active(window) {
+            if let Some(announcement) = crate::accessibility::current_announcement() {
+                root = root.child(crate::accessibility::announcement_element(announcement));
+            }
+        }
+        let content = div()
+            .id("surface-content")
+            .flex_1()
+            .min_h_0()
+            .capture_any_mouse_down(cx.listener(|_this, _event, _window, cx| {
+                let _ = crate::desktop::gpui_menu::MenuPopup::dismiss(cx);
+            }))
+            .child(Self::zoomed(root, self.surface_id, window));
+        let app_context =
+            gpui::KeyContext::parse(crate::desktop::keymap::APP_CONTEXT).unwrap_or_default();
+        let window_id = self.surface_id as u32;
+        let menu_bar = self
+            .menu_bar
+            .clone()
+            .filter(|_| crate::desktop::gpui_menu::menu_bar_in_window(window_id));
+        let mut window_root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .relative()
+            .key_context(app_context);
+        if let Some(tooltip) = crate::tooltip::drawn_element(window) {
+            window_root = window_root.child(tooltip);
+        }
+        window_root = match (
+            menu_bar,
+            crate::desktop::gpui_menu::menu_bar_slot(window_id),
+        ) {
+            (Some(menu_bar), None) => window_root.child(menu_bar).child(content),
+            (Some(menu_bar), Some(slot)) => window_root.child(content).child(
+                div()
+                    .absolute()
+                    .left(px(slot.x))
+                    .top(px(slot.y))
+                    .w(px(slot.width))
+                    .h(px(slot.height))
+                    .child(menu_bar),
+            ),
+            (None, _) => window_root.child(content),
+        };
+        if self.surface_id == APP_SURFACE_ID {
+            for (button, event_name) in [
+                (
+                    MouseButton::Navigate(NavigationDirection::Back),
+                    "hardwareBackPress",
+                ),
+                (
+                    MouseButton::Navigate(NavigationDirection::Forward),
+                    "hardwareForwardPress",
+                ),
+            ] {
+                window_root = window_root.on_mouse_down(
+                    button,
+                    cx.listener(move |_this, _event, window, cx| {
+                        if let Some(store) = cx.try_global::<StoreGlobal>() {
+                            let store = store.0.read(cx);
+                            store.host.emit_device_event(event_name);
+                            store.frame_hook.arm(window);
+                            log::info!("[navigation] emitted {event_name} from mouse button");
+                        }
+                        cx.stop_propagation();
+                    }),
+                );
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if crate::desktop::window_frame::is_framed(self.surface_id) {
+            if let gpui::Decorations::Client { tiling } = window.window_decorations() {
+                return framed(window_root, tiling, self.surface_id, window);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(border) = resize_border(window) {
+            window_root = window_root.child(border);
+        }
+        window_root.into_any_element()
+    }
+}
+
+struct ScrollAnchor {
+    scroll: i32,
+    anchor: i32,
+    start: f32,
+    threshold: Option<f32>,
+}
+
+thread_local! {
+    static SURFACE_WINDOWS: std::cell::RefCell<HashMap<i32, AnyWindowHandle>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+pub(crate) fn note_surface_window(surface_id: i32, window: Option<AnyWindowHandle>) {
+    SURFACE_WINDOWS.with(|windows| {
+        let mut windows = windows.borrow_mut();
+        match window {
+            Some(window) => windows.insert(surface_id, window),
+            None => windows.remove(&surface_id),
+        };
     });
+}
+
+pub(crate) fn window_of_surface(surface_id: i32) -> Option<AnyWindowHandle> {
+    SURFACE_WINDOWS.with(|windows| windows.borrow().get(&surface_id).copied())
+}
+
+pub fn store_from(cx: &App) -> Option<Entity<ViewStore>> {
+    cx.try_global::<StoreGlobal>()
+        .map(|global| global.0.clone())
 }
 
 #[cfg(test)]
@@ -1664,13 +2528,14 @@ pub(crate) fn test_store_handle(cx: &mut gpui::TestAppContext) -> crate::extensi
     let any_window: gpui::AnyWindowHandle = window.into();
     let host = crate::host::Host::test_stub();
     let frame_hook = FrameHook::new(host.clone());
-    let store = cx.new(|_| {
+    let store = cx.new(|cx| {
         ViewStore::new(
             host,
             any_window,
             frame_hook,
             overlay_host,
             LayoutEventOwner::ShadowTree,
+            cx,
         )
     });
     cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
@@ -1716,7 +2581,6 @@ pub(crate) mod test_support {
         }
     }
 
-    /// The registry index each native test component was declared at.
     pub(crate) fn native_indices(
     ) -> &'static std::sync::Mutex<std::collections::HashMap<String, i32>> {
         static INDICES: std::sync::OnceLock<
@@ -1742,8 +2606,6 @@ pub(crate) mod test_support {
         insert
     }
 
-    /// Builds a store whose surface root is a real window root, and returns
-    /// both the store and that root.
     pub(crate) fn store_with_layout_owner(
         cx: &mut TestAppContext,
         layout_event_owner: LayoutEventOwner,
@@ -1757,13 +2619,14 @@ pub(crate) mod test_support {
         let any_window: gpui::AnyWindowHandle = window.into();
         let host = Host::test_stub();
         let frame_hook = FrameHook::new(host.clone());
-        let store = cx.new(|_| {
+        let store = cx.new(|cx| {
             ViewStore::new(
                 host,
                 any_window,
                 frame_hook,
                 overlay_host,
                 layout_event_owner,
+                cx,
             )
         });
         cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
@@ -1777,7 +2640,6 @@ pub(crate) mod test_support {
         store_with_layout_owner(cx, LayoutEventOwner::ShadowTree)
     }
 
-    /// Applies a batch of `(kind, tag, parent)` triples.
     pub(crate) fn apply(
         cx: &mut TestAppContext,
         store: &gpui::Entity<ViewStore>,
@@ -1800,8 +2662,6 @@ pub(crate) mod test_support {
             .unwrap();
     }
 
-    /// The window the user is working in: GPUI reports focus changes only
-    /// from an active window.
     pub(crate) fn activate(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) {
         cx.update_window(window, |_, window, _| window.activate_window())
             .unwrap();
@@ -1814,13 +2674,16 @@ pub(crate) mod test_support {
         window: gpui::AnyWindowHandle,
         tag: i32,
     ) {
-        let node = cx.read_entity(store, |store, _| store.nodes[&tag].clone());
+        let handle = cx.read_entity(store, |store, _| {
+            store
+                .tree
+                .borrow()
+                .nodes
+                .get(&tag)
+                .and_then(|n| n.focus_handle.clone())
+                .expect("node has a handle")
+        });
         cx.update_window(window, |_, window, app| {
-            let handle = node
-                .read(app)
-                .focus_handle
-                .clone()
-                .expect("node has a handle");
             window.focus(&handle, app);
         })
         .unwrap();
@@ -1828,7 +2691,6 @@ pub(crate) mod test_support {
         assert_eq!(focused_tag(cx, store, window), Some(tag));
     }
 
-    /// The tag of the node that has keyboard focus, if any.
     pub(crate) fn focused_tag(
         cx: &mut TestAppContext,
         store: &gpui::Entity<ViewStore>,
@@ -1839,9 +2701,11 @@ pub(crate) mod test_support {
             let focused = window.focused(app)?;
             store
                 .read(app)
+                .tree
+                .borrow()
                 .nodes
                 .iter()
-                .find(|(_, node)| node.read(app).focus_handle.as_ref() == Some(&focused))
+                .find(|(_, node)| node.focus_handle.as_ref() == Some(&focused))
                 .map(|(tag, _)| *tag)
         })
         .unwrap()
@@ -1862,9 +2726,6 @@ mod test_app_context_tests {
     use gpui::{px, AppContext, TestAppContext};
     use rn_gpui_sys::ffi::{MountBatch, MountKind, MountOp, RectF};
 
-    /// Declares a host component whose content the OS composites, for the
-    /// counter tests below. Declared once per name at a fresh index; an op for it
-    /// carries that index, as a real one does.
     fn register_native_component(name: &str) {
         let mut indices = native_indices().lock().unwrap();
         if indices.contains_key(name) {
@@ -1895,19 +2756,17 @@ mod test_app_context_tests {
         delete
     }
 
-    /// A counter read off one node, or `None` if it is not mounted.
     fn count_of(cx: &mut TestAppContext, store: &gpui::Entity<ViewStore>, tag: i32) -> Option<u32> {
-        cx.read_entity(store, |store, app| {
+        cx.read_entity(store, |store, _| {
             store
+                .tree
+                .borrow()
                 .nodes
                 .get(&tag)
-                .map(|node| node.read(app).native_surface_descendants)
+                .map(|node| node.native_surface_descendants)
         })
     }
 
-    /// An embedded surface's root belongs to the `ReactSurface` that placed it:
-    /// it must not also be shown through the window's overlay slot, where it
-    /// would cover the window it was meant to sit inside.
     #[gpui::test]
     fn an_embedded_root_is_not_an_overlay(cx: &mut TestAppContext) {
         let (store, _root) = store_with_root(cx);
@@ -1932,22 +2791,22 @@ mod test_app_context_tests {
         );
     }
 
-    /// The surface root's own count.
     fn root_count(cx: &mut TestAppContext, root: &gpui::Entity<SurfaceRootView>) -> u32 {
         root.read_with(cx, |root, _| root.native_surfaces)
     }
 
-    /// The effect-group count read off one node.
     fn effect_count_of(
         cx: &mut TestAppContext,
         store: &gpui::Entity<ViewStore>,
         tag: i32,
     ) -> Option<u32> {
-        cx.read_entity(store, |store, app| {
+        cx.read_entity(store, |store, _| {
             store
+                .tree
+                .borrow()
                 .nodes
                 .get(&tag)
-                .map(|node| node.read(app).effect_group_descendants)
+                .map(|node| node.effect_group_descendants)
         })
     }
 
@@ -2060,20 +2919,12 @@ mod test_app_context_tests {
             ],
         );
 
-        assert_eq!(
-            count_of(cx, &store, 5),
-            Some(1),
-            "the surface itself counts"
-        );
-        assert_eq!(
-            count_of(cx, &store, 4),
-            Some(0),
-            "a GPUI-only node holds none"
-        );
+        assert_eq!(count_of(cx, &store, 5), Some(1));
+        assert_eq!(count_of(cx, &store, 4), Some(0));
         assert_eq!(count_of(cx, &store, 3), Some(1));
         assert_eq!(count_of(cx, &store, 2), Some(1));
         assert_eq!(count_of(cx, &store, 1), Some(1));
-        assert_eq!(root_count(cx, &root), 1, "the root counts it too");
+        assert_eq!(root_count(cx, &root), 1);
     }
 
     #[gpui::test]
@@ -2094,11 +2945,7 @@ mod test_app_context_tests {
             ],
         );
 
-        assert_eq!(
-            count_of(cx, &store, 1),
-            Some(2),
-            "the count is how many surfaces are below, not whether there is one"
-        );
+        assert_eq!(count_of(cx, &store, 1), Some(2));
         assert_eq!(root_count(cx, &root), 2);
     }
 
@@ -2118,21 +2965,14 @@ mod test_app_context_tests {
                 insert(3, 2),
             ],
         );
-        let node = cx
-            .read_entity(&store, |store, _| store.nodes.get(&1).cloned())
-            .unwrap();
+        let tree = store.read_with(cx, |store, _| store.tree.clone());
+        let mut t = tree.borrow_mut();
+        let node = t.nodes.get_mut(&1).unwrap();
 
-        let second = node.update(cx, |node, _cx| node.add_native_surface_descendants(1));
-        assert!(!second, "1 -> 2 changes no reader's answer");
-
-        let back = node.update(cx, |node, _cx| node.sub_native_surface_descendants(1));
-        assert!(!back, "2 -> 1 changes no reader's answer either");
-
-        let empty = node.update(cx, |node, _cx| node.sub_native_surface_descendants(1));
-        assert!(empty, "1 -> 0 is the crossing a ScrollView must react to");
-
-        let first = node.update(cx, |node, _cx| node.add_native_surface_descendants(1));
-        assert!(first, "0 -> 1 is the other crossing");
+        assert!(!node.add_native_surface_descendants(1));
+        assert!(!node.sub_native_surface_descendants(1));
+        assert!(node.sub_native_surface_descendants(1));
+        assert!(node.add_native_surface_descendants(1));
         let _ = (&store, &root);
     }
 
@@ -2158,16 +2998,12 @@ mod test_app_context_tests {
 
         apply(cx, &store, vec![remove(3, 2)]);
 
-        assert_eq!(count_of(cx, &store, 2), Some(0), "the parent drops it");
-        assert_eq!(count_of(cx, &store, 1), Some(0), "so does the grandparent");
-        assert_eq!(root_count(cx, &root), 0, "and the root");
+        assert_eq!(count_of(cx, &store, 2), Some(0));
+        assert_eq!(count_of(cx, &store, 1), Some(0));
+        assert_eq!(root_count(cx, &root), 0);
 
         apply(cx, &store, vec![delete(3)]);
-        assert_eq!(
-            count_of(cx, &store, 1),
-            Some(0),
-            "a delete after a remove takes nothing more off"
-        );
+        assert_eq!(count_of(cx, &store, 1), Some(0));
     }
 
     #[gpui::test]
@@ -2189,11 +3025,7 @@ mod test_app_context_tests {
 
         apply(cx, &store, vec![delete(2)]);
 
-        assert_eq!(
-            count_of(cx, &store, 1),
-            Some(0),
-            "a delete with no remove still gives the count back"
-        );
+        assert_eq!(count_of(cx, &store, 1), Some(0));
         assert_eq!(root_count(cx, &root), 0);
     }
 
@@ -2222,17 +3054,9 @@ mod test_app_context_tests {
 
         apply(cx, &store, vec![remove(4, 2), insert(4, 3)]);
 
-        assert_eq!(count_of(cx, &store, 2), Some(0), "the old parent lets go");
-        assert_eq!(
-            count_of(cx, &store, 3),
-            Some(1),
-            "the new parent picks it up"
-        );
-        assert_eq!(
-            count_of(cx, &store, 1),
-            Some(1),
-            "the shared ancestor is unchanged, not doubled"
-        );
+        assert_eq!(count_of(cx, &store, 2), Some(0));
+        assert_eq!(count_of(cx, &store, 3), Some(1));
+        assert_eq!(count_of(cx, &store, 1), Some(1));
         assert_eq!(root_count(cx, &root), 1);
     }
 
@@ -2280,25 +3104,18 @@ mod test_app_context_tests {
         );
 
         for tag in [1, 2, 3] {
-            assert_eq!(
-                count_of(cx, &store, tag),
-                Some(0),
-                "tag {tag} must not report a surface it does not hold"
-            );
+            assert_eq!(count_of(cx, &store, tag), Some(0));
         }
         assert_eq!(root_count(cx, &root), 0);
-        assert!(
-            !store.read_with(cx, |store, app| store
-                .nodes
-                .get(&1)
-                .expect("mounted")
-                .read(app)
-                .subtree_renders_native_surface()),
-            "a ScrollView over this tree stays on the scroll-layer path"
-        );
+        assert!(!store.read_with(cx, |store, _| store
+            .tree
+            .borrow()
+            .nodes
+            .get(&1)
+            .expect("mounted")
+            .subtree_renders_native_surface()));
     }
 
-    #[gpui::test]
     #[gpui::test]
     fn test_app_context_mounts_a_view_and_resolves_its_pointer_target(cx: &mut TestAppContext) {
         let overlay_host = cx.new(|_| OverlayHost::new());
@@ -2310,13 +3127,14 @@ mod test_app_context_tests {
         let any_window: gpui::AnyWindowHandle = window.into();
         let host = Host::test_stub();
         let frame_hook = FrameHook::new(host.clone());
-        let store = cx.new(|_| {
+        let store = cx.new(|cx| {
             ViewStore::new(
                 host,
                 any_window,
                 frame_hook,
                 overlay_host,
                 LayoutEventOwner::ShadowTree,
+                cx,
             )
         });
         cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
@@ -2350,12 +3168,6 @@ mod test_app_context_tests {
         assert_eq!(hit, Some(101));
     }
 
-    /// A decoration that changes without any inherited value changing must
-    /// still be stored, and must notify.
-    ///
-    /// The pass used to write the renderer's answer only when the *inherited*
-    /// state changed, so a module whose decoration depends on transition
-    /// progress kept its answer from the start of the transition forever.
     #[gpui::test]
     fn refresh_stores_a_decoration_that_changed_alone(cx: &mut TestAppContext) {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -2395,13 +3207,14 @@ mod test_app_context_tests {
         let any_window: gpui::AnyWindowHandle = window.into();
         let host = Host::test_stub();
         let frame_hook = FrameHook::new(host.clone());
-        let store = cx.new(|_| {
+        let store = cx.new(|cx| {
             ViewStore::new(
                 host,
                 any_window,
                 frame_hook,
                 overlay_host,
                 LayoutEventOwner::ShadowTree,
+                cx,
             )
         });
         cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
@@ -2424,15 +3237,15 @@ mod test_app_context_tests {
         let read = |cx: &mut TestAppContext| {
             cx.read_entity(&store, |store, _| {
                 store
+                    .tree
+                    .borrow()
                     .nodes
                     .get(&101)
-                    .map(|node| node.read_with(cx, |n, _| n.renderer_decoration))
-                    .flatten()
+                    .and_then(|node| node.renderer_decoration)
             })
         };
         assert_eq!(read(cx).and_then(|d| d.background), Some(0));
 
-        // Only the decoration changes; no inherited value moves.
         COLOUR.store(0xff00ff00, Ordering::SeqCst);
         cx.update_entity(&store, |store, cx| {
             store.refresh_inherited(super::APP_SURFACE_ID, cx);
@@ -2455,13 +3268,14 @@ mod test_app_context_tests {
         let any_window: gpui::AnyWindowHandle = window.into();
         let host = Host::test_stub();
         let frame_hook = FrameHook::new(host.clone());
-        let store = cx.new(|_| {
+        let store = cx.new(|cx| {
             ViewStore::new(
                 host,
                 any_window,
                 frame_hook,
                 overlay_host,
                 LayoutEventOwner::ShadowTree,
+                cx,
             )
         });
         cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
@@ -2488,7 +3302,6 @@ mod test_app_context_tests {
         let transformed = cx.read_entity(&store, |store, app| {
             crate::test_driver::node_frame(store, 101, app).expect("mounted frame")
         });
-        // Scaled about the centre of the 40 x 30 box at (10, 12), then moved by (8, 6).
         assert_eq!((transformed.x, transformed.y), (-2.0, 25.5));
         assert_eq!((transformed.w, transformed.h), (80.0, 15.0));
 
@@ -2555,11 +3368,6 @@ mod test_app_context_tests {
         );
     }
 
-    /// Opening a view of the tree must not copy the tree.
-    ///
-    /// Core opens one for every observer on every insert and every remove, so
-    /// anything that copies every node per call makes a first mount of N nodes
-    /// cost O(N²). The view borrows the map the store keeps instead.
     #[gpui::test]
     fn opening_a_tree_view_copies_no_nodes(cx: &mut TestAppContext) {
         let overlay_host = cx.new(|_| OverlayHost::new());
@@ -2571,19 +3379,19 @@ mod test_app_context_tests {
         let any_window: gpui::AnyWindowHandle = window.into();
         let host = Host::test_stub();
         let frame_hook = FrameHook::new(host.clone());
-        let store = cx.new(|_| {
+        let store = cx.new(|cx| {
             ViewStore::new(
                 host,
                 any_window,
                 frame_hook,
                 overlay_host,
                 LayoutEventOwner::ShadowTree,
+                cx,
             )
         });
         cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
         store.update(cx, |store, _| store.register_root(1, root));
 
-        // Mount a tree big enough that a per-call copy would be obvious.
         let mut ops = Vec::new();
         let mut parent = op(MountKind::Create);
         parent.tag = 1;
@@ -2616,7 +3424,6 @@ mod test_app_context_tests {
             );
         });
 
-        // Two hundred children, all in one view.
         let copied = cx.read_entity(&store, |store, app| {
             crate::node_view::reset_snapshot_count();
             let tree = store.tree_view(app);
@@ -2624,51 +3431,31 @@ mod test_app_context_tests {
             assert_eq!(children, 200);
             crate::node_view::snapshot_count()
         });
-        assert_eq!(
-            copied, 0,
-            "opening a tree view copied {copied} nodes; it must borrow the store's own map"
-        );
+        assert_eq!(copied, 0);
 
-        // A hook that needs one node's own fields still pays for one node, not
-        // for the tree. `tree_view_at` supplies the node core is holding.
         let copied = cx.read_entity(&store, |store, app| {
-            let node = store.nodes.get(&1005).expect("row is mounted");
-            let borrowed = node.read(app);
+            let tree_ref = store.tree.borrow();
+            let borrowed = tree_ref.nodes.get(&1005).expect("row is mounted");
             crate::node_view::reset_snapshot_count();
-            let tree = store.tree_view_at(Some((1005, &borrowed)), app);
+            let tree = store.tree_view_at(Some((1005, borrowed)), app);
             assert!(tree.node(1005).is_some());
             crate::node_view::snapshot_count()
         });
-        assert_eq!(
-            copied, 1,
-            "a tree built around one node copies that node and nothing else"
-        );
+        assert_eq!(copied, 1);
     }
 
-    /// A hook must see the tree as it is, not as it was before the batch.
-    ///
-    /// The snapshots a `TreeView` borrows are now written per operation instead
-    /// of copied from every node per operation. A missed write shows up here as
-    /// a hook reading a stale parent, child list or frame, because the hooks all
-    /// run inside the batch, before the trailing rebuild.
     #[gpui::test]
     fn the_snapshot_map_follows_each_operation(cx: &mut TestAppContext) {
         use crate::extensions::{ComponentNode, StoreHandle, StoreObserver, TreeView};
         use std::sync::{Arc, Mutex};
 
-        // The observer registry is process-wide, so no other test may install
-        // one while this runs.
         let _exclusive = crate::extensions::exclusive_observers();
 
         #[derive(Default)]
         struct Seen {
-            /// What the tree said after each insert, in order.
             inserts: Vec<String>,
-            /// What the tree said at the end of every batch, in order.
             batches: Vec<String>,
-            /// What the tree said after the remove.
             remove: Option<String>,
-            /// What the tree said after the delete.
             delete: Option<String>,
         }
 
@@ -2718,8 +3505,6 @@ mod test_app_context_tests {
                 _h: &StoreHandle,
                 _cx: &mut gpui::App,
             ) {
-                // Other tests run their own batches against this process-wide
-                // registry, so only this test's own parent is recorded.
                 if parent != 7101 {
                     return;
                 }
@@ -2756,13 +3541,14 @@ mod test_app_context_tests {
         let any_window: gpui::AnyWindowHandle = window.into();
         let host = Host::test_stub();
         let frame_hook = FrameHook::new(host.clone());
-        let store = cx.new(|_| {
+        let store = cx.new(|cx| {
             ViewStore::new(
                 host,
                 any_window,
                 frame_hook,
                 overlay_host,
                 LayoutEventOwner::ShadowTree,
+                cx,
             )
         });
         cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
@@ -2801,7 +3587,6 @@ mod test_app_context_tests {
         assert_eq!(
             inserted.last().map(String::as_str),
             Some("parent=[7202] children=[] frame=20x10"),
-            "on_insert must see the child spliced into its parent: {inserted:?}"
         );
 
         let mut move_child = op(MountKind::Update);
@@ -2827,7 +3612,6 @@ mod test_app_context_tests {
         assert_eq!(
             seen.lock().unwrap().batches.last().map(String::as_str),
             Some("parent=[7202] children=[] frame=55x66"),
-            "the tree must report the frame an update gave the node"
         );
 
         let mut remove_child = op(MountKind::Remove);
@@ -2844,13 +3628,9 @@ mod test_app_context_tests {
                 cx,
             );
         });
-        // The hook runs before the splice is undone, exactly as it did when the
-        // tree was read from the live nodes: the leaving card is still listed,
-        // which is what lets the module find it and keep it for its exit.
         assert_eq!(
             seen.lock().unwrap().remove.as_deref(),
             Some("parent=[7202] children=[] frame=55x66"),
-            "a remove hook must still see the card it is being told about"
         );
 
         let mut delete_child = op(MountKind::Delete);
@@ -2868,16 +3648,8 @@ mod test_app_context_tests {
             );
         });
         assert_eq!(seen.lock().unwrap().delete.as_deref(), Some("deleted"));
-        assert_eq!(
-            cx.read_entity(&store, |store, _| store.snapshots.contains_key(&7202)),
-            false,
-            "a deleted tag must not linger in the snapshot map"
-        );
-        assert_eq!(
-            cx.read_entity(&store, |store, _| store.snapshots.contains_key(&7101)),
-            true,
-            "its parent must still be there"
-        );
+        assert!(!cx.read_entity(&store, |store, _| store.snapshots.contains_key(&7202)));
+        assert!(cx.read_entity(&store, |store, _| store.snapshots.contains_key(&7101)));
     }
 
     #[gpui::test]
@@ -2945,7 +3717,6 @@ mod test_app_context_tests {
             1
         );
 
-        // Layout-only update (props_changed = false, op.view default) keeps on_layout = true.
         let mut p_layout_only = op(MountKind::Update);
         p_layout_only.tag = 201;
         p_layout_only.component = "Paragraph".into();
@@ -2972,7 +3743,6 @@ mod test_app_context_tests {
             })
         );
 
-        // Removing onLayout stops subsequent layout events.
         let mut p_remove_prop = op(MountKind::Update);
         p_remove_prop.tag = 201;
         p_remove_prop.component = "Paragraph".into();
@@ -2990,7 +3760,6 @@ mod test_app_context_tests {
             .read_entity(&store, |store, _| store.host.take_dispatched_events())
             .is_empty());
 
-        // Insert carrying initial layout honors Create's on_layout flag.
         let mut v_create = create(202, "Paragraph");
         v_create.layout_changed = false;
         v_create.view.on_layout = true;
@@ -3050,23 +3819,17 @@ mod test_app_context_tests {
         update.layout_changed = true;
         apply(cx, &store, vec![update]);
 
-        assert!(
-            cx.read_entity(&store, |store, _| store.host.take_dispatched_events())
-                .is_empty(),
-            "Fabric builds emit topLayout from ShadowTree and must not dispatch a second time from ViewStore"
-        );
+        assert!(cx
+            .read_entity(&store, |store, _| store.host.take_dispatched_events())
+            .is_empty());
     }
 
     fn focusable(mut node: MountOp) -> MountOp {
         node.view.focusable = true;
-        // What the renderer starts every view as; without it a view is not a
-        // tab stop.
         node.view.accessibility_responds_to_interaction = true;
         node
     }
 
-    /// Mounts a focusable `outer` (tag 1) holding a focusable `inner` (tag 2),
-    /// focuses `inner`, and returns the store with its window.
     fn focused_inner(cx: &mut TestAppContext) -> (gpui::Entity<ViewStore>, gpui::AnyWindowHandle) {
         let (store, _root) = store_with_root(cx);
         let window = cx.read_entity(&store, |store, _| store.window);
@@ -3107,8 +3870,6 @@ mod test_app_context_tests {
         insert
     }
 
-    /// The pointer moves, as it does before a click: the window's last input
-    /// is then the mouse's.
     fn move_mouse(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) {
         cx.update_window(window, |_, window, app| {
             window.dispatch_event(
@@ -3123,22 +3884,21 @@ mod test_app_context_tests {
         .unwrap();
     }
 
-    /// Whether the keyboard focus ring is painted over `tag` right now.
     fn focus_ring_shown(
         cx: &mut TestAppContext,
         store: &gpui::Entity<ViewStore>,
         window: gpui::AnyWindowHandle,
         tag: i32,
     ) -> bool {
-        let node = cx.read_entity(store, |store, _| store.nodes[&tag].clone());
-        cx.update_window(window, |_, window, app| {
-            let node = node.read(app);
+        let tree = cx.read_entity(store, |store, _| store.tree.clone());
+        cx.update_window(window, |_, window, _| {
+            let tree = tree.borrow();
+            let node = &tree.nodes[&tag];
             node.shows_focus_ring(window, node.view.outline_color, node.view.outline_width)
         })
         .unwrap()
     }
 
-    /// The `focusVisible` flag of each focus event JS was sent, by tag.
     fn focus_events(cx: &mut TestAppContext, store: &gpui::Entity<ViewStore>) -> Vec<(i32, bool)> {
         cx.read_entity(store, |store, _| store.host.take_dispatched_events())
             .into_iter()
@@ -3147,8 +3907,6 @@ mod test_app_context_tests {
             .collect()
     }
 
-    /// The tags Tab (or Shift+Tab) visits, starting from the first (or last)
-    /// stop, for `stops` stops.
     fn tab_order(
         cx: &mut TestAppContext,
         store: &gpui::Entity<ViewStore>,
@@ -3179,9 +3937,6 @@ mod test_app_context_tests {
         visited
     }
 
-    /// A click focuses a control without the keyboard. Pressing a key
-    /// afterwards, a shortcut or Escape, is not keyboard focus: the control
-    /// the pointer chose does not grow a ring.
     #[gpui::test]
     fn a_control_focused_by_the_mouse_shows_no_ring_after_a_key_press(cx: &mut TestAppContext) {
         let (store, _root) = store_with_root(cx);
@@ -3203,8 +3958,6 @@ mod test_app_context_tests {
         assert_eq!(focus_events(cx, &store), vec![(1, false)]);
     }
 
-    /// Tab moves focus with the keyboard: the ring shows, and JS is told the
-    /// focus is visible.
     #[gpui::test]
     fn a_control_focused_with_tab_shows_the_ring(cx: &mut TestAppContext) {
         let (store, window) = focused_inner(cx);
@@ -3219,8 +3972,6 @@ mod test_app_context_tests {
         assert_eq!(focus_events(cx, &store), vec![(1, true)]);
     }
 
-    /// The ring follows the focus, not the next input: a mouse move after a
-    /// Tab does not take it away.
     #[gpui::test]
     fn moving_the_mouse_does_not_take_the_ring_off_a_tabbed_control(cx: &mut TestAppContext) {
         let (store, window) = focused_inner(cx);
@@ -3232,9 +3983,6 @@ mod test_app_context_tests {
         assert!(focus_ring_shown(cx, &store, window, 1));
     }
 
-    /// A view that states its own outline, a zero width included, owns it: the
-    /// built-in ring does not draw over it. A view that states none gets the
-    /// ring.
     #[gpui::test]
     fn a_view_that_states_an_outline_width_of_zero_gets_no_ring(cx: &mut TestAppContext) {
         let (store, _root) = store_with_root(cx);
@@ -3266,9 +4014,6 @@ mod test_app_context_tests {
         assert!(focus_ring_shown(cx, &store, window, 2));
     }
 
-    /// Tags are handed out as React finishes each node, so a child has a lower
-    /// tag than its parent and a late sibling a higher one than everything
-    /// mounted. Tab follows the tree: a parent, then its children in order.
     #[gpui::test]
     fn tab_visits_nested_controls_in_tree_order_not_tag_order(cx: &mut TestAppContext) {
         let (store, _root) = store_with_root(cx);
@@ -3294,7 +4039,6 @@ mod test_app_context_tests {
         assert_eq!(tab_order(cx, &store, window, true, 4), vec![7, 4, 5, 6]);
     }
 
-    /// A sibling mounted later, or moved, takes its place in the tree.
     #[gpui::test]
     fn tab_follows_a_sibling_inserted_and_moved_after_mount(cx: &mut TestAppContext) {
         let (store, _root) = store_with_root(cx);
@@ -3326,9 +4070,6 @@ mod test_app_context_tests {
         assert_eq!(tab_order(cx, &store, window, false, 3), vec![9, 2, 1]);
     }
 
-    /// Retry on an error card unmounts the button that was focused. The window
-    /// must not be left with no focus: the surrounding focusable node (the
-    /// keyboard shortcut root) takes it, so keys keep reaching JS.
     #[gpui::test]
     fn unmounting_the_focused_node_moves_focus_to_its_focusable_ancestor(cx: &mut TestAppContext) {
         let (store, window) = focused_inner(cx);
@@ -3343,17 +4084,22 @@ mod test_app_context_tests {
         assert_eq!(key_down_targets(cx, &store), vec![1]);
     }
 
-    /// `ref.blur()` and a submitted single-line input mean "no element has
-    /// focus"; moving focus to the ancestor would fire its `onFocus`.
     #[gpui::test]
     fn a_deliberate_blur_is_not_undone(cx: &mut TestAppContext) {
         let (store, window) = focused_inner(cx);
-        let inner = cx.read_entity(&store, |store, _| store.nodes[&2].clone());
+        let (tree, focus_registry) = cx.read_entity(&store, |store, _| {
+            (store.tree.clone(), store.focus_registry.downgrade())
+        });
 
         cx.update_window(window, |_, window, app| {
-            inner.update(app, |node, cx| {
-                node.apply_text_input_focus_command(false, window, cx)
-            });
+            crate::node_view::apply_text_input_focus_command_by_tag(
+                &tree,
+                &focus_registry,
+                2,
+                false,
+                window,
+                app,
+            );
         })
         .unwrap();
         draw(cx, window);
@@ -3362,20 +4108,31 @@ mod test_app_context_tests {
         assert_eq!(focused_tag(cx, &store, window), None);
     }
 
-    /// A deliberate blur must not make the next unmount skip its restore.
     #[gpui::test]
     fn unmounting_after_a_deliberate_blur_and_refocus_still_restores_focus(
         cx: &mut TestAppContext,
     ) {
         let (store, window) = focused_inner(cx);
-        let inner = cx.read_entity(&store, |store, _| store.nodes[&2].clone());
+        let (tree, focus_registry) = cx.read_entity(&store, |store, _| {
+            (store.tree.clone(), store.focus_registry.downgrade())
+        });
         cx.update_window(window, |_, window, app| {
-            inner.update(app, |node, cx| {
-                node.apply_text_input_focus_command(false, window, cx)
-            });
-            inner.update(app, |node, cx| {
-                node.apply_text_input_focus_command(true, window, cx)
-            });
+            crate::node_view::apply_text_input_focus_command_by_tag(
+                &tree,
+                &focus_registry,
+                2,
+                false,
+                window,
+                app,
+            );
+            crate::node_view::apply_text_input_focus_command_by_tag(
+                &tree,
+                &focus_registry,
+                2,
+                true,
+                window,
+                app,
+            );
         })
         .unwrap();
         draw(cx, window);
@@ -3387,8 +4144,6 @@ mod test_app_context_tests {
         assert_eq!(focused_tag(cx, &store, window), Some(1));
     }
 
-    /// The whole error card goes, not just the button: focus goes to the
-    /// nearest ancestor that is still mounted.
     #[gpui::test]
     fn unmounting_a_focused_subtree_skips_ancestors_that_unmount_with_it(cx: &mut TestAppContext) {
         let (store, _root) = store_with_root(cx);
@@ -3426,8 +4181,6 @@ mod test_app_context_tests {
         }
     }
 
-    /// The window reports that the modifier keys are now exactly `modifiers`:
-    /// the only thing a platform sends when a bare modifier key goes down or up.
     fn modifiers_changed(
         cx: &mut TestAppContext,
         window: gpui::AnyWindowHandle,
@@ -3445,7 +4198,6 @@ mod test_app_context_tests {
         .unwrap();
     }
 
-    /// `(tag, event, key, ctrlKey)` for every key event JS was sent.
     fn key_events(
         cx: &mut TestAppContext,
         store: &gpui::Entity<ViewStore>,
@@ -3468,8 +4220,6 @@ mod test_app_context_tests {
         (tag, ty.to_owned(), key.to_owned(), ctrl)
     }
 
-    /// GPUI never sends a key-up for a bare modifier key, so releasing Control
-    /// (what commits the MRU workspace switcher) reached JS as nothing.
     #[gpui::test]
     fn pressing_and_releasing_control_sends_control_key_down_then_up(cx: &mut TestAppContext) {
         let (store, window) = focused_inner(cx);
@@ -3539,10 +4289,6 @@ mod test_app_context_tests {
         );
     }
 
-    /// Control held, the app goes to the background, Control is released
-    /// there, and the window reports it on return. JS was never told Control
-    /// came up, so it has to be now: what a report is compared with is what JS
-    /// was last sent, not a reset.
     #[gpui::test]
     fn a_modifier_released_in_the_background_is_reported_when_the_window_returns(
         cx: &mut TestAppContext,
@@ -3562,8 +4308,6 @@ mod test_app_context_tests {
         );
     }
 
-    /// Nothing receives a report while nothing has focus. The node that takes
-    /// focus next is told what is held when the next report arrives.
     #[gpui::test]
     fn a_modifier_pressed_with_nothing_focused_is_reported_once_a_node_has_focus(
         cx: &mut TestAppContext,
@@ -3622,626 +4366,4 @@ mod test_app_context_tests {
             ]
         );
     }
-}
-
-fn log_mount_op(op: &MountOp) {
-    log::debug!(
-        "[store]   {:<6} tag={} parent={} index={} {:<30} frame=({:.1},{:.1} {:.1}x{:.1}) props_changed={} props={}",
-        kind_name(op.kind),
-        op.tag,
-        op.parent_tag,
-        op.index,
-        op.component,
-        op.frame.x,
-        op.frame.y,
-        op.frame.w,
-        op.frame.h,
-        op.props_changed,
-        op.extension_props_json,
-    );
-}
-
-/// cxx models a shared enum as a struct with a `repr` field, so the match is
-/// intentionally not exhaustive.
-fn kind_name(kind: MountKind) -> &'static str {
-    match kind {
-        MountKind::Create => "Create",
-        MountKind::Delete => "Delete",
-        MountKind::Insert => "Insert",
-        MountKind::Remove => "Remove",
-        MountKind::Update => "Update",
-        _ => "Unknown",
-    }
-}
-
-/// A separate entity because GPUI only re-runs `render` for entities the window
-/// tracked while drawing, and the root view is not invalidated after its first
-/// frame. Created before the window opens; it only toggles its own contents.
-pub struct OverlayHost {
-    overlays: Vec<(i32, Entity<SurfaceRootView>)>,
-    portals: Vec<(i32, Entity<RNNodeView>)>,
-}
-
-impl OverlayHost {
-    pub fn new() -> Self {
-        Self {
-            overlays: Vec::new(),
-            portals: Vec::new(),
-        }
-    }
-
-    /// How many surfaces are shown through the slot, for tests.
-    #[cfg(test)]
-    pub(crate) fn overlay_count(&self) -> usize {
-        self.overlays.len()
-    }
-
-    pub fn insert(&mut self, surface_id: i32, overlay: Entity<SurfaceRootView>) {
-        if !self.overlays.iter().any(|(id, _)| *id == surface_id) {
-            self.overlays.push((surface_id, overlay));
-        }
-    }
-
-    pub fn remove(&mut self, surface_id: i32) {
-        self.overlays.retain(|(id, _)| *id != surface_id);
-    }
-
-    pub fn clear(&mut self) {
-        self.overlays.clear();
-        self.portals.clear();
-    }
-
-    pub fn insert_portal(&mut self, tag: i32, portal: Entity<RNNodeView>) {
-        if !self.portals.iter().any(|(existing, _)| *existing == tag) {
-            self.portals.push((tag, portal));
-        }
-    }
-
-    pub fn remove_portal(&mut self, tag: i32) {
-        self.portals.retain(|(existing, _)| *existing != tag);
-    }
-}
-
-impl Render for OverlayHost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        // Kept absolute so the empty host is exactly 0x0: a full-size empty div
-        // would swallow every hover and click meant for the app behind it.
-        let host = div().absolute().top_0().left_0();
-        if self.overlays.is_empty() && self.portals.is_empty() {
-            host
-        } else {
-            // LogBox is painted last: it stays above the app's portals.
-            host.size_full()
-                .children(self.portals.iter().map(|(_, portal)| portal.clone()))
-                .children(self.overlays.iter().map(|(_, overlay)| overlay.clone()))
-        }
-    }
-}
-
-pub struct SurfaceRootView {
-    surface_id: i32,
-    pub(crate) kind: SurfaceKind,
-    pub children: Vec<(i32, Entity<RNNodeView>)>,
-    /// How many of the nodes mounted under this surface render a native
-    /// surface.
-    native_surfaces: u32,
-    /// A GPUI-first app's content, painted where a React tree would be.
-    app_content: Option<gpui::AnyView>,
-    pub overlay_host: Option<Entity<OverlayHost>>,
-    pub perf_monitor: Option<Entity<crate::desktop::perf_monitor::PerfMonitor>>,
-    pub menu_bar: Option<Entity<crate::desktop::gpui_menu::MenuBar>>,
-    /// Kept alive for as long as the surface: dropping it would stop the
-    /// window-activation callback that dismisses an open menu on focus loss.
-    pub menu_bar_activation_subscription: Option<Subscription>,
-    /// Keeps the window's keyboard focus on a focusable ancestor when the
-    /// focused node unmounts. Installed by the first render, which is the
-    /// first time the root has its window.
-    focus_restore: Option<Subscription>,
-    #[cfg(all(target_os = "macos", feature = "visual-capture"))]
-    native_view_probe: Option<Entity<crate::native_view_probe::NativeViewCompositionProbeView>>,
-}
-
-impl SurfaceRootView {
-    pub fn new(surface_id: i32) -> Self {
-        Self::with_kind(surface_id, SurfaceKind::Window)
-    }
-
-    pub fn with_kind(surface_id: i32, kind: SurfaceKind) -> Self {
-        Self {
-            surface_id,
-            kind,
-            children: Vec::new(),
-            native_surfaces: 0,
-            app_content: None,
-            overlay_host: None,
-            perf_monitor: None,
-            menu_bar: None,
-            menu_bar_activation_subscription: None,
-            focus_restore: None,
-            #[cfg(all(target_os = "macos", feature = "visual-capture"))]
-            native_view_probe: None,
-        }
-    }
-
-    /// Makes the root show a GPUI view instead of a React tree. The window chrome
-    /// — the menu bar, the overlay slot, the key context — stays the root's.
-    pub fn set_app_content(&mut self, view: gpui::AnyView) {
-        self.app_content = Some(view);
-    }
-
-    pub fn with_overlay_host(mut self, overlay_host: Entity<OverlayHost>) -> Self {
-        self.overlay_host = Some(overlay_host);
-        self
-    }
-
-    #[cfg(all(target_os = "macos", feature = "visual-capture"))]
-    pub fn with_native_view_probe(
-        mut self,
-        native_view_probe: Entity<crate::native_view_probe::NativeViewCompositionProbeView>,
-    ) -> Self {
-        self.native_view_probe = Some(native_view_probe);
-        self
-    }
-
-    pub fn insert_child(&mut self, index: usize, tag: i32, child: Entity<RNNodeView>) {
-        let index = index.min(self.children.len());
-        self.children.insert(index, (tag, child));
-    }
-
-    pub fn remove_child(&mut self, tag: i32) {
-        self.children.retain(|(child_tag, _)| *child_tag != tag);
-    }
-
-    /// Drops every child and the count that went with them.
-    pub fn clear_children(&mut self) {
-        self.children.clear();
-        self.native_surfaces = 0;
-    }
-
-    /// Adds to the number of native surfaces mounted under this surface.
-    pub(crate) fn add_native_surfaces(&mut self, delta: u32) -> bool {
-        let before = self.native_surfaces;
-        self.native_surfaces = before.saturating_add(delta);
-        before == 0 && self.native_surfaces != 0
-    }
-
-    pub(crate) fn sub_native_surfaces(&mut self, delta: u32) -> bool {
-        let before = self.native_surfaces;
-        self.native_surfaces = before.saturating_sub(delta);
-        before != 0 && self.native_surfaces == 0
-    }
-
-    /// Whether a native surface is mounted anywhere under this surface.
-    pub(crate) fn has_native_surface(&self) -> bool {
-        self.native_surfaces > 0
-    }
-}
-
-/// The invisible grab border of a window with client-side decorations.
-///
-/// A frameless window has no native frame to drag, so the app supplies one. It
-/// is drawn only where the compositor really did give client-side decorations:
-/// an X11 window manager that ignores the request keeps its own frame, and a
-/// second, invisible border inside it would take presses from the content with
-/// no way to tell the user why.
-#[cfg(target_os = "linux")]
-fn resize_border(window: &mut Window) -> Option<gpui::AnyElement> {
-    if !matches!(
-        window.window_decorations(),
-        gpui::Decorations::Client { .. }
-    ) {
-        return None;
-    }
-    if !window.is_resizable() {
-        return None;
-    }
-    let size = window.viewport_size();
-    let (width, height) = (f32::from(size.width), f32::from(size.height));
-    let mut border = div().absolute().inset_0().size_full();
-    for edge in crate::desktop::client_frame::EDGES {
-        let bounds = crate::desktop::client_frame::border_bounds(edge, width, height);
-        border = border.child(
-            div()
-                .absolute()
-                .left(bounds.origin.x)
-                .top(bounds.origin.y)
-                .w(bounds.size.width)
-                .h(bounds.size.height)
-                // No background: the border only exists to catch the press, and
-                // painting it would put an eight-pixel band over the app's own
-                // edges.
-                .cursor(crate::desktop::client_frame::edge_cursor(edge))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    move |event: &gpui::MouseDownEvent, window, cx| {
-                        if event.click_count > 1 {
-                            return;
-                        }
-                        window.start_window_resize(edge);
-                        cx.stop_propagation();
-                    },
-                ),
-        );
-    }
-    Some(border.into_any_element())
-}
-
-/// The window's content inside the frame a client-decorated window draws for
-/// itself: a see-through margin that carries the shadow, then the content with
-/// rounded corners and a hairline border.
-///
-/// The margin shrinks to nothing on a side that touches the screen or another
-/// window, and the corners there are square, which is how a maximized window
-/// looks.
-#[cfg(target_os = "linux")]
-fn framed(
-    content: gpui::Div,
-    tiling: gpui::Tiling,
-    surface_id: i32,
-    window: &mut Window,
-) -> gpui::AnyElement {
-    use crate::desktop::window_frame;
-
-    let frame = window_frame::frame();
-    let insets = window_frame::insets_of(surface_id);
-    let placement = window_frame::placement_of(surface_id);
-    // An overlay is maximized so it can cover the work area, but what it shows is
-    // a popover, which keeps its corners and its shadow.
-    let tiling = if placement.is_some() {
-        gpui::Tiling::default()
-    } else {
-        tiling
-    };
-    let bare = placement.is_some_and(|placement| placement.bare);
-    let radius = px(if bare { 0.0 } else { frame.radius });
-    let round = |element: gpui::Div| {
-        element
-            .when(!(tiling.top || tiling.left), |element| {
-                element.rounded_tl(radius)
-            })
-            .when(!(tiling.top || tiling.right), |element| {
-                element.rounded_tr(radius)
-            })
-            .when(!(tiling.bottom || tiling.left), |element| {
-                element.rounded_bl(radius)
-            })
-            .when(!(tiling.bottom || tiling.right), |element| {
-                element.rounded_br(radius)
-            })
-    };
-    let mut body = round(
-        div()
-            .size_full()
-            .relative()
-            .overflow_hidden()
-            .overflow_clips_corners(),
-    )
-    .when(
-        !bare && !tiling.is_tiled() && frame.shadow_alpha > 0.0,
-        |element| {
-            element.shadow(vec![gpui::BoxShadow::new(
-                px(0.0),
-                px(frame.shadow_dy),
-                gpui::hsla(0.0, 0.0, 0.0, frame.shadow_alpha),
-            )
-            .blur_radius(px(frame.shadow_blur))
-            .spread_radius(px(frame.shadow_spread))])
-        },
-    )
-    .child(content);
-    if !bare && !tiling.is_tiled() {
-        body = body.child(
-            round(div().absolute().inset_0())
-                .border_1()
-                .border_color(gpui::rgba(frame.border)),
-        );
-    }
-    let mut shell = div()
-        .size_full()
-        .relative()
-        .pl(px(insets.left))
-        .pt(px(insets.top))
-        .pr(px(insets.right))
-        .pb(px(insets.bottom));
-    if let Some(placement) = placement {
-        // Only the popover takes input; a press anywhere else reaches the window
-        // under the overlay, and the popover closes when it loses focus.
-        window.set_input_region(Some(&[gpui::Bounds {
-            origin: gpui::point(px(insets.left), px(insets.top)),
-            size: gpui::size(px(placement.size.0), px(placement.size.1)),
-        }]));
-    }
-    shell = shell.child(body);
-    if let Some(border) = resize_border(window) {
-        shell = shell.child(border);
-    }
-    shell.into_any_element()
-}
-
-impl SurfaceRootView {
-    /// The content under the window's zoom factor: laid out at the window's size
-    /// over the factor, and drawn scaled back up to it.
-    fn zoomed(root: gpui::Div, surface_id: i32, window: &Window) -> gpui::AnyElement {
-        let zoom = crate::desktop::zoom::get(surface_id);
-        if (zoom - 1.0).abs() < f32::EPSILON {
-            return root.into_any_element();
-        }
-        let viewport = window.viewport_size();
-        let frame = crate::desktop::window_frame::insets_of(surface_id);
-        let width = f32::from(viewport.width) - frame.horizontal();
-        let height = f32::from(viewport.height)
-            - frame.vertical()
-            - crate::desktop::gpui_menu::menu_bar_inset_for_window_id(surface_id as u32);
-        let matrix = gpui::TransformationMatrix {
-            rotation_scale: [[zoom, 0.0], [0.0, zoom]],
-            translation: [0.0, 0.0],
-        };
-        div()
-            .size_full()
-            .overflow_hidden()
-            .child(crate::transform::Transformed::new(
-                root.w(px((width / zoom).max(1.0)))
-                    .h(px((height / zoom).max(1.0)))
-                    .into_any_element(),
-                matrix,
-            ))
-            .into_any_element()
-    }
-}
-
-impl Render for SurfaceRootView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.kind == SurfaceKind::Window && self.focus_restore.is_none() {
-            self.focus_restore = Some(crate::focus_restore::restore_on_focus_lost(_window, cx));
-        }
-        if self.kind == SurfaceKind::Embedded {
-            return div()
-                .size_full()
-                .relative()
-                .capture_any_mouse_down(|_, _, _| crate::events::begin_press())
-                .capture_any_mouse_up(|_, _, _| crate::events::begin_press_dispatch())
-                .children(self.children.iter().map(|(_, child)| child.clone()))
-                .into_any_element();
-        }
-        let has_fabric_native_view = self.has_native_surface();
-        let mut root = div()
-            .size_full()
-            .relative()
-            // Ahead of every node's listener, so a press that a title bar handed
-            // to the window does not leave the next press marked as well.
-            .capture_any_mouse_down(|_, window, cx| {
-                crate::tooltip::dismiss(window, cx);
-                crate::events::begin_press()
-            })
-            .capture_any_mouse_up(|_, _, _| crate::events::begin_press_dispatch())
-            // The root stays hovered while any descendant is hit, so this only fires when
-            // the pointer left the window.
-            .on_mouse_exit(cx.listener(|_this, _event, window, cx| {
-                crate::events::leave_root(window, cx);
-            }))
-            .capture_key_down(|event, window, cx| {
-                if event.keystroke.key == "escape" && crate::drag_drop::cancel(window, cx) {
-                    cx.stop_propagation();
-                }
-            })
-            // A press that started on a node follows the pointer wherever it
-            // goes: over a node, the node moves and ends it first; anywhere
-            // else it moves and ends here, so a drag that left every touchable
-            // still reaches React, which decides from it whether the press
-            // is kept.
-            .on_drag_move::<gpui::ExternalPaths>(|event, _window, cx| {
-                crate::file_drop::moved(event.drag(cx).paths());
-            })
-            .on_drop::<gpui::ExternalPaths>(|_, window, cx| crate::file_drop::dropped(window, cx))
-            .on_file_drop_exit(|_, window, cx| crate::file_drop::exited(window, cx))
-            .on_mouse_move(|event, window, cx| {
-                if crate::drag_drop::tracking() {
-                    crate::drag_drop::moved(
-                        window,
-                        cx,
-                        None,
-                        event.position,
-                        event.pressed_button.is_some(),
-                    );
-                    return;
-                }
-                if crate::file_drop::active() {
-                    crate::file_drop::left_unanswered(window, cx, event.position);
-                    return;
-                }
-                if event.pressed_button.is_none() || crate::events::press_belongs_to_window() {
-                    return;
-                }
-                crate::events::move_pressed(
-                    window,
-                    cx,
-                    None,
-                    event.position,
-                    crate::node_view::modifier_state(event.modifiers),
-                );
-            })
-            .on_mouse_up(gpui::MouseButton::Left, |event, window, cx| {
-                if crate::drag_drop::tracking() {
-                    if crate::drag_drop::released(window, cx, None, event.position) {
-                        return;
-                    }
-                }
-                if crate::events::press_belongs_to_window() {
-                    return;
-                }
-                if let Some(target) = crate::events::active_touch_target(cx) {
-                    crate::events::send(
-                        window,
-                        cx,
-                        &target,
-                        event.position,
-                        crate::events::Phase::End,
-                        Some(crate::events::Button::Left),
-                        crate::node_view::modifier_state(event.modifiers),
-                    );
-                }
-            })
-            .child(crate::events::outside_window_pointer())
-            .children(self.app_content.clone())
-            .children(self.children.iter().map(|(_, child)| child.clone()));
-        #[cfg(all(target_os = "macos", feature = "visual-capture"))]
-        if let Some(native_view_probe) = &self.native_view_probe {
-            root = root.child(native_view_probe.clone());
-        }
-        if let Some(overlay_host) = &self.overlay_host {
-            let has_native_composition = has_fabric_native_view || {
-                #[cfg(all(target_os = "macos", feature = "visual-capture"))]
-                {
-                    self.native_view_probe.is_some()
-                }
-                #[cfg(not(all(target_os = "macos", feature = "visual-capture")))]
-                {
-                    false
-                }
-            };
-            if has_native_composition {
-                root = root.child(deferred(overlay_host.clone()).priority(100));
-            } else {
-                root = root.child(overlay_host.clone());
-            }
-        }
-        if let Some(monitor) = self.perf_monitor.clone() {
-            root = root.child(monitor);
-        }
-        if _window.is_a11y_active() {
-            if let Some(announcement) = crate::accessibility::current_announcement() {
-                root = root.child(crate::accessibility::announcement_element(announcement));
-            }
-        }
-        // The hardware navigation buttons belong to the window, not the
-        // surface: the handlers go on the outermost element so the in-window
-        // menu bar (Linux) cannot swallow a press aimed at the app.
-        // A press in the app body dismisses an open GPUI menu: clicking away
-        // from a menu is expected to close it. The handler is in the capture
-        // phase so the press is seen before any RN view consumes it, and it is
-        // on the content area *below* the menu bar — a press on a menu title
-        // still opens/replaces that menu, and the popup's own item clicks are in
-        // its separate window and never reach here. `dismiss` resolves the menu
-        // with `None`, the documented "dismissed" outcome for a context menu.
-        let content = div()
-            .id("surface-content")
-            .flex_1()
-            .min_h_0()
-            .capture_any_mouse_down(cx.listener(|_this, _event, _window, cx| {
-                let _ = crate::desktop::gpui_menu::MenuPopup::dismiss(cx);
-            }))
-            .child(Self::zoomed(root, self.surface_id, _window));
-        // The root carries the app key context, so a shortcut with no scope can
-        // match with nothing focused: GPUI evaluates a context predicate against
-        // the focus path's contexts, and an empty stack matches nothing at all —
-        // including a negation. Since this is the shallowest context, every
-        // `ShortcutScope` inside it outranks it, which is the documented
-        // "innermost wins, window scope last" order.
-        let app_context =
-            gpui::KeyContext::parse(crate::desktop::keymap::APP_CONTEXT).unwrap_or_default();
-        let window_id = self.surface_id as u32;
-        let menu_bar = self
-            .menu_bar
-            .clone()
-            .filter(|_| crate::desktop::gpui_menu::menu_bar_in_window(window_id));
-        let mut window_root = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .relative()
-            .key_context(app_context);
-        if let Some(tooltip) = crate::tooltip::drawn_element(_window) {
-            window_root = window_root.child(tooltip);
-        }
-        window_root = match (
-            menu_bar,
-            crate::desktop::gpui_menu::menu_bar_slot(window_id),
-        ) {
-            // The bar has its own row above everything else.
-            (Some(menu_bar), None) => window_root.child(menu_bar).child(content),
-            // The React tree reserved room for it, so it is drawn over that room.
-            (Some(menu_bar), Some(slot)) => window_root.child(content).child(
-                div()
-                    .absolute()
-                    .left(px(slot.x))
-                    .top(px(slot.y))
-                    .w(px(slot.width))
-                    .h(px(slot.height))
-                    .child(menu_bar),
-            ),
-            (None, _) => window_root.child(content),
-        };
-        if self.surface_id == APP_SURFACE_ID {
-            for (button, event_name) in [
-                (
-                    MouseButton::Navigate(NavigationDirection::Back),
-                    "hardwareBackPress",
-                ),
-                (
-                    MouseButton::Navigate(NavigationDirection::Forward),
-                    "hardwareForwardPress",
-                ),
-            ] {
-                window_root = window_root.on_mouse_down(
-                    button,
-                    cx.listener(move |_this, _event, window, cx| {
-                        if let Some(store) = cx.try_global::<StoreGlobal>() {
-                            let store = store.0.read(cx);
-                            store.host.emit_device_event(event_name);
-                            store.frame_hook.arm(window);
-                            log::info!("[navigation] emitted {event_name} from mouse button");
-                        }
-                        cx.stop_propagation();
-                    }),
-                );
-            }
-        }
-        // Last, so the border paints in front of the app: whichever edge the
-        // pointer is nearest is what a press there resizes.
-        #[cfg(target_os = "linux")]
-        if crate::desktop::window_frame::is_framed(self.surface_id) {
-            if let gpui::Decorations::Client { tiling } = _window.window_decorations() {
-                return framed(window_root, tiling, self.surface_id, _window);
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(border) = resize_border(_window) {
-            window_root = window_root.child(border);
-        }
-        window_root.into_any_element()
-    }
-}
-
-/// An item a scroll view keeps at the same place across a batch.
-struct ScrollAnchor {
-    scroll: i32,
-    anchor: i32,
-    start: f32,
-    threshold: Option<f32>,
-}
-
-thread_local! {
-    static SURFACE_WINDOWS: std::cell::RefCell<HashMap<i32, AnyWindowHandle>> =
-        std::cell::RefCell::new(HashMap::new());
-}
-
-pub(crate) fn note_surface_window(surface_id: i32, window: Option<AnyWindowHandle>) {
-    SURFACE_WINDOWS.with(|windows| {
-        let mut windows = windows.borrow_mut();
-        match window {
-            Some(window) => windows.insert(surface_id, window),
-            None => windows.remove(&surface_id),
-        };
-    });
-}
-
-/// The window a surface is shown in, read without the store, which a mount
-/// batch has leased while it runs.
-pub(crate) fn window_of_surface(surface_id: i32) -> Option<AnyWindowHandle> {
-    SURFACE_WINDOWS.with(|windows| windows.borrow().get(&surface_id).copied())
-}
-
-pub fn store_from(cx: &App) -> Option<Entity<ViewStore>> {
-    cx.try_global::<StoreGlobal>()
-        .map(|global| global.0.clone())
 }

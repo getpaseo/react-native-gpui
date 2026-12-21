@@ -152,6 +152,10 @@ pub(crate) struct ScrollIndicator {
     /// moves the content without showing the thumb, as a script's scroll does
     /// under a browser's overlay scrollbars.
     programmatic: Rc<std::cell::Cell<bool>>,
+    /// Direct `(viewport_main, max_offset_main)` extents in logical pixels,
+    /// used when the enclosing `ScrollView` renders via direct Yoga-culled
+    /// offset without `track_scroll`.
+    extents: Option<(f32, f32)>,
 }
 
 impl ScrollIndicator {
@@ -173,17 +177,18 @@ impl ScrollIndicator {
             emit: None,
             origin: Rc::default(),
             hide_task: Task::ready(()),
+            extents: None,
         }
-    }
-
-    pub(crate) fn horizontal(&self) -> bool {
-        self.horizontal
     }
 
     pub(crate) fn configure(&mut self, spec: ScrollbarSpec, apply: ApplyOffset, emit: EmitEvent) {
         self.spec = spec;
         self.apply = Some(apply);
         self.emit = Some(emit);
+    }
+
+    pub(crate) fn set_extents(&mut self, viewport: f32, max_offset: f32) {
+        self.extents = Some((viewport, max_offset));
     }
 
     fn spec(&self) -> ScrollbarSpec {
@@ -240,6 +245,9 @@ impl ScrollIndicator {
     }
 
     fn main_extents(&self) -> (f32, f32) {
+        if let Some(extents) = self.extents {
+            return extents;
+        }
         let (viewport, max_offset) = (self.handle.bounds().size, self.handle.max_offset());
         if self.horizontal {
             (f32::from(viewport.width), f32::from(max_offset.x))

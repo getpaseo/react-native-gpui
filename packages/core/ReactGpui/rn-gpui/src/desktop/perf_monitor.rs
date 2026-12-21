@@ -232,7 +232,7 @@ pub fn metrics(cx: &App) -> Value {
     let (views, js_heap) = store_from(cx)
         .map(|store| {
             let store = store.read(cx);
-            (store.nodes.len(), store.host.js_heap_bytes())
+            (store.tree.borrow().nodes.len(), store.host.js_heap_bytes())
         })
         .unwrap_or((0, 0));
     json!({

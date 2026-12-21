@@ -6,11 +6,10 @@
 
 use std::ops::Range;
 
-use gpui::{
-    Context, DispatchPhase, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window,
-};
+use gpui::{DispatchPhase, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window};
 
-use crate::node_view::RNNodeView;
+use crate::node_tree::notify_tag;
+use crate::node_view::RNNode;
 use crate::store::store_from;
 
 /// The tag of the node that holds the selection, if any.
@@ -19,18 +18,18 @@ pub(crate) struct ActiveSelection(pub Option<i32>);
 
 impl gpui::Global for ActiveSelection {}
 
-pub(crate) fn is_selectable(node: &RNNodeView) -> bool {
+pub(crate) fn is_selectable(node: &RNNode) -> bool {
     node.component != "TextInput" && node.paragraph.as_ref().is_some_and(|p| p.selectable)
 }
 
-fn content_width(node: &RNNodeView) -> f32 {
+fn content_width(node: &RNNode) -> f32 {
     (node.frame.w - node.view.content_insets.left - node.view.content_insets.right).max(0.0)
 }
 
-fn index_at(node: &RNNodeView, point: Point<Pixels>, cx: &gpui::App) -> Option<usize> {
+fn index_at(node: &RNNode, point: Point<Pixels>) -> Option<usize> {
     let paragraph = node.paragraph.as_ref()?;
-    let origin = node.absolute_origin(cx);
-    let (scale_x, scale_y) = node.cumulative_scale(cx);
+    let origin = node.absolute_origin();
+    let (scale_x, scale_y) = node.cumulative_scale();
     let x = f32::from(point.x - origin.x) / scale_x.max(0.0001) - node.view.content_insets.left;
     let y = f32::from(point.y - origin.y) / scale_y.max(0.0001) - node.view.content_insets.top;
     crate::text::text_index_at(paragraph, content_width(node), x.max(0.0), y.max(0.0))
@@ -76,86 +75,92 @@ fn line_range(text: &str, index: usize) -> Range<usize> {
     start..end
 }
 
-fn claim(node: &mut RNNodeView, cx: &mut Context<RNNodeView>) {
-    claim_tag(node.tag, cx);
-}
-
-/// Makes `tag` the node holding the selection. The previous holder, a `Text` or
-/// a component, drops its selection once the current update is over.
-pub(crate) fn claim_tag(tag: i32, cx: &mut gpui::App) {
-    let previous = cx
-        .try_global::<ActiveSelection>()
-        .and_then(|active| active.0)
-        .filter(|previous| *previous != tag);
-    cx.set_global(ActiveSelection(Some(tag)));
-    if let Some(previous) = previous {
-        cx.defer(move |cx| drop_selection(previous, cx));
-    }
-}
-
-/// Stops `tag` holding the selection, if it does, without telling it.
-pub(crate) fn release(tag: i32, cx: &mut gpui::App) {
-    if cx
-        .try_global::<ActiveSelection>()
-        .is_some_and(|active| active.0 == Some(tag))
-    {
-        cx.set_global(ActiveSelection(None));
-    }
-}
-
 /// Empties what the node holds selected and repaints it. A component renderer
 /// is told first, outside the node's own update, so it can reach the node.
 fn drop_selection(tag: i32, cx: &mut gpui::App) {
-    let Some(entity) = store_from(cx).and_then(|store| store.read(cx).nodes.get(&tag).cloned())
-    else {
+    let Some(store) = store_from(cx) else {
         return;
     };
+    let tree = store.read(cx).tree.clone();
     let hosted = {
-        let node = entity.read(cx);
+        let tree_ref = tree.borrow();
+        let Some(node) = tree_ref.nodes.get(&tag) else {
+            return;
+        };
         crate::extensions::component_renderer(&node.component)
-            .map(|renderer| (node.renderer_node(&*renderer, cx), renderer))
+            .and_then(|renderer| Some((tree_ref.renderer_node(tag, &*renderer)?, renderer)))
     };
     if let Some((component, renderer)) = hosted {
         renderer.clear_selection(&component, cx);
     }
-    entity.update(cx, |node, cx| {
+    if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
         node.text_selection = 0..0;
         node.text_selection_anchor = None;
-        cx.notify();
-    });
+    }
+    notify_tag(&tree, tag, cx);
+}
+
+/// Gives the selection to `tag`, dropping whatever held it before.
+pub(crate) fn claim_tag(tag: i32, cx: &mut gpui::App) {
+    let previous = cx
+        .try_global::<ActiveSelection>()
+        .and_then(|active| active.0);
+    if previous == Some(tag) {
+        return;
+    }
+    cx.set_global(ActiveSelection(Some(tag)));
+    if let Some(previous) = previous {
+        drop_selection(previous, cx);
+    }
+}
+
+/// Drops the selection claim if `tag` currently holds it.
+pub(crate) fn release(tag: i32, cx: &mut gpui::App) {
+    let held = cx
+        .try_global::<ActiveSelection>()
+        .is_some_and(|active| active.0 == Some(tag));
+    if held {
+        cx.set_global(ActiveSelection(None));
+    }
 }
 
 /// A press on selectable text: a caret for one click, a word for two, a line
 /// for three.
-pub(crate) fn begin(
-    node: &mut RNNodeView,
-    point: Point<Pixels>,
-    click_count: usize,
-    cx: &mut Context<RNNodeView>,
-) {
-    let Some(paragraph) = node.paragraph.as_ref() else {
+pub(crate) fn begin(tag: i32, point: Point<Pixels>, click_count: usize, cx: &mut gpui::App) {
+    let Some(store) = store_from(cx) else {
         return;
     };
-    let text = crate::text::paragraph_text(paragraph);
-    let index = index_at(node, point, cx)
-        .unwrap_or(text.len())
-        .min(text.len());
-    claim(node, cx);
-    match click_count {
-        0 | 1 => {
-            node.text_selection = index..index;
-            node.text_selection_anchor = Some(index);
+    let tree = store.read(cx).tree.clone();
+    let changed = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(node) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        let Some(paragraph) = node.paragraph.as_ref() else {
+            return;
+        };
+        let text = crate::text::paragraph_text(paragraph);
+        let index = index_at(node, point).unwrap_or(text.len()).min(text.len());
+        match click_count {
+            0 | 1 => {
+                node.text_selection = index..index;
+                node.text_selection_anchor = Some(index);
+            }
+            2 => {
+                node.text_selection = word_range(&text, index);
+                node.text_selection_anchor = None;
+            }
+            _ => {
+                node.text_selection = line_range(&text, index);
+                node.text_selection_anchor = None;
+            }
         }
-        2 => {
-            node.text_selection = word_range(&text, index);
-            node.text_selection_anchor = None;
-        }
-        _ => {
-            node.text_selection = line_range(&text, index);
-            node.text_selection_anchor = None;
-        }
+        true
+    };
+    if changed {
+        claim_tag(tag, cx);
+        notify_tag(&tree, tag, cx);
     }
-    cx.notify();
 }
 
 /// Follows a drag that began on selectable text. It listens for the whole
@@ -164,43 +169,74 @@ pub(crate) fn begin(
 pub(crate) fn follow_drag(window: &mut Window) {
     window.on_mouse_event(|event: &MouseMoveEvent, phase, _window, cx| {
         if phase == DispatchPhase::Capture && event.pressed_button == Some(MouseButton::Left) {
-            if let Some(node) = active_node(cx) {
-                node.update(cx, |node, cx| extend(node, event.position, cx));
+            if let Some(tag) = active_tag(cx) {
+                extend(tag, event.position, cx);
             }
         }
     });
     window.on_mouse_event(|event: &MouseUpEvent, phase, _window, cx| {
         if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-            if let Some(node) = active_node(cx) {
-                node.update(cx, |node, _| node.text_selection_anchor = None);
+            if let Some(tag) = active_tag(cx) {
+                if let Some(store) = store_from(cx) {
+                    let tree = store.read(cx).tree.clone();
+                    if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
+                        node.text_selection_anchor = None;
+                    };
+                }
             }
         }
     });
 }
 
-fn extend(node: &mut RNNodeView, point: Point<Pixels>, cx: &mut Context<RNNodeView>) {
-    let Some(anchor) = node.text_selection_anchor else {
+fn extend(tag: i32, point: Point<Pixels>, cx: &mut gpui::App) {
+    let Some(store) = store_from(cx) else {
         return;
     };
-    let Some(index) = index_at(node, point, cx) else {
-        return;
+    let tree = store.read(cx).tree.clone();
+    let changed = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(node) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        let Some(anchor) = node.text_selection_anchor else {
+            return;
+        };
+        let Some(index) = index_at(node, point) else {
+            return;
+        };
+        node.text_selection = anchor.min(index)..anchor.max(index);
+        true
     };
-    node.text_selection = anchor.min(index)..anchor.max(index);
-    cx.notify();
+    if changed {
+        notify_tag(&tree, tag, cx);
+    }
 }
 
-pub(crate) fn select_all(node: &mut RNNodeView, cx: &mut Context<RNNodeView>) {
-    let Some(paragraph) = node.paragraph.as_ref() else {
+pub(crate) fn select_all(tag: i32, cx: &mut gpui::App) {
+    let Some(store) = store_from(cx) else {
         return;
     };
-    let length = crate::text::paragraph_text(paragraph).len();
-    claim(node, cx);
-    node.text_selection = 0..length;
-    node.text_selection_anchor = None;
-    cx.notify();
+    let tree = store.read(cx).tree.clone();
+    let changed = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(node) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        let Some(paragraph) = node.paragraph.as_ref() else {
+            return;
+        };
+        let length = crate::text::paragraph_text(paragraph).len();
+        node.text_selection = 0..length;
+        node.text_selection_anchor = None;
+        true
+    };
+    if changed {
+        claim_tag(tag, cx);
+        notify_tag(&tree, tag, cx);
+    }
 }
 
-pub(crate) fn selected_text(node: &RNNodeView) -> Option<String> {
+pub(crate) fn selected_text(node: &RNNode) -> Option<String> {
     let paragraph = node.paragraph.as_ref()?;
     let text = crate::text::paragraph_text(paragraph);
     let range = node.text_selection.start.min(text.len())..node.text_selection.end.min(text.len());
@@ -208,8 +244,15 @@ pub(crate) fn selected_text(node: &RNNodeView) -> Option<String> {
         .then(|| text[range].to_string())
 }
 
-pub(crate) fn copy(node: &RNNodeView, cx: &mut gpui::App) -> bool {
-    match selected_text(node) {
+pub(crate) fn copy(tag: i32, cx: &mut gpui::App) -> bool {
+    let Some(store) = store_from(cx) else {
+        return false;
+    };
+    let text = {
+        let tree = store.read(cx).tree.borrow();
+        tree.nodes.get(&tag).and_then(selected_text)
+    };
+    match text {
         Some(text) => {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             true
@@ -220,14 +263,10 @@ pub(crate) fn copy(node: &RNNodeView, cx: &mut gpui::App) -> bool {
 
 /// Copies what the node holding the selection has selected.
 pub(crate) fn copy_active(cx: &mut gpui::App) -> bool {
-    let text = active_node(cx).and_then(|node| selected_text(node.read(cx)));
-    match text {
-        Some(text) => {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-            true
-        }
-        None => false,
-    }
+    let Some(tag) = active_tag(cx) else {
+        return false;
+    };
+    copy(tag, cx)
 }
 
 /// Drops the selection of whichever node holds it.
@@ -261,17 +300,24 @@ pub(crate) fn edit_active(
     cx: &mut gpui::App,
 ) -> bool {
     use crate::extensions::input::EditCommand;
-    let Some(entity) = active_node(cx) else {
+    let Some(tag) = active_tag(cx) else {
         return false;
     };
+    let Some(store) = store_from(cx) else {
+        return false;
+    };
+    let tree = store.read(cx).tree.clone();
     let hosted = {
-        let node = entity.read(cx);
+        let tree_ref = tree.borrow();
+        let Some(node) = tree_ref.nodes.get(&tag) else {
+            return false;
+        };
         crate::extensions::component_renderer(&node.component)
-            .map(|renderer| (node.renderer_node(&*renderer, cx), renderer))
+            .and_then(|renderer| Some((tree_ref.renderer_node(tag, &*renderer)?, renderer)))
     };
     if let Some((component, renderer)) = hosted {
         if renderer.on_edit_command(&component, command, cx) {
-            entity.update(cx, |_, cx| cx.notify());
+            notify_tag(&tree, tag, cx);
         }
         return true;
     }
@@ -279,16 +325,23 @@ pub(crate) fn edit_active(
         EditCommand::Copy => {
             copy_active(cx);
         }
-        EditCommand::SelectAll => entity.update(cx, select_all),
+        EditCommand::SelectAll => select_all(tag, cx),
         _ => {}
     }
     true
 }
 
-/// The node holding the selection, for the menu's Copy and Select All.
-pub(crate) fn active_node(cx: &gpui::App) -> Option<gpui::Entity<RNNodeView>> {
+/// The tag holding the selection, for the menu's Copy and Select All.
+pub(crate) fn active_tag(cx: &gpui::App) -> Option<i32> {
     let tag = cx.try_global::<ActiveSelection>()?.0?;
-    store_from(cx)?.read(cx).nodes.get(&tag).cloned()
+    let store = store_from(cx)?;
+    store
+        .read(cx)
+        .tree
+        .borrow()
+        .nodes
+        .contains_key(&tag)
+        .then_some(tag)
 }
 
 const MENU_COPY: &str = "copy";
@@ -296,15 +349,21 @@ const MENU_SELECT_ALL: &str = "selectAll";
 
 /// Opens a Copy and Select All menu over selectable text.
 pub(crate) fn show_menu(
-    entity: &gpui::Entity<RNNodeView>,
+    tag: i32,
     position: Point<Pixels>,
     window: &mut Window,
     cx: &mut gpui::App,
 ) -> bool {
     use crate::desktop::menu_model::{MenuItemDef, MenuModel, MenuNode};
-    let (selectable, has_selection, tag) = {
-        let node = entity.read(cx);
-        (is_selectable(node), selected_text(node).is_some(), node.tag)
+    let Some(store) = store_from(cx) else {
+        return false;
+    };
+    let (selectable, has_selection) = {
+        let tree = store.read(cx).tree.borrow();
+        let Some(node) = tree.nodes.get(&tag) else {
+            return false;
+        };
+        (is_selectable(node), selected_text(node).is_some())
     };
     if !selectable {
         return false;
@@ -333,19 +392,12 @@ pub(crate) fn show_menu(
             return;
         };
         crate::desktop::post_to_main(Box::new(move |cx: &mut gpui::App| {
-            let Some(entity) =
-                store_from(cx).and_then(|store| store.read(cx).nodes.get(&tag).cloned())
-            else {
-                return;
-            };
-            let _ = handle.update(cx, |_root, _window, cx| {
-                entity.update(cx, |node, cx| match choice.as_str() {
-                    MENU_COPY => {
-                        copy(node, cx);
-                    }
-                    MENU_SELECT_ALL => select_all(node, cx),
-                    _ => {}
-                });
+            let _ = handle.update(cx, |_root, _window, cx| match choice.as_str() {
+                MENU_COPY => {
+                    copy(tag, cx);
+                }
+                MENU_SELECT_ALL => select_all(tag, cx),
+                _ => {}
             });
         }));
     }));
@@ -443,13 +495,15 @@ mod mounted_tests {
         store: &gpui::Entity<ViewStore>,
     ) -> std::ops::Range<usize> {
         cx.update(|app| {
-            let node = store
+            store
                 .read(app)
+                .tree
+                .borrow()
                 .nodes
                 .get(&TEXT_TAG)
                 .expect("text node")
-                .clone();
-            node.read(app).text_selection.clone()
+                .text_selection
+                .clone()
         })
     }
 

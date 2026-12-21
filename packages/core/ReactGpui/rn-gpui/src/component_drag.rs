@@ -19,11 +19,10 @@
 use crate::drag_drop::THRESHOLD;
 use crate::events::Button;
 use crate::extensions::input::DragPhase;
-use crate::node_view::{run_component_hook, ComponentHook, RNNodeView};
+use crate::node_view::{run_component_hook, ComponentHook};
 use crate::store::store_from;
 use gpui::{
-    App, DispatchPhase, Entity, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Window,
+    App, DispatchPhase, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window,
 };
 
 #[derive(Clone)]
@@ -98,19 +97,26 @@ fn current(cx: &App) -> Option<Session> {
     cx.try_global::<ActiveDrag>()?.0.clone()
 }
 
-fn node_for(tag: i32, cx: &App) -> Option<Entity<RNNodeView>> {
-    store_from(cx)?.read(cx).nodes.get(&tag).cloned()
-}
-
 fn moved(event: &MouseMoveEvent, window: &mut Window, cx: &mut App) {
     let Some(mut session) = current(cx) else {
         return;
     };
-    let Some(node) = node_for(session.tag, cx) else {
-        // The component was unmounted mid-drag; its state went with it.
+    let Some(store) = store_from(cx) else {
         take(cx);
         return;
     };
+    let (exists, contains) = {
+        let tree = store.read(cx).tree.borrow();
+        match tree.nodes.get(&session.tag) {
+            Some(node) => (true, node.contains_window_point(event.position)),
+            None => (false, false),
+        }
+    };
+    if !exists {
+        // The component was unmounted mid-drag; its state went with it.
+        take(cx);
+        return;
+    }
     session.last = event.position;
     session.modifiers = event.modifiers;
     if event.pressed_button != Some(MouseButton::Left) {
@@ -119,7 +125,7 @@ fn moved(event: &MouseMoveEvent, window: &mut Window, cx: &mut App) {
         return;
     }
     let phase = if session.started {
-        if !session.captured && !node.read(cx).contains_window_point(event.position, cx) {
+        if !session.captured && !contains {
             cx.set_global(ActiveDrag(Some(session)));
             return;
         }
@@ -172,19 +178,21 @@ fn deliver(
     phase: DragPhase,
     position: Point<Pixels>,
 ) -> bool {
-    let Some(entity) = node_for(session.tag, cx) else {
+    let Some(store) = store_from(cx) else {
         return session.captured;
     };
     let hosted = {
-        let node = entity.read(cx);
-        crate::extensions::component_renderer(&node.component)
-            .map(|renderer| node.renderer_node(&*renderer, cx))
+        let tree = store.read(cx).tree.borrow();
+        tree.nodes.get(&session.tag).and_then(|node| {
+            crate::extensions::component_renderer(&node.component)
+                .and_then(|renderer| tree.renderer_node(session.tag, &*renderer))
+        })
     };
     let Some(component) = hosted else {
         return session.captured;
     };
     run_component_hook(
-        &entity.downgrade(),
+        session.tag,
         &component,
         window,
         cx,
@@ -594,8 +602,15 @@ mod mounted_tests {
         mouse.release(cx, 40.0, 75.0);
         assert_eq!(held(cx), Some(WIDGET));
         let text_selection = cx.update(|app| {
-            let node = store.read(app).nodes.get(&TEXT_TAG).unwrap().clone();
-            node.read(app).text_selection.clone()
+            store
+                .read(app)
+                .tree
+                .borrow()
+                .nodes
+                .get(&TEXT_TAG)
+                .unwrap()
+                .text_selection
+                .clone()
         });
         assert_eq!(text_selection, 0..0, "the text lost the selection");
     }
@@ -611,8 +626,15 @@ mod mounted_tests {
         mouse.drag_to(cx, 60.0, 75.0);
         mouse.release(cx, 60.0, 75.0);
         let selected = cx.update(|app| {
-            let node = store.read(app).nodes.get(&TEXT_TAG).unwrap().clone();
-            node.read(app).text_selection.clone()
+            store
+                .read(app)
+                .tree
+                .borrow()
+                .nodes
+                .get(&TEXT_TAG)
+                .unwrap()
+                .text_selection
+                .clone()
         });
         assert!(selected.end > 3, "got {selected:?}");
         assert!(drags(&log).is_empty(), "{:?}", log_of(&log));

@@ -1,4 +1,4 @@
-use crate::{node_view::RNNodeView, store::ViewStore};
+use crate::{node_view::RNNode, store::ViewStore};
 use async_channel::{Receiver, Sender};
 use base64::Engine;
 use gpui::{point, px, AnyWindowHandle, App, AppContext, Entity};
@@ -462,21 +462,26 @@ fn apply_press(
 }
 
 fn focus_readout_for_store(store: &Entity<ViewStore>, window: &gpui::Window, cx: &App) -> Value {
-    let focused = store.read(cx).nodes.iter().find_map(|(tag, entity)| {
-        let node = entity.read(cx);
-        node.focus_handle
-            .as_ref()
-            .is_some_and(|handle| handle.is_focused(window))
-            .then(|| {
-                json!({
-                    "tag": *tag,
-                    "testID": node.view.test_id,
-                    "component": node.component,
-                    "role": node.view.accessibility_role,
-                    "label": node.view.accessibility_label,
+    let focused = store
+        .read(cx)
+        .tree
+        .borrow()
+        .nodes
+        .iter()
+        .find_map(|(tag, node)| {
+            node.focus_handle
+                .as_ref()
+                .is_some_and(|handle| handle.is_focused(window))
+                .then(|| {
+                    json!({
+                        "tag": *tag,
+                        "testID": node.view.test_id,
+                        "component": node.component,
+                        "role": node.view.accessibility_role,
+                        "label": node.view.accessibility_label,
+                    })
                 })
-            })
-    });
+        });
     json!({
         "focusedTag": focused.as_ref().and_then(|node| node.get("tag")).cloned().unwrap_or(Value::Null),
         "focusedNode": focused.unwrap_or(Value::Null),
@@ -579,12 +584,12 @@ async fn serve_commands(
                 let base_ops: usize = layers.first().map_or(0, |layer| {
                     layer.ranges.iter().map(|range| range.len()).sum()
                 });
-                cx.update_entity(&store, |store, cx| {
-                    let mut surfaces: Vec<Value> = store
+                cx.update_entity(&store, |store, _| {
+                    let tree = store.tree.borrow();
+                    let mut surfaces: Vec<Value> = tree
                         .nodes
                         .iter()
-                        .filter_map(|(tag, entity)| {
-                            let node = entity.read(cx);
+                        .filter_map(|(tag, node)| {
                             let surface = node.native_surface()?;
                             let mut state = surface.test_state(scale);
                             state["tag"] = json!(tag);
@@ -658,8 +663,12 @@ async fn serve_commands(
             "layoutStats" => {
                 let reset = params.get("reset").and_then(Value::as_bool).unwrap_or(false);
                 cx.update_window(window, |_, window, cx| {
-                    let views = crate::store::store_from(cx)
-                        .map_or(0, |store| store.read(cx).nodes.len());
+                    let (views, boundary_entity_count, max_boundary_depth) =
+                        crate::store::store_from(cx).map_or((0, 0, 0), |store| {
+                            let tree = store.read(cx).tree.borrow();
+                            let (boundaries, max_depth) = tree.boundary_stats();
+                            (tree.nodes.len(), boundaries, max_depth)
+                        });
                     let stats = window.layout_stats();
                     let target_at = crate::wheel::target_at_stats(reset);
                     let scroll_deltas = crate::wheel::scroll_delta_stats(reset);
@@ -693,6 +702,8 @@ async fn serve_commands(
                         "layersDemoted": stats.layers_demoted,
                         "layoutNodes": window.layout_node_count(),
                         "views": views,
+                        "boundaryEntityCount": boundary_entity_count,
+                        "maxBoundaryDepth": max_boundary_depth,
                         "targetAtCalls": target_at.0,
                         "targetAtMs": target_at.1,
                         "scrollEvents": scroll_deltas.0,
@@ -1047,9 +1058,11 @@ async fn serve_commands(
                 while Instant::now() < settle_until
                     && cx.update_entity(&store, |store, cx| {
                         store
+                            .tree
+                            .borrow()
                             .nodes
                             .values()
-                            .any(|node| node.read(cx).transition_active(cx))
+                            .any(|node| node.transition_active(cx))
                     })
                 {
                     if !wait_for_frame(window, cx, Duration::from_millis(16)).await {
@@ -1075,8 +1088,8 @@ async fn serve_commands(
                         {
                             return Some(Ok((position, root_tag)));
                         }
-                        let node = store.nodes.get(&tag)?;
-                        if node.read(cx).view.accessibility_disabled {
+                        let disabled = store.tree.borrow().nodes.get(&tag)?.view.accessibility_disabled;
+                        if disabled {
                             return Some(Err("click target is disabled"));
                         }
                         let frame = node_visible_frame(store, tag, viewport, cx);
@@ -1128,9 +1141,8 @@ async fn serve_commands(
                                 let cover = hit
                                     .1
                                     .and_then(|cover_tag| {
-                                        cx.update_entity(&store, |store, cx| {
-                                            store.nodes.get(&cover_tag).map(|node| {
-                                                let node = node.read(cx);
+                                        cx.update_entity(&store, |store, _| {
+                                            store.tree.borrow().nodes.get(&cover_tag).map(|node| {
                                                 format!("{} tag={cover_tag}", node.component)
                                             })
                                         })
@@ -1194,8 +1206,8 @@ async fn serve_commands(
                         {
                             return Some(Ok((root_tag, position)));
                         }
-                        let node = store.nodes.get(&tag)?;
-                        if node.read(cx).view.accessibility_disabled {
+                        let disabled = store.tree.borrow().nodes.get(&tag)?.view.accessibility_disabled;
+                        if disabled {
                             return Some(Err("pointer target is disabled"));
                         }
                         Some(node_visible_frame(store, tag, viewport, cx).map_or(
@@ -1361,9 +1373,8 @@ async fn serve_commands(
                             Some((false, cover_tag)) => {
                                 let cover = cover_tag
                                     .and_then(|cover_tag| {
-                                        cx.update_entity(&store, |store, cx| {
-                                            store.nodes.get(&cover_tag).map(|node| {
-                                                let node = node.read(cx);
+                                        cx.update_entity(&store, |store, _| {
+                                            store.tree.borrow().nodes.get(&cover_tag).map(|node| {
                                                 format!("{} tag={cover_tag}", node.component)
                                             })
                                         })
@@ -1516,12 +1527,14 @@ async fn serve_commands(
                 .unwrap_or_else(|error| json!({"error": error.to_string()}))
             }
             "focus" => {
-                let node = params
-                    .get("tag")
-                    .and_then(Value::as_i64)
-                    .and_then(|tag| store.read_with(cx, |store, _| store.nodes.get(&(tag as i32)).cloned()));
+                let target = params.get("tag").and_then(Value::as_i64).map(|t| t as i32);
+                let (tree, focus_registry) = store.read_with(cx, |store, _| {
+                    (store.tree.clone(), store.focus_registry.downgrade())
+                });
                 cx.update_window(window, move |_, window, app| {
-                    match node.and_then(|node| crate::node_view::RNNodeView::press_focus_handle(&node, window, app)) {
+                    match target.and_then(|tag| {
+                        crate::node_tree::press_focus_handle(&tree, &focus_registry, tag, window, app)
+                    }) {
                         Some(handle) => {
                             window.focus(&handle, app);
                             draw_frame(window, app);
@@ -1605,9 +1618,12 @@ async fn serve_commands(
                     if let Some((position, _)) = crate::builtins::native_root::pointer_target(tag) {
                         return Some(position);
                     }
-                    let node = store.nodes.get(&tag)?.read(cx);
-                    if node.component != "TextInput" || !node.input().editable {
-                        return None;
+                    {
+                        let tree = store.tree.borrow();
+                        let node = tree.nodes.get(&tag)?;
+                        if node.component != "TextInput" || !node.input().editable {
+                            return None;
+                        }
                     }
                     node_frame(store, tag, cx)
                         .map(|frame| frame_center(frame, window_offset(store, tag, cx)))
@@ -1620,9 +1636,11 @@ async fn serve_commands(
                             draw_frame(window, app);
                             let focused = store
                                 .read(app)
+                                .tree
+                                .borrow()
                                 .nodes
                                 .get(&tag)
-                                .and_then(|node| node.read(app).accessibility_focus_handle())
+                                .and_then(|node| node.accessibility_focus_handle())
                                 .is_some_and(|handle| handle.is_focused(window));
                             if !focused {
                                 window.dispatch_event(
@@ -1670,10 +1688,12 @@ async fn serve_commands(
                     if let Some((position, _)) = crate::builtins::native_root::pointer_target(tag) {
                         return Some(position);
                     }
-                    let entity = store.nodes.get(&tag)?;
-                    let node = entity.read(cx);
-                    if node.component != "TextInput" || !node.input().editable {
-                        return None;
+                    {
+                        let tree = store.tree.borrow();
+                        let node = tree.nodes.get(&tag)?;
+                        if node.component != "TextInput" || !node.input().editable {
+                            return None;
+                        }
                     }
                     node_frame(store, tag, cx).map(|frame| {
                         frame_center(frame, window_offset(store, tag, cx))
@@ -1693,9 +1713,11 @@ async fn serve_commands(
                             draw_frame(window, app);
                             let focused = store
                                 .read(app)
+                                .tree
+                                .borrow()
                                 .nodes
                                 .get(&tag)
-                                .and_then(|node| node.read(app).accessibility_focus_handle())
+                                .and_then(|node| node.accessibility_focus_handle())
                                 .is_some_and(|handle| handle.is_focused(window));
                             if !focused {
                                 window.dispatch_event(
@@ -1780,9 +1802,8 @@ async fn serve_commands(
                                 let cover = hit
                                     .1
                                     .and_then(|cover_tag| {
-                                        cx.update_entity(&store, |store, cx| {
-                                            store.nodes.get(&cover_tag).map(|node| {
-                                                let node = node.read(cx);
+                                        cx.update_entity(&store, |store, _| {
+                                            store.tree.borrow().nodes.get(&cover_tag).map(|node| {
                                                 format!("{} tag={cover_tag}", node.component)
                                             })
                                         })
@@ -2367,23 +2388,22 @@ fn draw_frame(window: &mut gpui::Window, app: &mut App) {
         return;
     };
     let store = store.0.clone();
-    let transitioning: Vec<Entity<RNNodeView>> = {
+    let (tree, transitioning): (_, Vec<i32>) = {
         let store = store.read(app);
+        let tree = store.tree.clone();
+        let tree_ref = tree.borrow();
         let mut tracked = store.transitioning.borrow_mut();
         tracked.retain(|tag| {
-            store
+            tree_ref
                 .nodes
                 .get(tag)
-                .is_some_and(|node| node.read(app).transition_active(app))
+                .is_some_and(|node| node.transition_active(app))
         });
-        tracked
-            .iter()
-            .filter_map(|tag| store.nodes.get(tag).cloned())
-            .collect()
+        let tags: Vec<i32> = tracked.iter().copied().collect();
+        drop(tree_ref);
+        (tree, tags)
     };
-    for node in transitioning {
-        node.update(app, |_, cx| cx.notify());
-    }
+    crate::node_tree::notify_tags(&tree, transitioning, app);
 }
 
 /// A window the driver can draw.
@@ -2581,8 +2601,8 @@ fn idle_status(
         busy.push(json!({"source": "timers", "detail": detail}));
     }
     if !ignore.iter().any(|item| item == "animations") {
-        for (tag, entity) in &store.nodes {
-            let node = entity.read(cx);
+        let tree = store.tree.borrow();
+        for (tag, node) in &tree.nodes {
             if node.transition_active(cx) {
                 busy.push(
                     json!({"source": "animations", "detail": format!("transition on tag {tag}")}),
@@ -2656,14 +2676,14 @@ fn serve_socket(listener: TcpListener, token: String, tx: Sender<Request>) {
     }
 }
 
-fn extension_props(node: &RNNodeView) -> Value {
+fn extension_props(node: &RNNode) -> Value {
     match node.extension_props() {
         Value::Null => Value::Object(serde_json::Map::new()),
         props => props.clone(),
     }
 }
 
-fn paragraph_text(node: &RNNodeView) -> String {
+fn paragraph_text(node: &RNNode) -> String {
     if node.component == "TextInput" {
         return node.input().text.clone();
     }
@@ -2679,13 +2699,13 @@ fn paragraph_text(node: &RNNodeView) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn node_frame(store: &ViewStore, tag: i32, cx: &gpui::App) -> Option<RectF> {
-    let entity = store.nodes.get(&tag)?;
-    let node = entity.read(cx);
-    let origin = node.absolute_origin(cx);
-    let (scale_x, scale_y) = node.cumulative_scale(cx);
-    let (x, y, w, h) = node.transformed_bounds(
-        cx,
+pub(crate) fn node_frame(store: &ViewStore, tag: i32, _cx: &gpui::App) -> Option<RectF> {
+    let tree = store.tree.borrow();
+    let node = tree.nodes.get(&tag)?;
+    let origin = node.absolute_origin();
+    let (scale_x, scale_y) = node.cumulative_scale();
+    let (x, y, w, h) = tree.transformed_bounds(
+        tag,
         (
             f32::from(origin.x),
             f32::from(origin.y),
@@ -2767,9 +2787,9 @@ fn frame_center(frame: RectF, offset: f32) -> gpui::Point<gpui::Pixels> {
 
 /// The inset to add to `tag`'s frame to get window coordinates: none for a
 /// surface GPUI placed, whose frames are window coordinates already.
-fn window_offset(store: &ViewStore, tag: i32, cx: &gpui::App) -> f32 {
-    match store.nodes.get(&tag) {
-        Some(node) if node.read(cx).surface_is_placed() => 0.0,
+fn window_offset(store: &ViewStore, tag: i32, _cx: &gpui::App) -> f32 {
+    match store.tree.borrow().nodes.get(&tag) {
+        Some(node) if node.surface_is_placed() => 0.0,
         _ => menu_bar_offset(),
     }
 }
@@ -2781,15 +2801,18 @@ pub(crate) fn node_visible_frame(
     cx: &gpui::App,
 ) -> Option<RectF> {
     let mut visible = node_frame(store, tag, cx)?;
-    let node = store.nodes.get(&tag)?.read(cx);
+    let tree = store.tree.borrow();
+    let node = tree.nodes.get(&tag)?;
     if node.view.display_none || node.view.opacity <= 0.0 || node.inherited.hides_subtree_self {
         return None;
     }
     visible = intersect(visible, viewport)?;
 
-    let mut parent = node.parent.as_ref().and_then(|parent| parent.upgrade());
-    while let Some(ancestor) = parent {
-        let ancestor = ancestor.read(cx);
+    let mut parent = node.parent;
+    while let Some(ancestor_tag) = parent {
+        let Some(ancestor) = tree.nodes.get(&ancestor_tag) else {
+            break;
+        };
         if ancestor.view.display_none
             || ancestor.view.opacity <= 0.0
             || ancestor.inherited.hides_subtree_self
@@ -2797,9 +2820,20 @@ pub(crate) fn node_visible_frame(
             return None;
         }
         if ancestor.view.overflow_hidden || ancestor.scroll.is_some() {
-            visible = intersect(visible, node_frame(store, ancestor.tag, cx)?)?;
+            let origin = ancestor.absolute_origin();
+            let (scale_x, scale_y) = ancestor.cumulative_scale();
+            let (x, y, w, h) = tree.transformed_bounds(
+                ancestor_tag,
+                (
+                    f32::from(origin.x),
+                    f32::from(origin.y),
+                    ancestor.frame.w * scale_x,
+                    ancestor.frame.h * scale_y,
+                ),
+            );
+            visible = intersect(visible, RectF { x, y, w, h })?;
         }
-        parent = ancestor.parent.as_ref().and_then(|parent| parent.upgrade());
+        parent = ancestor.parent;
     }
     Some(visible)
 }
@@ -2817,7 +2851,7 @@ fn intersect(frame: RectF, clip: RectF) -> Option<RectF> {
     })
 }
 
-fn query_label(store: &ViewStore, node: &RNNodeView, cx: &gpui::App) -> String {
+fn query_label(tree: &crate::node_tree::NodeTree, node: &RNNode) -> String {
     if !node.view.accessibility_label.is_empty() {
         return node.view.accessibility_label.clone();
     }
@@ -2826,21 +2860,20 @@ fn query_label(store: &ViewStore, node: &RNNodeView, cx: &gpui::App) -> String {
         return text;
     }
     let mut parts = Vec::new();
-    let mut pending: Vec<i32> = node.children.iter().map(|(tag, _)| *tag).collect();
+    let mut pending: Vec<i32> = node.children.clone();
     let mut visited = std::collections::HashSet::new();
     while let Some(tag) = pending.pop() {
         if !visited.insert(tag) {
             continue;
         }
-        if let Some(entity) = store.nodes.get(&tag) {
-            let child = entity.read(cx);
+        if let Some(child) = tree.nodes.get(&tag) {
             let text = paragraph_text(child);
             if !child.view.accessibility_label.is_empty() {
                 parts.push(child.view.accessibility_label.clone());
             } else if !text.is_empty() && child.component != "TextInput" {
                 parts.push(text);
             } else {
-                pending.extend(child.children.iter().rev().map(|(tag, _)| *tag));
+                pending.extend(child.children.iter().rev().copied());
             }
         }
     }
@@ -2855,42 +2888,60 @@ fn query(store: &ViewStore, params: &Value, viewport: RectF, cx: &gpui::App) -> 
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let items: Vec<Value> = store.nodes.iter().filter_map(|(tag, entity)| {
-        let node = entity.read(cx);
-        if let Some(root) = params.get("within").and_then(Value::as_i64) {
-            let mut parent = node.parent.as_ref().and_then(|parent| parent.upgrade());
-            let mut found = false;
-            while let Some(entity) = parent {
-                let ancestor = entity.read(cx);
-                if ancestor.tag == root as i32 { found = true; break; }
-                parent = ancestor.parent.as_ref().and_then(|parent| parent.upgrade());
-            }
-            if !found { return None; }
-        }
-        let text = paragraph_text(node);
-        let label = query_label(store, node, cx);
-        let actual = match by {
-            "testID" => node.view.test_id.as_str(),
-            "text" => text.as_str(),
-            "role" => node.view.accessibility_role.as_str(),
-            "label" => label.as_str(),
-            _ => return None,
-        };
-        if actual.is_empty()
-            || !matches_query(actual, value, exact)
-            || (!name.is_empty() && !label.contains(name) && !text.contains(name))
-        {
-            return None;
-        }
-        let frame = node_frame(store, *tag, cx).unwrap_or(node.frame);
-        Some(json!({"tag": tag, "component": node.component, "testID": node.view.test_id,
-            "text": text, "role": node.view.accessibility_role, "label": label,
-            "state": {"disabled": node.view.accessibility_disabled, "selected": node.view.accessibility_selected, "checked": match node.view.accessibility_checked { 1 => json!(false), 2 => json!(true), 3 => json!("mixed"), _ => Value::Null }},
-            "frame": {"x": frame.x, "y": frame.y, "width": frame.w, "height": frame.h},
-            "visible": node_visible_frame(store, *tag, viewport, cx).is_some(),
-            "enabled": !node.view.accessibility_disabled}))
-    }).collect();
-    let mut items = items;
+    let matching: Vec<(i32, String, String)> = {
+        let tree = store.tree.borrow();
+        tree.nodes
+            .iter()
+            .filter_map(|(&tag, node)| {
+                if let Some(root) = params.get("within").and_then(Value::as_i64) {
+                    let mut parent = node.parent;
+                    let mut found = false;
+                    while let Some(ancestor_tag) = parent {
+                        if ancestor_tag == root as i32 {
+                            found = true;
+                            break;
+                        }
+                        parent = tree.nodes.get(&ancestor_tag).and_then(|n| n.parent);
+                    }
+                    if !found {
+                        return None;
+                    }
+                }
+                let text = paragraph_text(node);
+                let label = query_label(&tree, node);
+                let actual = match by {
+                    "testID" => node.view.test_id.as_str(),
+                    "text" => text.as_str(),
+                    "role" => node.view.accessibility_role.as_str(),
+                    "label" => label.as_str(),
+                    _ => return None,
+                };
+                if actual.is_empty()
+                    || !matches_query(actual, value, exact)
+                    || (!name.is_empty() && !label.contains(name) && !text.contains(name))
+                {
+                    return None;
+                }
+                Some((tag, text, label))
+            })
+            .collect()
+    };
+    let mut items: Vec<Value> = matching
+        .into_iter()
+        .filter_map(|(tag, text, label)| {
+            let frame = node_frame(store, tag, cx);
+            let visible = node_visible_frame(store, tag, viewport, cx).is_some();
+            let tree = store.tree.borrow();
+            let node = tree.nodes.get(&tag)?;
+            let frame = frame.unwrap_or(node.frame);
+            Some(json!({"tag": tag, "component": node.component, "testID": node.view.test_id,
+                "text": text, "role": node.view.accessibility_role, "label": label,
+                "state": {"disabled": node.view.accessibility_disabled, "selected": node.view.accessibility_selected, "checked": match node.view.accessibility_checked { 1 => json!(false), 2 => json!(true), 3 => json!("mixed"), _ => Value::Null }},
+                "frame": {"x": frame.x, "y": frame.y, "width": frame.w, "height": frame.h},
+                "visible": visible,
+                "enabled": !node.view.accessibility_disabled}))
+        })
+        .collect();
     items.extend(native_query(by, value, exact, name));
     json!(items)
 }
@@ -2904,26 +2955,28 @@ fn matches_query(actual: &str, expected: &str, exact: bool) -> bool {
 }
 
 fn tree(store: &ViewStore, cx: &gpui::Context<ViewStore>) -> Value {
+    let node_tree = store.tree.borrow();
     let children = store
         .roots
         .get(&store.primary_surface_id)
         .map(|root| {
             root.read(cx)
-                .children
+                .root_tags
                 .iter()
-                .filter_map(|(tag, _)| store.nodes.get(tag))
-                .map(|node| tree_node(node, store, cx))
+                .filter_map(|tag| {
+                    node_tree
+                        .nodes
+                        .get(tag)
+                        .map(|node| tree_node(node, &node_tree, cx))
+                })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    // `generation` says which React instance this tree came from, so a client
-    // that reloaded can tell "the old instance is gone" from "the new one has
-    // not mounted yet" without inferring it from an empty `children`.
     json!({"surface": store.primary_surface_id, "generation": instance_generation(), "children": children})
 }
 
 /// The color of each border side as ARGB, `0` for none.
-fn border_colors_json(node: &RNNodeView) -> Value {
+fn border_colors_json(node: &RNNode) -> Value {
     let colors = node
         .resolved_state()
         .map_or(node.view.border_colors, |state| {
@@ -2934,7 +2987,7 @@ fn border_colors_json(node: &RNNodeView) -> Value {
 
 /// The color of a node's text: the one a state style gives it, else its first
 /// non-empty fragment's, as ARGB.
-fn text_color(node: &RNNodeView) -> Value {
+fn text_color(node: &RNNode) -> Value {
     if let Some(color) = node.state_text_color() {
         return json!(color);
     }
@@ -2950,28 +3003,31 @@ fn text_color(node: &RNNodeView) -> Value {
 }
 
 /// The background and opacity a node paints with, the state styles applied.
-fn effective_background(node: &RNNodeView) -> u32 {
+fn effective_background(node: &RNNode) -> u32 {
     node.resolved_state()
         .and_then(|state| state.background())
         .unwrap_or(node.view.background_color)
 }
 
-fn effective_opacity(node: &RNNodeView) -> f32 {
+fn effective_opacity(node: &RNNode) -> f32 {
     node.resolved_state()
         .and_then(|state| state.opacity())
         .unwrap_or(node.view.opacity)
 }
 
 fn tree_node(
-    entity: &Entity<RNNodeView>,
-    store: &ViewStore,
+    node: &RNNode,
+    tree: &crate::node_tree::NodeTree,
     cx: &gpui::Context<ViewStore>,
 ) -> Value {
-    let node = entity.read(cx);
     let mut children = node
         .children
         .iter()
-        .map(|(_, child)| tree_node(child, store, cx))
+        .filter_map(|child_tag| {
+            tree.nodes
+                .get(child_tag)
+                .map(|child| tree_node(child, tree, cx))
+        })
         .collect::<Vec<_>>();
     if node.component == crate::builtins::native_root::COMPONENT {
         let root = node
@@ -3115,10 +3171,10 @@ fn get_props(store: &ViewStore, params: &Value, cx: &gpui::Context<ViewStore>) -
     else {
         return json!({"error": "getProps requires a tag"});
     };
-    let Some(entity) = store.nodes.get(&tag) else {
+    let tree = store.tree.borrow();
+    let Some(node) = tree.nodes.get(&tag) else {
         return json!({"error": format!("tag {tag} is not mounted")});
     };
-    let node = entity.read(cx);
     let outline = node.resolved_state().map_or(
         (
             node.view.outline_color,
@@ -3276,13 +3332,14 @@ mod tests {
         let any_window: gpui::AnyWindowHandle = window.into();
         let host = Host::test_stub();
         let frame_hook = FrameHook::new(host.clone());
-        let store = cx.new(|_| {
+        let store = cx.new(|cx| {
             ViewStore::new(
                 host,
                 any_window,
                 frame_hook,
                 overlay_host,
                 crate::store::LayoutEventOwner::ShadowTree,
+                cx,
             )
         });
         cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
@@ -3313,9 +3370,13 @@ mod tests {
         cx.update_window(any_window, |_, window, app| window.draw(app).clear(app))
             .unwrap();
 
-        let node = cx.read_entity(&store, |store, _| store.nodes[&1].clone());
+        let handle = cx.read_entity(&store, |store, _| {
+            store.tree.borrow().nodes[&1]
+                .focus_handle
+                .clone()
+                .expect("focus handle")
+        });
         cx.update_window(any_window, |_, window, app| {
-            let handle = node.read(app).focus_handle.clone().expect("focus handle");
             window.focus(&handle, app);
             window.draw(app).clear(app);
         })

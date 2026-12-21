@@ -1,8 +1,11 @@
 pub(crate) mod accessibility;
 pub(crate) mod animation_policy;
 pub mod app_hooks;
-mod border_sides;
+pub(crate) mod border_sides;
+pub(crate) mod boundary_view;
 pub mod builtins;
+#[cfg(test)]
+mod coarse_views_test;
 pub(crate) mod component_drag;
 pub(crate) mod counters;
 mod cpp_host;
@@ -32,6 +35,7 @@ pub mod native_tree;
 pub mod native_view;
 #[cfg(all(target_os = "macos", feature = "visual-capture"))]
 pub(crate) mod native_view_probe;
+pub(crate) mod node_tree;
 pub(crate) mod node_view;
 pub(crate) mod pointer_area;
 #[cfg(test)]

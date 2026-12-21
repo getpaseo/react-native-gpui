@@ -236,12 +236,12 @@ fn retarget(
 /// The nearest view on the path, the hit view first, that takes files.
 fn accepting_view(cx: &App, target: &Target) -> Option<i32> {
     let store = cx.try_global::<StoreGlobal>()?.0.read(cx);
-    target.chain.iter().copied().find(|tag| {
-        store
-            .nodes
-            .get(tag)
-            .is_some_and(|node| node.read(cx).accepts_files())
-    })
+    let tree = store.tree.borrow();
+    target
+        .chain
+        .iter()
+        .copied()
+        .find(|tag| tree.nodes.get(tag).is_some_and(|node| node.accepts_files()))
 }
 
 fn send(

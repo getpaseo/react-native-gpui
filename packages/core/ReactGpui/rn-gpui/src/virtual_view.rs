@@ -67,27 +67,29 @@ pub(crate) fn update(cx: &mut App) {
     let Some(store) = crate::store::store_from(cx) else {
         return;
     };
-    let (host, nodes): (_, Vec<_>) = {
+    let (host, tree_rc) = {
         let store = store.read(cx);
-        (
-            store.host.clone(),
-            store
-                .nodes
-                .values()
-                .filter(|node| node.read(cx).component == "VirtualView")
-                .cloned()
-                .collect(),
-        )
+        (store.host.clone(), store.tree.clone())
     };
-    for node in nodes {
-        let Some((target, viewport, horizontal)) = node.read(cx).virtual_view_geometry(cx) else {
-            continue;
-        };
-        let now = mode(target, viewport, horizontal);
-        let tag = node.read(cx).tag;
-        if node.read(cx).virtual_view_mode.replace(Some(now)) == Some(now) {
-            continue;
+    let events: Vec<_> = {
+        let tree = tree_rc.borrow();
+        let mut out = Vec::new();
+        for (&tag, node) in &tree.nodes {
+            if node.component != "VirtualView" {
+                continue;
+            }
+            let Some((target, viewport, horizontal)) = tree.virtual_view_geometry(tag) else {
+                continue;
+            };
+            let now = mode(target, viewport, horizontal);
+            if node.virtual_view_mode.replace(Some(now)) == Some(now) {
+                continue;
+            }
+            out.push((tag, now, target, viewport, horizontal));
         }
+        out
+    };
+    for (tag, now, target, viewport, horizontal) in events {
         host.dispatch_event(
             tag,
             "topModeChange",

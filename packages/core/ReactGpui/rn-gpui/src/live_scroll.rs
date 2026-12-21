@@ -176,13 +176,14 @@ mod tests {
         let any_window: AnyWindowHandle = window.into();
         let host = Host::test_stub();
         let frame_hook = FrameHook::new(host.clone());
-        let store = cx.new(|_| {
+        let store = cx.new(|cx| {
             ViewStore::new(
                 host,
                 any_window,
                 frame_hook,
                 overlay_host,
                 LayoutEventOwner::ShadowTree,
+                cx,
             )
         });
         cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));

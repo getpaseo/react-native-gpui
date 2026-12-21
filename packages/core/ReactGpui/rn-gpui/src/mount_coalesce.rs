@@ -324,12 +324,12 @@ mod tests {
         store: &gpui::Entity<crate::store::ViewStore>,
         cx: &mut gpui::TestAppContext,
     ) -> Vec<Held> {
-        store.read_with(cx, |store, cx| {
-            let mut nodes: Vec<Held> = store
+        store.read_with(cx, |store, _| {
+            let tree = store.tree.borrow();
+            let mut nodes: Vec<Held> = tree
                 .nodes
                 .iter()
                 .map(|(tag, node)| {
-                    let node = node.read(cx);
                     let frame = node.frame;
                     (
                         *tag,

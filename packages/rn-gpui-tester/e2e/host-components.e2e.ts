@@ -225,14 +225,14 @@ test('a layout-only commit does not call the component', async () => {
   expect(counters.hostPropsBytesCopied).toBe(0);
 });
 
-test('a scroll view holding only GPUI components keeps the composited scroll', async () => {
+test('a scroll view holding only GPUI components uses direct offset scroll without walking native surfaces', async () => {
   await launch('HostComponentsFixture');
   await app.waitForIdle();
   const [scroll] = await app.query('testID', 'host-scroll', true);
   const props = (await app.getProps((scroll as { tag: number }).tag)) as {
     scrollStrategy: string | null;
   };
-  expect(props.scrollStrategy).toBe('GpuiLayer');
+  expect(props.scrollStrategy).toBe('ManualOffset');
   await app.hostCounters({ reset: true });
   const counters = await app.hostCounters();
   expect(counters.nativeSurfaceWalkNodes).toBe(0);

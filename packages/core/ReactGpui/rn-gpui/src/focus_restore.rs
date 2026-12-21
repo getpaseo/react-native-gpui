@@ -21,18 +21,14 @@
 
 use std::collections::HashMap;
 
-use gpui::{
-    App, Context, FocusHandle, Global, Subscription, WeakEntity, WeakFocusHandle, Window, WindowId,
-};
-
-use crate::node_view::RNNodeView;
+use gpui::{App, Context, FocusHandle, Global, Subscription, WeakFocusHandle, Window, WindowId};
 
 /// What was focused last in a window, and where focus goes if it goes away.
 #[derive(Clone)]
 struct Anchor {
     focused: WeakFocusHandle,
-    /// The focused node's focusable ancestors, nearest first.
-    around: Vec<WeakEntity<RNNodeView>>,
+    /// The focused node's focusable ancestor tags, nearest first.
+    around: Vec<i32>,
 }
 
 #[derive(Default)]
@@ -42,12 +38,7 @@ impl Global for Anchors {}
 
 /// Records that `focused` took focus in `window`, with the focusable nodes
 /// around it, nearest first.
-pub(crate) fn note_focused(
-    window: &Window,
-    focused: &FocusHandle,
-    around: Vec<WeakEntity<RNNodeView>>,
-    cx: &mut App,
-) {
+pub(crate) fn note_focused(window: &Window, focused: &FocusHandle, around: Vec<i32>, cx: &mut App) {
     cx.default_global::<Anchors>().0.insert(
         window.window_handle().window_id(),
         Anchor {
@@ -79,11 +70,13 @@ fn restore(window: &mut Window, cx: &mut App) {
     if anchor.focused.upgrade().is_some() && window.focused(cx).is_none() {
         return;
     }
-    let target = anchor
-        .around
-        .iter()
-        .filter_map(WeakEntity::upgrade)
-        .find_map(|node| node.read(cx).mounted_focus_handle(cx));
+    let target = crate::store::store_from(cx).and_then(|store| {
+        let tree = store.read(cx).tree.borrow();
+        anchor
+            .around
+            .iter()
+            .find_map(|&tag| tree.mounted_focus_handle(tag))
+    });
     if let Some(target) = target {
         window.focus(&target, cx);
     }

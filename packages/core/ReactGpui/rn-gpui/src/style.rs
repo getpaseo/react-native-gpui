@@ -330,6 +330,21 @@ impl StateStyles {
         .any(|style| style.text_color().is_some())
     }
 
+    pub fn sets_transform(&self) -> bool {
+        [
+            self.focus.as_ref(),
+            self.focus_visible.as_ref(),
+            self.drag_over.as_ref(),
+            self.hover.as_ref(),
+            self.active.as_ref(),
+            self.group_hover.as_ref().map(|grouped| &grouped.style),
+            self.group_active.as_ref().map(|grouped| &grouped.style),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|style| style.transform.is_some())
+    }
+
     /// `None` when the view declares nothing, which is the case for almost every view.
     pub fn from_flat(v: &ViewProps) -> Option<std::rc::Rc<Self>> {
         let styles = Self {

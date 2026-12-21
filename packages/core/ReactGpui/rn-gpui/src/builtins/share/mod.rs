@@ -51,10 +51,11 @@ fn mailto(subject: Option<&str>, body: &str) -> String {
 #[cfg(target_os = "macos")]
 fn anchor_rect(cx: &gpui::App, tag: i32) -> Option<(f32, f32, f32, f32)> {
     let store = crate::store::store_from(cx)?;
-    let entity = store.read(cx).nodes.get(&tag)?.clone();
-    let node = entity.read(cx);
-    let origin = node.absolute_origin(cx);
-    let (scale_x, scale_y) = node.cumulative_scale(cx);
+    let tree = store.read(cx).tree.clone();
+    let tree = tree.borrow();
+    let node = tree.nodes.get(&tag)?;
+    let origin = node.absolute_origin();
+    let (scale_x, scale_y) = node.cumulative_scale();
     Some((
         f32::from(origin.x),
         f32::from(origin.y),

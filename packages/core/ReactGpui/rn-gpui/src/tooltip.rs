@@ -68,8 +68,9 @@ pub(crate) fn mode() -> &'static str {
 
 fn tooltip_view(cx: &App, chain: &[i32]) -> Option<(i32, String)> {
     let store = cx.try_global::<StoreGlobal>()?.0.read(cx);
+    let tree = store.tree.borrow();
     chain.iter().find_map(|tag| {
-        let node = store.nodes.get(tag)?.read(cx);
+        let node = tree.nodes.get(tag)?;
         let text = node.tooltip();
         (!text.is_empty()).then(|| (*tag, text.to_string()))
     })
@@ -77,9 +78,10 @@ fn tooltip_view(cx: &App, chain: &[i32]) -> Option<(i32, String)> {
 
 fn frame_in_window(cx: &App, tag: i32, target: &Target) -> Option<(f32, f32, f32, f32)> {
     let store = cx.try_global::<StoreGlobal>()?.0.read(cx);
-    let node = store.nodes.get(&tag)?.read(cx);
-    let origin = target.window_point(node.absolute_origin(cx));
-    let (scale_x, scale_y) = node.cumulative_scale(cx);
+    let tree = store.tree.borrow();
+    let node = tree.nodes.get(&tag)?;
+    let origin = target.window_point(node.absolute_origin());
+    let (scale_x, scale_y) = node.cumulative_scale();
     let zoom = target.zoom();
     Some((
         f32::from(origin.x),

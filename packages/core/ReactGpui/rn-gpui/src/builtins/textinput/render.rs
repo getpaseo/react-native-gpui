@@ -1,16 +1,17 @@
 // core-private: these functions read `RNNodeView` state (`input_selection`,
 
-use gpui::{div, prelude::*, px, Div, Entity, ParentElement, Stateful, Window};
+use gpui::{div, prelude::*, px, Div, Entity, ParentElement, Window};
 use rn_gpui_sys::ffi::{ParagraphFlat, RectF};
 
 use super::layout::InputLayout;
-use crate::node_view::RNNodeView;
+use crate::boundary_view::RNBoundaryView;
+use crate::node_view::RNNode;
 
 /// How far a single-line input's text sits below the top of its content box:
 /// it is centred vertically, as on iOS and Android. A multiline input starts at
 /// the top.
 pub(crate) fn single_line_offset(
-    node: &RNNodeView,
+    node: &RNNode,
     paragraph: &ParagraphFlat,
     viewport_height: f32,
     fallback_height: f32,
@@ -28,12 +29,12 @@ pub(crate) fn single_line_offset(
 }
 
 pub(crate) fn paragraph_content(
-    node: &RNNodeView,
-    mut element: Stateful<Div>,
+    node: &RNNode,
+    mut element: Div,
     paragraph: &ParagraphFlat,
     scale: (f32, f32),
     frame: RectF,
-) -> Stateful<Div> {
+) -> Div {
     let (scale_x, scale_y) = scale;
     let left = node.view.content_insets.left * scale_x;
     let top = node.view.content_insets.top * scale_y;
@@ -107,14 +108,14 @@ pub(crate) fn paragraph_content(
 /// With `overlay`, the text is not a child of `element` but returned for the
 /// caller to paint over it with [`crate::text::ParagraphOverlay`].
 pub(crate) fn plain_paragraph(
-    node: &RNNodeView,
-    element: Stateful<Div>,
+    node: &RNNode,
+    element: Div,
     paragraph: &ParagraphFlat,
     scale: (f32, f32),
     frame: RectF,
     overlay: bool,
     prepared: Option<&crate::text::PreparedParagraph>,
-) -> (Stateful<Div>, Option<crate::text::ParagraphOverlayParts>) {
+) -> (Div, Option<crate::text::ParagraphOverlayParts>) {
     let (scale_x, scale_y) = scale;
     let insets = node.view.content_insets;
     let left = insets.left * scale_x;
@@ -169,11 +170,11 @@ pub(crate) fn plain_paragraph(
 /// Every rectangle comes from [`InputLayout`], the layout the clicks and the
 /// arrows read, so what is painted is where the next key press acts.
 pub(crate) fn caret_canvas(
-    node: &RNNodeView,
-    element: Stateful<Div>,
-    input: Entity<RNNodeView>,
+    node: &RNNode,
+    element: Div,
+    input: Entity<RNBoundaryView>,
     scale: (f32, f32),
-) -> Stateful<Div> {
+) -> Div {
     let (scale_x, scale_y) = scale;
     let state = node.input();
     let focus = node.focus_handle.clone();
@@ -286,30 +287,37 @@ pub(crate) fn caret_canvas(
 /// While a press that began in the text is held, the pointer drives the
 /// selection wherever it goes: the hover-gated listeners of the view never see
 /// it once it leaves.
-fn follow_drag(window: &mut Window, input: Entity<RNNodeView>) {
+fn follow_drag(window: &mut Window, input: Entity<RNBoundaryView>) {
     let moved = input.clone();
     window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
         if phase != gpui::DispatchPhase::Capture {
             return;
         }
-        moved.update(cx, |this, cx| {
-            if event.pressed_button == Some(gpui::MouseButton::Left) {
-                crate::builtins::textinput::input::extend_selection(
-                    this,
-                    event.position,
-                    window,
-                    cx,
-                );
-            } else {
-                crate::builtins::textinput::input::end_selection(this);
-            }
-        });
+        let (tree, tag) = {
+            let b = moved.read(cx);
+            (b.tree.clone(), b.tag)
+        };
+        if event.pressed_button == Some(gpui::MouseButton::Left) {
+            crate::builtins::textinput::input::extend_selection_by_tag(
+                &tree,
+                tag,
+                event.position,
+                window,
+                cx,
+            );
+        } else if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
+            crate::builtins::textinput::input::end_selection(node);
+        }
     });
     window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _window, cx| {
         if phase == gpui::DispatchPhase::Capture && event.button == gpui::MouseButton::Left {
-            input.update(cx, |this, _| {
-                crate::builtins::textinput::input::end_selection(this)
-            });
+            let (tree, tag) = {
+                let b = input.read(cx);
+                (b.tree.clone(), b.tag)
+            };
+            if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
+                crate::builtins::textinput::input::end_selection(node);
+            };
         }
     });
 }

@@ -1638,11 +1638,10 @@ pub(crate) fn request_modal_close(window: &mut gpui::Window, cx: &mut gpui::App)
     };
     let target = {
         let store = store.read(cx);
-        store
-            .nodes
+        let tree = store.tree.borrow();
+        tree.nodes
             .iter()
             .filter_map(|(tag, node)| {
-                let node = node.read(cx);
                 let portal =
                     crate::extensions::component_portal(&node.component, node.extension_props())?;
                 portal

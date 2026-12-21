@@ -1,5 +1,8 @@
-use crate::{node_view::RNNodeView, store::StoreGlobal};
-use gpui::{App, Entity, FocusHandle, Global, Window};
+use crate::{
+    node_tree::{notify_tags, NodeTree},
+    store::StoreGlobal,
+};
+use gpui::{App, FocusHandle, Global, Window};
 use std::collections::HashSet;
 
 #[derive(Default)]
@@ -16,13 +19,10 @@ pub(crate) fn hidden_by_active_modal(tag: i32, cx: &App) -> bool {
         .is_some_and(|state| state.active.is_some() && !state.visible.contains(&tag))
 }
 
-fn collect_modal(
-    node: &Entity<RNNodeView>,
-    cx: &App,
-    tags: &mut HashSet<i32>,
-    focus: &mut Vec<FocusHandle>,
-) {
-    let node = node.read(cx);
+fn collect_modal(tree: &NodeTree, tag: i32, tags: &mut HashSet<i32>, focus: &mut Vec<FocusHandle>) {
+    let Some(node) = tree.nodes.get(&tag) else {
+        return;
+    };
     if node.view.display_none
         || node.view.accessibility_hidden
         || node.view.accessibility_important == 3
@@ -38,8 +38,8 @@ fn collect_modal(
             focus.push(handle);
         }
     }
-    for (_, child) in &node.children {
-        collect_modal(child, cx, tags, focus);
+    for &child in &node.children {
+        collect_modal(tree, child, tags, focus);
     }
 }
 
@@ -48,7 +48,8 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
     let Some(store) = cx.try_global::<StoreGlobal>().map(|store| store.0.clone()) else {
         return;
     };
-    let (active, descendants, visible, targets, fallback, nodes, focused) = {
+    let tree_rc = store.read(cx).tree.clone();
+    let (active, descendants, visible, targets, fallback, focused) = {
         let store = store.read(cx);
         #[cfg(feature = "visual-capture")]
         if std::env::var_os("RN_GPUI_DEBUG_A11Y_TREE").is_some() {
@@ -64,47 +65,38 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
         {
             return;
         }
+        let tree = tree_rc.borrow();
         let active = store.accessibility_modal_tags.iter().rev().find_map(|tag| {
-            store
-                .nodes
+            tree.nodes
                 .get(tag)
-                .filter(|node| {
-                    let node = node.read(cx);
-                    !node.view.display_none && !node.view.accessibility_hidden
-                })
-                .map(|node| (*tag, node.clone()))
+                .filter(|node| !node.view.display_none && !node.view.accessibility_hidden)
+                .map(|_| *tag)
         });
         let mut descendants = HashSet::new();
         let mut targets = Vec::new();
         let mut visible = HashSet::new();
         let mut fallback = None;
-        if let Some((_, modal)) = &active {
-            collect_modal(modal, cx, &mut descendants, &mut targets);
+        if let Some(modal_tag) = active {
+            collect_modal(&tree, modal_tag, &mut descendants, &mut targets);
             visible.clone_from(&descendants);
-            let modal = modal.read(cx);
-            fallback = modal.accessibility_focus_handle();
-            let mut parent = modal.parent.clone();
-            while let Some(entity) = parent.and_then(|node| node.upgrade()) {
-                let node = entity.read(cx);
-                visible.insert(node.tag);
-                parent = node.parent.clone();
+            if let Some(modal) = tree.nodes.get(&modal_tag) {
+                fallback = modal.accessibility_focus_handle();
+                let mut parent = modal.parent;
+                while let Some(p) = parent {
+                    let Some(node) = tree.nodes.get(&p) else {
+                        break;
+                    };
+                    visible.insert(node.tag);
+                    parent = node.parent;
+                }
             }
         }
-        let focused = store.nodes.iter().find_map(|(tag, node)| {
-            node.read(cx)
-                .accessibility_focus_handle()
+        let focused = tree.nodes.iter().find_map(|(tag, node)| {
+            node.accessibility_focus_handle()
                 .filter(|handle| handle.is_focused(window))
                 .map(|handle| (*tag, handle))
         });
-        (
-            active.map(|(tag, _)| tag),
-            descendants,
-            visible,
-            targets,
-            fallback,
-            store.nodes.values().cloned().collect::<Vec<_>>(),
-            focused,
-        )
+        (active, descendants, visible, targets, fallback, focused)
     };
     if cx.try_global::<ModalFocusState>().is_none() {
         cx.set_global(ModalFocusState::default());
@@ -127,14 +119,18 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
         None
     };
     if changed || tree_changed {
-        for node in nodes {
-            node.update(cx, |node, cx| {
+        let all_tags: Vec<i32> = {
+            let mut tree = tree_rc.borrow_mut();
+            let mut tags = Vec::with_capacity(tree.nodes.len());
+            for (&tag, node) in tree.nodes.iter_mut() {
                 node.set_accessibility_tab_stop_allowed(
-                    active.is_none() || descendants.contains(&node.tag),
+                    active.is_none() || descendants.contains(&tag),
                 );
-                cx.notify();
-            });
-        }
+                tags.push(tag);
+            }
+            tags
+        };
+        notify_tags(&tree_rc, all_tags, cx);
         window.refresh();
     }
     if changed || pending_focus {
@@ -147,7 +143,7 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
                 window.refresh();
             }
         } else if let Some((tag, handle)) = restore {
-            if store.read(cx).nodes.contains_key(&tag) {
+            if tree_rc.borrow().nodes.contains_key(&tag) {
                 handle.focus(window, cx);
             }
         }

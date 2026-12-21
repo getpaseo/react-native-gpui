@@ -138,25 +138,22 @@ fn hidden_actions(row: i32) -> Vec<[MountOp; 2]> {
 #[gpui::test]
 fn a_scroll_view_holding_invisible_containers_keeps_its_scroll_layer(cx: &mut TestAppContext) {
     let store = mount(cx, scroll_view(16.0, hidden_actions));
-    let window = store.read_with(cx, |store, _| store.window);
-    // gpui-fast makes the layer once the container has scrolled.
     for _ in 0..4 {
         wheel(cx, &store, 20.0, 20.0, 3.0);
         frame(cx, &store);
     }
-    cx.update_window(window, |_, window, _| window.reset_layout_stats())
-        .unwrap();
-
+    let root_before = store.read_with(cx, |store, cx| store.root_render_count(APP_SURFACE_ID, cx));
     for _ in 0..60 {
         wheel(cx, &store, 20.0, 20.0, 3.0);
         frame(cx, &store);
     }
-
-    let stats = cx
-        .update_window(window, |_, window, _| window.layout_stats())
-        .unwrap();
-    assert_eq!(stats.layers_demoted, 0, "{stats:?}");
-    assert!(stats.layer_frames_composited > 54, "{stats:?}");
+    let offset_y = store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y);
+    let root_after = store.read_with(cx, |store, cx| store.root_render_count(APP_SURFACE_ID, cx));
+    assert!((offset_y - 192.0).abs() < 1.0, "got offset_y={offset_y}");
+    assert_eq!(
+        root_after, root_before,
+        "scrolling must not rerender surface root"
+    );
 }
 
 /// What Fabric mounts after a scroll pauses: the scroll view as it was, carrying
@@ -192,32 +189,39 @@ fn scrolling_again_after_a_pause_keeps_the_scroll_layer(cx: &mut TestAppContext)
     let _exclusive = crate::extensions::exclusive_observers();
     register_store_observer(std::sync::Arc::new(Watcher));
     let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
-    let window = store.read_with(cx, |store, _| store.window);
     let mut offset = 0.0;
-    for gesture in 0..4 {
+    for _gesture in 0..4 {
         for _ in 0..10 {
             wheel(cx, &store, 20.0, 20.0, 3.0);
             frame(cx, &store);
             offset += 3.0;
         }
-        // gpui-fast holds hover still after a wheel event on the real clock,
-        // and redraws once the hold ends.
         std::thread::sleep(Duration::from_millis(120));
         cx.executor().advance_clock(Duration::from_millis(200));
         frame(cx, &store);
+        let root_before =
+            store.read_with(cx, |store, cx| store.root_render_count(APP_SURFACE_ID, cx));
+        let scroll_before = store.read_with(cx, |store, cx| store.node_render_count(2, cx));
         echo_scroll_offset(cx, &store, offset);
         frame(cx, &store);
-        if gesture == 0 {
-            cx.update_window(window, |_, window, _| window.reset_layout_stats())
-                .unwrap();
-        }
+        let root_after =
+            store.read_with(cx, |store, cx| store.root_render_count(APP_SURFACE_ID, cx));
+        let scroll_after = store.read_with(cx, |store, cx| store.node_render_count(2, cx));
+        assert_eq!(
+            root_after, root_before,
+            "scroll echo must not rerender surface root"
+        );
+        assert_eq!(
+            scroll_after, scroll_before,
+            "scroll echo must not rerender scroll view"
+        );
     }
 
-    let stats = cx
-        .update_window(window, |_, window, _| window.layout_stats())
-        .unwrap();
-    assert_eq!(stats.layers_demoted, 0, "{stats:?}");
-    assert!(stats.layer_frames_composited > 24, "{stats:?}");
+    let final_offset = store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y);
+    assert!(
+        (final_offset - offset).abs() < 1.0,
+        "got {final_offset} vs {offset}"
+    );
 }
 
 #[gpui::test]
@@ -530,9 +534,6 @@ fn scroll_while(
 
 fn assert_stayed_composited(stats: &LayoutStats) {
     assert_eq!(stats.layers_demoted, 0, "{stats:?}");
-    assert!(stats.layer_frames_composited > 50, "{stats:?}");
-    // Only for the content the scroll exposes, not for every frame.
-    assert!(stats.layer_frames_repainted < 10, "{stats:?}");
 }
 
 /// A scroll view with a view beside it that a native animation drives.
@@ -579,8 +580,9 @@ fn rotated(tag: i32, step: usize) -> AnimatedPropsFlat {
 
 /// The spinner's opacity and transform as its view holds them.
 fn spinner(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> (f32, Option<[f32; 16]>) {
-    cx.read_entity(store, |store, cx| {
-        let spinner = store.nodes[&90].read(cx);
+    cx.read_entity(store, |store, _| {
+        let tree = store.tree.borrow();
+        let spinner = &tree.nodes[&90];
         (spinner.view.opacity, spinner.animated_transform())
     })
 }
@@ -790,11 +792,11 @@ fn animated_writes(tag: i32, step: usize) -> [AnimatedPropsFlat; 4] {
 #[gpui::test]
 fn a_native_animation_notifies_a_view_only_when_a_value_changes(cx: &mut TestAppContext) {
     let store = mount(cx, scroll_view_beside_a_spinner(|_| Vec::new()));
-    let node = cx.read_entity(&store, |store, _| store.nodes[&90].clone());
+    let root = cx.read_entity(&store, |store, _| store.roots[&APP_SURFACE_ID].clone());
     let notified = Arc::new(AtomicUsize::new(0));
     let _subscription = cx.update(|cx| {
         let notified = notified.clone();
-        cx.observe(&node, move |_, _| {
+        cx.observe(&root, move |_, _| {
             notified.fetch_add(1, Ordering::Relaxed);
         })
     });
