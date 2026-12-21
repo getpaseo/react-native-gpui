@@ -946,6 +946,35 @@ void GpuiMountingManager::accessibleClickAction(Tag viewTag) {
   dispatchEvent(viewTag, "click", folly::dynamic::object("target", viewTag));
 }
 
+namespace {
+/// A command argument that counts events or UTF-16 units; -1 when it is unset.
+int32_t commandCount(const folly::dynamic& value) {
+  const double number = value.isNumber() ? value.asDouble() : -1;
+  if (!(number >= 0)) {
+    return -1;
+  }
+  return number < INT32_MAX ? static_cast<int32_t>(number) : INT32_MAX;
+}
+
+/// `setTextAndSelection(mostRecentEventCount, value, start, end)`, as React
+/// Native's `TextInput` declares it.
+void setTextAndSelection(Tag tag, const folly::dynamic& args) {
+  if (!args.isArray() || args.size() != 4) {
+    LOG(ERROR) << "[TextInput] setTextAndSelection takes 4 arguments";
+    return;
+  }
+  const bool hasValue = args[1].isString();
+  const std::string value = hasValue ? args[1].getString() : std::string{};
+  rn_gpui_on_text_input_set_text_and_selection(
+      tag,
+      commandCount(args[0]),
+      hasValue,
+      value,
+      commandCount(args[2]),
+      commandCount(args[3]));
+}
+} // namespace
+
 void GpuiMountingManager::dispatchCommand(
     const ShadowView& view,
     const std::string& name,
@@ -967,6 +996,8 @@ void GpuiMountingManager::dispatchCommand(
       rn_gpui_on_text_input_command(tag, false);
     } else if (name == "clear") {
       rn_gpui_on_text_input_clear(tag);
+    } else if (name == "setTextAndSelection") {
+      setTextAndSelection(tag, args);
     }
     return;
   }
