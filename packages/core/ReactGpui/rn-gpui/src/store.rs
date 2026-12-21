@@ -2005,6 +2005,12 @@ impl OverlayHost {
     pub fn remove_portal(&mut self, tag: i32) {
         self.portals.retain(|(existing, _)| *existing != tag);
     }
+
+    pub(crate) fn portal_rank(&self, tag: i32) -> Option<usize> {
+        self.portals
+            .iter()
+            .position(|(existing, _)| *existing == tag)
+    }
 }
 
 impl Render for OverlayHost {
