@@ -657,8 +657,8 @@ fn commit_beside_the_scroll_view(cx: &mut App, store: &Entity<ViewStore>, step: 
     crate::store::apply_mount_batch(store, batch, cx);
 }
 
-/// A module's component that draws from its own node, as an SVG or a Markdown
-/// view does. Counts how often it is drawn.
+/// A module's component that draws from its own node. Counts how often it is
+/// drawn.
 struct DrawsItsNode(Arc<AtomicUsize>);
 
 impl ComponentRenderer for DrawsItsNode {
@@ -707,8 +707,8 @@ fn a_commit_elsewhere_does_not_redraw_module_components_in_a_scroll_view(cx: &mu
     assert_eq!(drawn_while_scrolling(cx, true), without_commits);
 }
 
-/// A module's component that draws its descendants itself, as an SVG does.
-/// Records the width of the shape two levels down.
+/// A module's component that draws its descendants itself. Records the width of
+/// the shape two levels down.
 struct DrawsItsShapes(Arc<AtomicUsize>);
 
 impl ComponentRenderer for DrawsItsShapes {
