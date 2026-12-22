@@ -354,6 +354,12 @@ export const screens = [
     fixture: 'FlexBasisStrictFixture',
   },
   {
+    id: 'popover-max-height',
+    title: 'Absolute maxHeight popover with flex: 1',
+    group: 'Views',
+    fixture: 'PopoverMaxHeightFixture',
+  },
+  {
     id: 'scrollbar-drag',
     title: 'Scroll bar drag',
     group: 'Views',
