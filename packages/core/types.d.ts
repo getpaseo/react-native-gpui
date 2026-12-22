@@ -180,6 +180,14 @@ export type ContextMenuEvent = DesktopContextMenuEvent;
 
 declare module 'react-native' {
   interface ScrollViewProps {
+    /**
+     * Pins the scroll view to the end of its main axis on initial mount (before
+     * the first frame paints) and keeps it pinned across content and viewport
+     * size changes until released by user scrolling, scrollbar dragging, an
+     * explicit `scrollTo` call, or setting the prop to `false`. Toggling from
+     * `false` to `true` re-arms the pin.
+     */
+    pinToEnd?: boolean;
     /** The scroll bar's thumb started to be dragged. */
     onScrollBarDragStart?: (event: DesktopScrollBarDragEvent) => void;
     /** The thumb moved while it was dragged. */

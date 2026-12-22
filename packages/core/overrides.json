@@ -130,6 +130,13 @@
     },
     {
       "type": "patch",
+      "file": "ReactCommonOverrides/react/renderer/components/scrollview/HostPlatformScrollViewProps.h",
+      "baseFile": "packages/react-native/ReactCommon/react/renderer/components/scrollview/platform/cxx/react/renderer/components/scrollview/HostPlatformScrollViewProps.h",
+      "baseHash": "5fb302bdaa134fb2b9c49e4a39db29028256ec82",
+      "issue": 0
+    },
+    {
+      "type": "patch",
       "file": "ReactCommonOverrides/react/renderer/components/view/HostPlatformViewTraitsInitializer.h",
       "baseFile": "packages/react-native/ReactCommon/react/renderer/components/view/platform/cxx/react/renderer/components/view/HostPlatformViewTraitsInitializer.h",
       "baseHash": "6176ff1061b41ade659d2e7f83fa48eb273ae60e",

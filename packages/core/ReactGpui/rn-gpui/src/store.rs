@@ -887,6 +887,7 @@ impl ViewStore {
                     let wants_boundary = NodeTree::needs_boundary(&node, is_visible_portal);
                     let is_scrollbar =
                         node.component == crate::builtins::desktop_scroll_bar::COMPONENT;
+                    let is_pinned_scroll = node.scroll.as_ref().is_some_and(|s| s.pin_to_end);
                     let component_node =
                         (!observers.is_empty()).then(|| node.component_node_shallow());
                     {
@@ -894,6 +895,9 @@ impl ViewStore {
                         tree.nodes.insert(op.tag, node);
                         if is_scrollbar {
                             tree.scrollbars.insert(op.tag);
+                        }
+                        if is_pinned_scroll {
+                            tree.pinned_scrolls.insert(op.tag);
                         }
                     }
                     if wants_boundary {
@@ -910,6 +914,7 @@ impl ViewStore {
                     {
                         let mut tree = self.tree.borrow_mut();
                         tree.scrollbars.remove(&op.tag);
+                        tree.pinned_scrolls.remove(&op.tag);
                         Self::clear_scrollbar_for_tag(&mut tree, op.tag, &mut dirty);
                     }
                     if portal_spec.is_some() {
@@ -1267,6 +1272,13 @@ impl ViewStore {
                                 .as_ref()
                                 .map(|_| node.component_node_shallow());
                             if !unchanged {
+                                let is_pinned_scroll =
+                                    node.scroll.as_ref().is_some_and(|s| s.pin_to_end);
+                                if is_pinned_scroll {
+                                    tree.pinned_scrolls.insert(op.tag);
+                                } else {
+                                    tree.pinned_scrolls.remove(&op.tag);
+                                }
                                 Self::sync_scrollbar_for_tag(&mut tree, op.tag, &mut dirty);
                             }
                             (
@@ -1384,6 +1396,7 @@ impl ViewStore {
         }
 
         self.restore_scroll_anchors(anchors, cx);
+        self.apply_scroll_end_pins(&mut dirty, cx);
         {
             let mut tree = self.tree.borrow_mut();
             let scrollbars: Vec<i32> = tree.scrollbars.iter().copied().collect();
@@ -1417,6 +1430,9 @@ impl ViewStore {
         tree.nodes
             .iter()
             .filter_map(|(&tag, node)| {
+                if node.is_end_pin_active() {
+                    return None;
+                }
                 let (min_index, threshold) = node.maintain_visible()?;
                 let (anchor, start) = tree.visible_anchor(tag, min_index)?;
                 Some(ScrollAnchor {
@@ -1433,6 +1449,14 @@ impl ViewStore {
         let host = self.host.clone();
         let tree = self.tree.clone();
         for anchor in anchors {
+            if tree
+                .borrow()
+                .nodes
+                .get(&anchor.scroll)
+                .is_some_and(RNNode::is_end_pin_active)
+            {
+                continue;
+            }
             crate::node_view::keep_anchor_by_tag(
                 &tree,
                 anchor.scroll,
@@ -1442,6 +1466,33 @@ impl ViewStore {
                 &host,
                 cx,
             );
+        }
+    }
+
+    fn apply_scroll_end_pins(&mut self, dirty: &mut DirtyBoundaries, cx: &mut Context<Self>) {
+        let candidates: Vec<(i32, Point<f32>)> = {
+            let tree = self.tree.borrow();
+            if tree.pinned_scrolls.is_empty() {
+                return;
+            }
+            tree.pinned_scrolls
+                .iter()
+                .filter_map(|&tag| {
+                    let node = tree.nodes.get(&tag)?;
+                    let target = node.end_pin_target()?;
+                    Some((tag, target))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let host = self.host.clone();
+        for (tag, target) in candidates {
+            if crate::node_view::pin_scroll_to_end_by_tag(&self.tree, tag, target, &host, cx) {
+                let tree = self.tree.borrow();
+                dirty.mark_tag(&tree, tag);
+            }
         }
     }
 

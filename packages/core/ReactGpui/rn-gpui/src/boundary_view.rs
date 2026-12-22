@@ -1324,6 +1324,7 @@ fn finish_node_render(
                     scroll.horizontal,
                     scroll.snap.clone(),
                     parts.gesture.clone(),
+                    parts.pin_to_end_active.clone(),
                     scroll.deceleration,
                     current_boundary.map(Entity::downgrade),
                     tree.clone(),

@@ -794,6 +794,7 @@ export type ScrollViewProps = Readonly<{
   ...ScrollViewPropsIOS,
   ...ScrollViewPropsAndroid,
   ...ScrollViewBaseProps,
+  pinToEnd?: ?boolean,
 }>;
 
 type ScrollViewState = {

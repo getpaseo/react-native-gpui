@@ -4,6 +4,7 @@ All notable changes to `@react-native-gpui/core` are listed here. Each version's
 
 ## Unreleased
 
+- Added `pinToEnd` to `ScrollView` so a newly mounted scroll view lays out and paints at the end of its main axis (`max_scroll`) on Frame 1 and follows content and viewport size updates synchronously until released by user wheel/trackpad scrolling, scrollbar dragging, an explicit `scrollTo`, or setting `pinToEnd` to `false`. Toggling `pinToEnd` from `false` to `true` re-arms the pin. Synchronizes the pinned offset back to JS via `onScroll` and to Fabric `ScrollViewState` without flashing the scroll indicator.
 - Fixed wheel and pinch hit-testing over `<Modal>` / visible portals (`OverlayHost.portals`). `wheel::paint_path` now ranks visible portal subtrees strictly above main-surface nodes in `OverlayHost` stacking order (top-most portal first) and skips detached hidden portals, while preserving sibling ordering within each portal or surface. Before, a background node with a higher sibling index could steal `onWheel` events from an open modal canvas.
 - Cached the `RN_GPUI_DEBUG_A11Y_TREE` environment variable lookup in a `OnceLock<bool>` via a shared helper instead of reading the environment on every accessibility node build.
 
