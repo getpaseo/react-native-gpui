@@ -408,6 +408,11 @@ export const renderScreen: Record<
       require('./components/FlexBasisStrictFixture').default,
       props,
     ),
+  'popover-max-height': props =>
+    React.createElement(
+      require('./components/PopoverMaxHeightFixture').default,
+      props,
+    ),
   'scrollbar-drag': props =>
     React.createElement(
       require('./components/ScrollBarDragFixture').default,

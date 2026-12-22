@@ -120,16 +120,13 @@ static void computeFlexBasisForChild(
   }
 
   if (useResolvedFlexBasis) {
-    if (basisAsIntrinsicSize ||
-        child->getLayout().computedFlexBasis.isUndefined() ||
-        (child->getConfig()->isExperimentalFeatureEnabled(
-             ExperimentalFeature::WebFlexBasis) &&
-         child->getLayout().computedFlexBasisGeneration != generationCount)) {
-      const FloatOptional paddingAndBorder = FloatOptional(
-          paddingAndBorderForAxis(child, mainAxis, direction, ownerWidth));
-      child->setLayoutComputedFlexBasis(
-          yoga::maxOrDefined(resolvedFlexBasis, paddingAndBorder));
-    }
+    // Always recompute when a resolved flex basis applies so a prior
+    // indefinite-size pass (such as kAbsMeasureChild) cannot leave a stale
+    // intrinsic-content basis cached for the constrained layout pass.
+    const FloatOptional paddingAndBorder = FloatOptional(
+        paddingAndBorderForAxis(child, mainAxis, direction, ownerWidth));
+    child->setLayoutComputedFlexBasis(
+        yoga::maxOrDefined(resolvedFlexBasis, paddingAndBorder));
   } else if (isMainAxisRow && isRowStyleDimDefined) {
     // The width is definite, so use that as the flex basis.
     const FloatOptional paddingAndBorder =
