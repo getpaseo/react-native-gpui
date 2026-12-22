@@ -151,7 +151,6 @@ pub(crate) struct PointerArea<N: 'static = Node> {
     target: Rc<(N, Rc<PointerHandlers<N>>)>,
     slop: HitSlop,
     cursor: Option<gpui::CursorStyle>,
-    hitbox_behavior: HitboxBehavior,
 }
 
 impl<N: 'static> PointerArea<N> {
@@ -167,13 +166,7 @@ impl<N: 'static> PointerArea<N> {
             target: Rc::new((node, handlers)),
             slop,
             cursor,
-            hitbox_behavior: HitboxBehavior::Normal,
         }
-    }
-
-    pub(crate) fn occlude(mut self) -> Self {
-        self.hitbox_behavior = HitboxBehavior::BlockMouse;
-        self
     }
 }
 
@@ -224,7 +217,7 @@ impl<N: 'static> Element for PointerArea<N> {
                 bounds.size.height + px(slop[1] + slop[3]),
             ),
         };
-        let hitbox = window.insert_hitbox(reach, self.hitbox_behavior);
+        let hitbox = window.insert_hitbox(reach, HitboxBehavior::Normal);
         self.child.prepaint(window, cx);
         hitbox
     }

@@ -1071,7 +1071,7 @@ fn finish_node_render(
         gpui_transform,
         filter_json,
         needs_focus_notify,
-        occlude_portal,
+        isolate_portal_wheel,
     ) = {
         let mut tree_mut = tree.borrow_mut();
         let Some(node) = tree_mut.nodes.get_mut(&tag) else {
@@ -1144,7 +1144,7 @@ fn finish_node_render(
         let cursor_style = crate::style::cursor_style(node.view.cursor);
         let gpui_transform = node.gpui_transform((scale_x, scale_y));
         let filter_json = node.view.filter_json.clone();
-        let occlude_portal = is_portal
+        let isolate_portal_wheel = is_portal
             && !node.inherited.ignores_pointer
             && !matches!(
                 node.view.pointer_events,
@@ -1223,7 +1223,7 @@ fn finish_node_render(
             gpui_transform,
             filter_json,
             needs_focus_notify,
-            occlude_portal,
+            isolate_portal_wheel,
         )
     };
     let _ = os_owns_press;
@@ -1649,8 +1649,10 @@ fn finish_node_render(
         }
     }
 
-    if occlude_portal && pointer_area.is_none() {
-        element = element.occlude();
+    if isolate_portal_wheel {
+        element = element.on_scroll(|_event: &gpui::ScrollEvent, _window, cx| {
+            cx.stop_propagation();
+        });
     }
 
     // Gate `.id(tag)` and `a11y` attributes on `accessibility_active`,
@@ -1702,9 +1704,7 @@ fn finish_node_render(
 
     let element_any = match pointer_area {
         Some(handlers) => {
-            let area = PointerArea::new(element_any, tag, handlers, hit_slop, cursor_style);
-            let area = if occlude_portal { area.occlude() } else { area };
-            area.into_any_element()
+            PointerArea::new(element_any, tag, handlers, hit_slop, cursor_style).into_any_element()
         }
         None => element_any,
     };

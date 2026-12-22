@@ -2372,3 +2372,55 @@ fn nested_scrollviews_inside_portal_still_chain_without_escaping_portal(cx: &mut
         "portal nested scroll must never escape portal into background ScrollView"
     );
 }
+
+#[gpui::test]
+fn portal_does_not_block_root_capture_press_reset_after_host_claimed_press(
+    cx: &mut TestAppContext,
+) {
+    crate::builtins::modal::register();
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
+        make_node(200, 1, 0, "ModalHostView", [0.0, 0.0, 400.0, 300.0], |op| {
+            op.extension_props_json = r#"{"visible":true}"#.into();
+        }),
+        make_node(201, 200, 0, "View", [40.0, 40.0, 120.0, 40.0], |_| {}),
+    ];
+    let store = mount_sized(cx, 400.0, 300.0, ops);
+
+    // Simulate a previous press inside a host container leaving PRESS_CLAIMED set.
+    crate::events::claim_press();
+    let window = store.read_with(cx, |s, _| s.window);
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position: point(px(80.0), px(60.0)),
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Left,
+                position: point(px(80.0), px(60.0)),
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let dispatched: Vec<(i32, String)> = cx
+        .read_entity(&store, |s, _| s.host.take_dispatched_events())
+        .into_iter()
+        .map(|(tag, name, _)| (tag, name))
+        .collect();
+    assert!(
+        dispatched.contains(&(201, "topTouchStart".into()))
+            && dispatched.contains(&(201, "topTouchEnd".into())),
+        "press inside visible portal must still reset root capture press state, got {dispatched:?}"
+    );
+}
