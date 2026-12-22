@@ -213,6 +213,7 @@ pub struct RNNode {
     pub(crate) inherited: Inherited,
     pub(crate) focus_handle: Option<FocusHandle>,
     pub(crate) focus_subscriptions: Vec<Subscription>,
+    pub(crate) interactive: Option<std::rc::Rc<dyn crate::extensions::InteractiveComponent>>,
 }
 
 static A11Y_TREE_DUMP_SCHEDULED: AtomicBool = AtomicBool::new(false);
@@ -1432,7 +1433,7 @@ impl RNNode {
         op: &MountOp,
         surface_id: i32,
         host_reports: crate::store::HostReportQueue,
-        app: Option<&mut gpui::App>,
+        mut app: Option<&mut gpui::App>,
     ) -> Self {
         let renders_native_surface = renders_native_surface_for_op(op);
         let text_input =
@@ -1445,7 +1446,7 @@ impl RNNode {
             Box::new(parts)
         });
         let (host_component, host_container, mask_children) =
-            Self::create_host_component(op, &host_reports, surface_id, app);
+            Self::create_host_component(op, &host_reports, surface_id, app.as_deref_mut());
         let frame =
             if crate::extensions::component_portal(&op.component, &extension_props).is_some() {
                 rn_gpui_sys::ffi::RectF {
@@ -1553,6 +1554,7 @@ impl RNNode {
             inherited: Inherited::default(),
             focus_handle: None,
             focus_subscriptions: Vec::new(),
+            interactive: None,
             extension_props: shared_extension_props(extension_props),
         };
         if view.component == "TextInput" {
@@ -1565,7 +1567,22 @@ impl RNNode {
         view.apply_switch_state();
         view.state_styles = style::StateStyles::from_flat(&view.view);
         view.sync_effect_group();
+        if let (Some(renderer), Some(app)) =
+            (crate::extensions::component_renderer(&view.component), app)
+        {
+            if let Some(component) = renderer.interactive(&view.component_node_shallow(), app) {
+                view.set_interactive(component);
+            }
+        }
         view
+    }
+
+    pub(crate) fn set_interactive(
+        &mut self,
+        component: std::rc::Rc<dyn crate::extensions::InteractiveComponent>,
+    ) {
+        self.interactive = Some(component);
+        self.focusable = true;
     }
 
     pub(crate) fn take_gradient_image(&mut self) -> Option<std::sync::Arc<gpui::RenderImage>> {
@@ -1727,7 +1744,8 @@ impl RNNode {
             self.focusable = op.view.focusable
                 || self.component == "TextInput"
                 || crate::extensions::component_renderer(&self.component)
-                    .is_some_and(|renderer| renderer.focusable_by_default());
+                    .is_some_and(|renderer| renderer.focusable_by_default())
+                || self.interactive.is_some();
             if !self.focusable {
                 self.focus_handle = None;
                 self.focus_subscriptions.clear();

@@ -1877,6 +1877,11 @@ fn deliver_host_reports(queue: &HostReportQueue, tree: &Rc<RefCell<NodeTree>>) {
                 bottom,
                 left,
             } => crate::host_component::apply_insets(tag, top, right, bottom, left),
+            crate::host_component::HostReport::Interactive { tag, component } => {
+                if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
+                    node.set_interactive(component);
+                }
+            }
             crate::host_component::HostReport::Event { send, .. } => send(),
         }
     }

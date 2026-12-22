@@ -813,7 +813,9 @@ fn finish_node_render(
             let scope = crate::builtins::shortcut_scope::scope_name(&cnode);
             element = element.on_action(
                 move |action: &crate::desktop::keymap::ShortcutAction, window, cx| {
-                    if !crate::desktop::keymap::scope_owns(cx, &scope, &action.id) {
+                    if crate::extensions::interactive::claimed_press(cx)
+                        || !crate::desktop::keymap::scope_owns(cx, &scope, &action.id)
+                    {
                         cx.propagate();
                         return;
                     }
@@ -823,7 +825,14 @@ fn finish_node_render(
         }
     }
 
-    let (decoration, control_area, needs_focus_setup, hidden_by_active_modal, pending_focus) = {
+    let (
+        decoration,
+        control_area,
+        needs_focus_setup,
+        hidden_by_active_modal,
+        pending_focus,
+        interactive,
+    ) = {
         let tree_ref = tree.borrow();
         let Some(node) = tree_ref.nodes.get(&tag) else {
             return div().size_0().into_any_element();
@@ -845,6 +854,7 @@ fn finish_node_render(
             needs_focus_setup,
             hidden_by_active_modal,
             pending_focus,
+            node.interactive.clone(),
         )
     };
 
@@ -879,8 +889,16 @@ fn finish_node_render(
             }
         }
         if let Some(handle) = handle {
-            if accessibility_active || is_scroll || is_text_input {
+            // An input handler's node must track focus itself: GPUI gives a
+            // typed character's key listeners to the focused element alone.
+            if accessibility_active || is_scroll || is_text_input || interactive.is_some() {
                 element = element.track_focus(&handle);
+                if let Some(component) = interactive {
+                    element = element.child(crate::extensions::interactive::input_surface(
+                        component,
+                        handle.clone(),
+                    ));
+                }
             } else {
                 focus_child = Some(div().absolute().size_0().track_focus(&handle));
             }
@@ -924,17 +942,27 @@ fn finish_node_render(
         });
         let tree_ku = tree.clone();
         element = element.on_key_up(move |event: &KeyUpEvent, window, cx| {
-            let (is_target, frame_hook) = {
+            let (is_target, interactive, frame_hook) = {
                 let tree = tree_ku.borrow();
-                let is_target = tree
-                    .nodes
-                    .get(&tag)
+                let node = tree.nodes.get(&tag);
+                let is_target = node
                     .and_then(|n| n.focus_handle.as_ref())
                     .is_some_and(|h| h.is_focused(window));
-                (is_target, tree.frame_hook.clone())
+                (
+                    is_target,
+                    node.and_then(|n| n.interactive.clone()),
+                    tree.frame_hook.clone(),
+                )
             };
             if is_target {
-                dispatch_key(tag, "topKeyUp", &event.keystroke, false, cx);
+                let consumed =
+                    interactive.is_some_and(|component| component.on_key_up(event, window, cx));
+                if consumed {
+                    crate::extensions::interactive::repaint(tag, cx);
+                    cx.stop_propagation();
+                } else {
+                    dispatch_key(tag, "topKeyUp", &event.keystroke, false, cx);
+                }
             }
             frame_hook.arm(window);
         });
@@ -2012,7 +2040,7 @@ fn handle_node_key_down(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (is_target, component, accessible, role, shallow, escape_target, frame_hook) = {
+    let (is_target, component, accessible, role, shallow, escape_target, frame_hook, interactive) = {
         let tree_ref = tree.borrow();
         let Some(node) = tree_ref.nodes.get(&tag) else {
             return;
@@ -2029,10 +2057,20 @@ fn handle_node_key_down(
             node.component_node_shallow(),
             tree_ref.accessibility_escape_target(tag),
             tree_ref.frame_hook.clone(),
+            node.interactive.clone(),
         )
     };
 
     if is_target {
+        let claimant =
+            interactive.filter(|component| component.claims_keystroke(&event.keystroke, cx));
+        if let Some(component) = claimant {
+            component.on_key_down(event, window, cx);
+            crate::extensions::interactive::repaint(tag, cx);
+            frame_hook.arm(window);
+            cx.stop_propagation();
+            return;
+        }
         dispatch_key(tag, "topKeyDown", &event.keystroke, event.is_held, cx);
         if component == "TextInput" {
             dispatch_key(tag, "topKeyPress", &event.keystroke, event.is_held, cx);

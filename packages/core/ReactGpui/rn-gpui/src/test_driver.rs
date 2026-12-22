@@ -1618,18 +1618,14 @@ async fn serve_commands(
                     if let Some((position, _)) = crate::builtins::native_root::pointer_target(tag) {
                         return Some(position);
                     }
-                    {
-                        let tree = store.tree.borrow();
-                        let node = tree.nodes.get(&tag)?;
-                        if node.component != "TextInput" || !node.input().editable {
-                            return None;
-                        }
+                    if !takes_text(store.tree.borrow().nodes.get(&tag)?) {
+                        return None;
                     }
                     node_frame(store, tag, cx)
                         .map(|frame| frame_center(frame, window_offset(store, tag, cx)))
                 });
                 match target {
-                    None => json!({"error": "ime requires a mounted, editable text input"}),
+                    None => json!({"error": "ime requires a mounted, editable text input or interactive component"}),
                     Some(position) => {
                         let store = store.clone();
                         let result = cx.update_window(window, move |_root, window, app| {
@@ -1688,12 +1684,8 @@ async fn serve_commands(
                     if let Some((position, _)) = crate::builtins::native_root::pointer_target(tag) {
                         return Some(position);
                     }
-                    {
-                        let tree = store.tree.borrow();
-                        let node = tree.nodes.get(&tag)?;
-                        if node.component != "TextInput" || !node.input().editable {
-                            return None;
-                        }
+                    if !takes_text(store.tree.borrow().nodes.get(&tag)?) {
+                        return None;
                     }
                     node_frame(store, tag, cx).map(|frame| {
                         frame_center(frame, window_offset(store, tag, cx))
@@ -1705,7 +1697,7 @@ async fn serve_commands(
                     .unwrap_or("")
                     .to_owned();
                 match target {
-                    None => json!({"error": "type requires a mounted, editable TextInput"}),
+                    None => json!({"error": "type requires a mounted, editable TextInput or interactive component"}),
                     Some(position) => {
                         let tag = params.get("tag").and_then(Value::as_i64).unwrap_or(0) as i32;
                         let store = store.clone();
@@ -2813,6 +2805,10 @@ fn activate_accessibility_probe(window: &gpui::Window) {
     }
 }
 
+fn takes_text(node: &RNNode) -> bool {
+    node.interactive.is_some() || (node.component == "TextInput" && node.input().editable)
+}
+
 /// The window-space center of a surface-space frame. Pointer events dispatched
 /// with it land on the node the frame names, not `menu_bar_offset()` above it.
 fn frame_center(frame: RectF, offset: f32) -> gpui::Point<gpui::Pixels> {
@@ -3303,6 +3299,23 @@ fn device_region(
         return None;
     }
     Some((x as i32, y as i32, (right - x) as i32, (bottom - y) as i32))
+}
+
+/// Serves one request as a client's would be, returning the reply.
+#[cfg(test)]
+pub(crate) fn serve_request(
+    value: Value,
+    store: Entity<ViewStore>,
+    window: AnyWindowHandle,
+    cx: &mut gpui::TestAppContext,
+) -> Value {
+    let (requests, received) = async_channel::unbounded();
+    let (reply, response) = std::sync::mpsc::sync_channel(1);
+    requests.try_send(Request { value, reply }).unwrap();
+    cx.spawn(async move |mut cx| serve_commands(received, store, window, &mut cx).await)
+        .detach();
+    cx.run_until_parked();
+    response.try_recv().unwrap()
 }
 
 #[cfg(test)]

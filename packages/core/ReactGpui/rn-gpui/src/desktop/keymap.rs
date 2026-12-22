@@ -823,6 +823,10 @@ pub(crate) fn is_shortcut_action(action: &dyn Action) -> bool {
 pub fn register(cx: &mut App) {
     ensure_global(cx);
     cx.on_action(|action: &ShortcutAction, cx: &mut App| {
+        if crate::extensions::interactive::claimed_press(cx) {
+            cx.propagate();
+            return;
+        }
         let id = action.id.clone();
         let scope = shortcuts(cx)
             .into_iter()

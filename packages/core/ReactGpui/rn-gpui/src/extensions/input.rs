@@ -143,8 +143,8 @@ pub struct ContextMenuTrigger {
     pub modifiers: ModifierState,
 }
 
-/// An Edit menu command, or its shortcut, that reaches the component holding
-/// the window's text selection.
+/// An Edit menu command, or its shortcut, that reaches the focused interactive
+/// component, or the one holding the window's text selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EditCommand {
