@@ -3,9 +3,39 @@
 #include <jsi/jsi.h>
 #include <v8.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 
 namespace rngpui::v8engine {
+
+struct ActiveHeapSample {
+  size_t totalHeapSize = 0;
+  size_t usedHeapSize = 0;
+  size_t totalPhysicalSize = 0;
+};
+
+struct ActivePressureConfig {
+  int64_t checkIntervalMs = 30000;
+  int64_t cooldownMs = 60000;
+  size_t minCommittedBytes = 128ULL * 1024 * 1024;
+  size_t physicalPressureBytes = 160ULL * 1024 * 1024;
+};
+
+class ActivePressurePolicy {
+ public:
+  explicit ActivePressurePolicy(ActivePressureConfig config = {});
+
+  bool shouldNotify(const ActiveHeapSample& sample, int64_t nowMs);
+  void recordNotification(int64_t nowMs);
+  const ActivePressureConfig& config() const {
+    return config_;
+  }
+
+ private:
+  ActivePressureConfig config_;
+  int64_t lastNotificationMs_ = -1;
+};
 
 // Runs `fn` inside `v8::Locker`, `v8::Isolate::Scope`, `v8::HandleScope`, and
 // `v8::Context::Scope` for the given V8 JSI runtime.
@@ -40,10 +70,12 @@ void notifyMemoryPressure(facebook::jsi::Runtime& runtime, bool critical);
 
 // Starts an idle watchdog that dispatches a moderate memory-pressure
 // notification via `dispatch` after `idleDelayMs` milliseconds of JS quiet
-// following activity.
+// following activity, and periodically checks heap bloat during active
+// sessions according to `activePressure`.
 void enableIdleCompaction(
     facebook::jsi::Runtime& runtime,
     std::function<void(std::function<void()>)> dispatch,
-    int64_t idleDelayMs);
+    int64_t idleDelayMs,
+    ActivePressureConfig activePressure = {});
 
 } // namespace rngpui::v8engine

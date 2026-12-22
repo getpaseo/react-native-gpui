@@ -32,9 +32,10 @@ constexpr v8::ExternalPointerTypeTag kExternalTag = 1;
 // Marks an object made from the host-object template.
 int kHostObjectMarker;
 
-// Desktop default old-generation limit (512 MiB) so V8 compacts rather than
-// growing committed heap toward its 4 GiB default on large-RAM machines.
-constexpr size_t kDefaultMaxOldGenerationBytes = 512ULL * 1024 * 1024;
+// Desktop default old-generation limit (384 MiB) so V8 compacts rather than
+// growing committed heap toward its 4 GiB default on large-RAM machines while
+// preserving ample headroom for large active workspaces.
+constexpr size_t kDefaultMaxOldGenerationBytes = 384ULL * 1024 * 1024;
 
 bool hasExplicitHeapLimitFlag(const char* flags) {
   if (!flags) {
@@ -596,6 +597,7 @@ class V8Runtime final : public jsi::Runtime {
   void notifyMemoryPressure(bool critical) {
     Scope scope(*this);
     freeReleasedValues();
+    activePressurePolicy_.recordNotification(steadyNowMs());
     isolate_->MemoryPressureNotification(
         critical ? v8::MemoryPressureLevel::kCritical
                  : v8::MemoryPressureLevel::kModerate);
@@ -605,10 +607,35 @@ class V8Runtime final : public jsi::Runtime {
     }
   }
 
+  void checkActiveHeapPressure() {
+    Scope scope(*this);
+    freeReleasedValues();
+    v8::HeapStatistics stats{};
+    isolate_->GetHeapStatistics(&stats);
+    const ActiveHeapSample sample{
+        .totalHeapSize = stats.total_heap_size(),
+        .usedHeapSize = stats.used_heap_size(),
+        .totalPhysicalSize = stats.total_physical_size(),
+    };
+    if (!activePressurePolicy_.shouldNotify(sample, steadyNowMs())) {
+      return;
+    }
+    isolate_->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
+    for (int i = 0;
+         i < 16 && v8::platform::PumpMessageLoop(platform_, isolate_);
+         i++) {
+    }
+  }
+
   void enableIdleCompaction(
       std::function<void(std::function<void()>)> dispatch,
-      int64_t idleDelayMs) {
+      int64_t idleDelayMs,
+      ActivePressureConfig activePressure = {}) {
     stopIdleCompaction();
+    {
+      Scope scope(*this);
+      activePressurePolicy_ = ActivePressurePolicy(activePressure);
+    }
     if (!dispatch || idleDelayMs <= 0) {
       return;
     }
@@ -616,6 +643,7 @@ class V8Runtime final : public jsi::Runtime {
     state->runtime = this;
     state->dispatch = std::move(dispatch);
     state->idleDelayMs = idleDelayMs;
+    state->activePressure = activePressure;
     idleState_ = state;
     std::weak_ptr<IdleCompactionState> weak = state;
     foregroundHookRegistry().setRuntime(isolate_, [weak] {
@@ -1688,8 +1716,10 @@ class V8Runtime final : public jsi::Runtime {
     bool alive = true;
     std::function<void(std::function<void()>)> dispatch;
     int64_t idleDelayMs = 15000;
+    ActivePressureConfig activePressure;
     std::atomic<bool> dirty{false};
     std::atomic<bool> pumpScheduled{false};
+    std::atomic<bool> activeCheckPending{false};
     std::atomic<int64_t> lastActivityMs{0};
     // Serializes runtime callbacks against ~V8Runtime() teardown without ever
     // holding `mutex` across V8 calls.
@@ -1709,19 +1739,61 @@ class V8Runtime final : public jsi::Runtime {
         if (!state->alive) {
           return;
         }
+        int64_t lastActiveCheckMs = steadyNowMs();
+        const int64_t activeIntervalMs = state->activePressure.checkIntervalMs;
         while (state->alive && state->dirty.load(std::memory_order_acquire)) {
           const int64_t last =
               state->lastActivityMs.load(std::memory_order_relaxed);
           const int64_t now = steadyNowMs();
-          const int64_t remaining = (last + state->idleDelayMs) - now;
-          if (remaining <= 0) {
+          const int64_t idleRemaining = (last + state->idleDelayMs) - now;
+          if (idleRemaining <= 0) {
             break;
           }
-          const auto timeout = std::chrono::milliseconds(remaining);
+          int64_t waitMs = idleRemaining;
+          if (activeIntervalMs > 0) {
+            const int64_t activeRemaining =
+                (lastActiveCheckMs + activeIntervalMs) - now;
+            if (activeRemaining <= 0) {
+              lastActiveCheckMs = now;
+              if (!state->activeCheckPending.exchange(
+                      true, std::memory_order_acq_rel)) {
+                auto activeDispatch = state->dispatch;
+                lock.unlock();
+                if (activeDispatch) {
+                  std::weak_ptr<IdleCompactionState> weak = state;
+                  activeDispatch([weak] {
+                    auto locked = weak.lock();
+                    if (!locked) {
+                      return;
+                    }
+                    locked->activeCheckPending.store(
+                        false, std::memory_order_release);
+                    std::lock_guard<std::mutex> runLock(locked->callbackMutex);
+                    if (locked->runtime == nullptr) {
+                      return;
+                    }
+                    locked->runtime->checkActiveHeapPressure();
+                  });
+                } else {
+                  state->activeCheckPending.store(
+                      false, std::memory_order_release);
+                }
+                lock.lock();
+              }
+              continue;
+            }
+            if (activeRemaining < waitMs) {
+              waitMs = activeRemaining;
+            }
+          }
+          const auto timeout = std::chrono::milliseconds(waitMs);
           state->cv.wait_for(lock, timeout, [&] { return !state->alive; });
         }
         if (!state->alive) {
           return;
+        }
+        if (!state->dirty.load(std::memory_order_acquire)) {
+          continue;
         }
         state->dirty.store(false, std::memory_order_release);
         dispatch = state->dispatch;
@@ -1757,6 +1829,7 @@ class V8Runtime final : public jsi::Runtime {
   v8::Global<v8::ObjectTemplate> hostObjectTemplate_;
   FinalizedNode* finalizedHead_ = nullptr;
   std::function<void(v8::Isolate*, v8::Local<v8::Context>)> beforeDisposeHook_;
+  ActivePressurePolicy activePressurePolicy_;
   std::shared_ptr<IdleCompactionState> idleState_;
   std::thread idleThread_;
 };
@@ -1799,12 +1872,39 @@ void notifyMemoryPressure(jsi::Runtime& runtime, bool critical) {
   static_cast<V8Runtime&>(runtime).notifyMemoryPressure(critical);
 }
 
+ActivePressurePolicy::ActivePressurePolicy(ActivePressureConfig config)
+    : config_(config) {}
+
+bool ActivePressurePolicy::shouldNotify(
+    const ActiveHeapSample& sample,
+    int64_t nowMs) {
+  if (lastNotificationMs_ >= 0 &&
+      (nowMs - lastNotificationMs_) < config_.cooldownMs) {
+    return false;
+  }
+  const bool bloated = sample.totalHeapSize > config_.minCommittedBytes &&
+      sample.totalHeapSize > sample.usedHeapSize &&
+      (sample.totalHeapSize - sample.usedHeapSize) > (sample.usedHeapSize / 2);
+  const bool highPhysical =
+      sample.totalPhysicalSize > config_.physicalPressureBytes;
+  if (!bloated && !highPhysical) {
+    return false;
+  }
+  lastNotificationMs_ = nowMs;
+  return true;
+}
+
+void ActivePressurePolicy::recordNotification(int64_t nowMs) {
+  lastNotificationMs_ = nowMs;
+}
+
 void enableIdleCompaction(
     jsi::Runtime& runtime,
     std::function<void(std::function<void()>)> dispatch,
-    int64_t idleDelayMs) {
+    int64_t idleDelayMs,
+    ActivePressureConfig activePressure) {
   static_cast<V8Runtime&>(runtime).enableIdleCompaction(
-      std::move(dispatch), idleDelayMs);
+      std::move(dispatch), idleDelayMs, activePressure);
 }
 
 } // namespace rngpui::v8engine

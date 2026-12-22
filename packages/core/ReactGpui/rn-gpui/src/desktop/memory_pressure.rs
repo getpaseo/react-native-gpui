@@ -1,11 +1,133 @@
 //! `AppState`'s `memoryWarning`: the OS saying memory is running low.
 
 use crate::host::Host;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Minimum deleted nodes in a single mount batch that counts as a bulk unmount
+/// (e.g., workspace eviction or route switch) worth relieving allocator zones.
+pub(crate) const BULK_UNMOUNT_DELETE_THRESHOLD: usize = 200;
+
+/// Minimum interval between rate-limited allocator pressure relief calls.
+pub(crate) const MALLOC_RELIEF_COOLDOWN: Duration = Duration::from_secs(15);
+
+#[derive(Debug)]
+pub(crate) struct AllocatorReliefGate {
+    cooldown: Duration,
+    bulk_delete_threshold: usize,
+    last_relief: Option<Instant>,
+}
+
+impl AllocatorReliefGate {
+    pub(crate) const fn new(cooldown: Duration, bulk_delete_threshold: usize) -> Self {
+        Self {
+            cooldown,
+            bulk_delete_threshold,
+            last_relief: None,
+        }
+    }
+
+    pub(crate) fn should_relieve_after_unmount(
+        &mut self,
+        deleted_nodes: usize,
+        now: Instant,
+    ) -> bool {
+        if deleted_nodes < self.bulk_delete_threshold {
+            return false;
+        }
+        self.should_relieve_at(now)
+    }
+
+    pub(crate) fn should_relieve_at(&mut self, now: Instant) -> bool {
+        if let Some(last) = self.last_relief {
+            if now.saturating_duration_since(last) < self.cooldown {
+                return false;
+            }
+        }
+        self.last_relief = Some(now);
+        true
+    }
+
+    pub(crate) fn record_relief(&mut self, now: Instant) {
+        self.last_relief = Some(now);
+    }
+}
+
+static MALLOC_RELIEF_GATE: Mutex<AllocatorReliefGate> = Mutex::new(AllocatorReliefGate::new(
+    MALLOC_RELIEF_COOLDOWN,
+    BULK_UNMOUNT_DELETE_THRESHOLD,
+));
+
+#[cfg(target_os = "macos")]
+fn release_platform_malloc_zones() {
+    extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    // SAFETY: Passing NULL asks libmalloc to relieve pressure across all zones;
+    // goal = 0 requests maximum purge of idle MADV_FREE magazines.
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn release_platform_malloc_zones() {}
+
+/// Relieves platform allocator magazines immediately (used on OS memory
+/// pressure warnings) and updates the rate-limiter cooldown.
+pub(crate) fn relieve_malloc_now() {
+    MALLOC_RELIEF_GATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .record_relief(Instant::now());
+    release_platform_malloc_zones();
+}
+
+/// Schedules rate-limited allocator relief on `executor` when a mount batch
+/// unmounted at least [`BULK_UNMOUNT_DELETE_THRESHOLD`] nodes.
+pub(crate) fn maybe_relieve_malloc_after_unmount(
+    deleted_nodes: usize,
+    executor: &gpui::BackgroundExecutor,
+) -> bool {
+    if deleted_nodes < BULK_UNMOUNT_DELETE_THRESHOLD {
+        return false;
+    }
+    let permitted = MALLOC_RELIEF_GATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .should_relieve_after_unmount(deleted_nodes, Instant::now());
+    if permitted {
+        executor
+            .spawn(async {
+                release_platform_malloc_zones();
+            })
+            .detach();
+    }
+    permitted
+}
+
+/// Schedules rate-limited allocator relief on `executor` after an idle trim,
+/// app background transition, or surface close.
+pub(crate) fn maybe_relieve_malloc_on_idle(executor: &gpui::BackgroundExecutor) -> bool {
+    let permitted = MALLOC_RELIEF_GATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .should_relieve_at(Instant::now());
+    if permitted {
+        executor
+            .spawn(async {
+                release_platform_malloc_zones();
+            })
+            .detach();
+    }
+    permitted
+}
 
 fn on_memory_pressure(host: &Host) {
     crate::text::trim_caches();
     crate::builtins::image::clear_processed_cache();
     crate::image_loader::clear_cache();
+    relieve_malloc_now();
     host.emit_memory_warning();
 }
 
@@ -161,4 +283,40 @@ mod platform {
 /// Starts watching for memory pressure; each warning reaches JS as `memoryWarning`.
 pub fn start(host: Host) {
     platform::start(host);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_unmount_threshold_and_cooldown_gate_allocator_relief() {
+        let mut gate =
+            AllocatorReliefGate::new(MALLOC_RELIEF_COOLDOWN, BULK_UNMOUNT_DELETE_THRESHOLD);
+        let t0 = Instant::now();
+
+        // Below threshold must not trigger and must not consume cooldown.
+        assert!(!gate.should_relieve_after_unmount(0, t0));
+        assert!(!gate.should_relieve_after_unmount(1, t0));
+        assert!(!gate.should_relieve_after_unmount(199, t0));
+
+        // Meeting threshold triggers immediately on first bulk unmount.
+        assert!(gate.should_relieve_after_unmount(200, t0));
+
+        // Subsequent bulk unmounts within cooldown are suppressed.
+        assert!(!gate.should_relieve_after_unmount(500, t0 + Duration::from_secs(14)));
+        assert!(!gate.should_relieve_at(t0 + Duration::from_secs(14)));
+
+        // Once cooldown elapses, bulk unmount triggers again.
+        assert!(gate.should_relieve_after_unmount(200, t0 + Duration::from_secs(15)));
+
+        // Idle/background relief shares the same cooldown.
+        assert!(!gate.should_relieve_at(t0 + Duration::from_secs(29)));
+        assert!(gate.should_relieve_at(t0 + Duration::from_secs(30)));
+
+        // Explicit OS memory pressure resets the cooldown window.
+        gate.record_relief(t0 + Duration::from_secs(35));
+        assert!(!gate.should_relieve_after_unmount(400, t0 + Duration::from_secs(49)));
+        assert!(gate.should_relieve_after_unmount(400, t0 + Duration::from_secs(50)));
+    }
 }

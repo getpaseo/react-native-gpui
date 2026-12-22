@@ -606,7 +606,10 @@ fn finish_close(cx: &mut App, key: u32, entry: WindowEntry, remove_window: bool)
         // stop is the last thing a closing surface sees.
         store.update(cx, |store, _cx| store.unregister_window(surface_id));
         let host = store.read(cx).host.clone();
-        cx.defer(move |_cx| host.stop_surface(surface_id));
+        cx.defer(move |cx| {
+            host.stop_surface(surface_id);
+            let _ = super::memory_pressure::maybe_relieve_malloc_on_idle(cx.background_executor());
+        });
     }
     if remove_window {
         let _ = handle.update(cx, |_root, window, _cx| window.remove_window());

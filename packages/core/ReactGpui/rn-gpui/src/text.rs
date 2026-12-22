@@ -1065,6 +1065,8 @@ fn spawn_idle_trim_task(
             quiet = quiet.saturating_add(sleep);
             if quiet >= IDLE_TRIM_DELAY {
                 service.trim_to_budget(IDLE_TRIM_BUDGET_BYTES);
+                let _ =
+                    crate::desktop::memory_pressure::maybe_relieve_malloc_on_idle(&timer_executor);
                 quiet = Duration::ZERO;
                 last_seen = service.activity_generation.load(Ordering::Acquire);
             }
