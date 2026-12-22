@@ -118,10 +118,10 @@ fn plain(
 fn plain_placeholder(
     uri: &str,
     image_cache: &gpui::Entity<cache::BoundedImageCache>,
-    svg_renderer: gpui::SvgRenderer,
+    renderer: gpui::SvgRenderer,
 ) -> Option<gpui::Img> {
     if let Some(data) = uri.strip_prefix("data:") {
-        data_uri::image_cached(data, svg_renderer).map(gpui::img)
+        data_uri::image_cached(data, renderer).map(gpui::img)
     } else if let Some(path) = crate::image_loader::file_uri_path(uri) {
         Some(gpui::img(path).image_cache(image_cache))
     } else {
@@ -218,10 +218,10 @@ fn paint(
     {
         let mode = resize_mode.map(str::to_owned);
         let placeholder_cache = image_cache.clone();
-        let svg_renderer = cx.svg_renderer();
+        let renderer = cx.svg_renderer();
         image = image.with_loading(move || {
             let fit = fit_for(mode.as_deref());
-            plain_placeholder(&default, &placeholder_cache, svg_renderer.clone())
+            plain_placeholder(&default, &placeholder_cache, renderer.clone())
                 .map(|placeholder| placeholder.size_full().object_fit(fit).into_any_element())
                 .unwrap_or_else(|| gpui::Empty.into_any_element())
         });

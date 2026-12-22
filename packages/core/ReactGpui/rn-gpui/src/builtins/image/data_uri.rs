@@ -194,9 +194,9 @@ fn lock_cache() -> std::sync::MutexGuard<'static, DataImageCache> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn decode_to_render_image(data: &str, svg_renderer: SvgRenderer) -> Option<Arc<RenderImage>> {
+fn decode_to_render_image(data: &str, renderer: SvgRenderer) -> Option<Arc<RenderImage>> {
     let image = crate::node_view::decode_data_image(data)?;
-    image.to_image_data(svg_renderer).ok()
+    image.to_image_data(renderer).ok()
 }
 
 /// Returns the cached `RenderImage` for a `data:` URI payload (the substring
@@ -242,12 +242,12 @@ pub(crate) fn image_for(
 
 /// Decodes or fetches a `data:` URI without a `&mut Window` (for placeholder
 /// loading closures). Any evicted images are queued for the next flush.
-pub(crate) fn image_cached(data: &str, svg_renderer: SvgRenderer) -> Option<Arc<RenderImage>> {
+pub(crate) fn image_cached(data: &str, renderer: SvgRenderer) -> Option<Arc<RenderImage>> {
     let key = DataImageKey::from_data(data);
     if let Some(hit) = lock_cache().get(key) {
         return Some(hit);
     }
-    let decoded = decode_to_render_image(data, svg_renderer)?;
+    let decoded = decode_to_render_image(data, renderer)?;
     let mut guard = lock_cache();
     if let Some(existing) = guard.get(key) {
         return Some(existing);
