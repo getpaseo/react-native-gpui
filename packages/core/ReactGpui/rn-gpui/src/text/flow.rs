@@ -98,8 +98,8 @@ pub(super) struct Shaper<'a> {
 }
 
 impl Shaper<'_> {
-    /// The paragraph laid out at `width`, and whether it was cut short to fit
-    /// `max_lines`. A cut paragraph ends in an ellipsis when `ellipsis` is set.
+    /// The paragraph laid out at `width`, and whether horizontal truncation
+    /// should fill `width`. A cut paragraph ends in an ellipsis when `ellipsis` is set.
     pub(super) fn paragraph(
         &self,
         text: &str,
@@ -109,20 +109,26 @@ impl Shaper<'_> {
         max_lines: usize,
         ellipsis: bool,
     ) -> (Vec<FlowLine>, bool) {
-        let Some(width) = width.filter(|_| max_lines > 0 && !text.is_empty()) else {
+        if max_lines == 0 || text.is_empty() {
             return (self.lines(text, runs, boxes, width), false);
-        };
-        let roomy = self.lines(text, runs, boxes, Some(width + ROUNDING_SLACK));
+        }
+        let roomy = self.lines(text, runs, boxes, width.map(|w| w + ROUNDING_SLACK));
         if row_total(&roomy) <= max_lines {
             return (roomy, false);
         }
-        let mut end = row_end(&self.lines(text, runs, boxes, Some(width)), max_lines);
+        let tight = width.map(|w| self.lines(text, runs, boxes, Some(w)));
+        let reference = tight.as_deref().unwrap_or(&roomy);
+        let has_soft_wrap = reference.iter().any(|line| line.row_count() > 1);
+        let mut end = row_end(reference, max_lines);
+        let mut trimmed_for_width = false;
         loop {
             let (kept_text, kept_runs, kept_boxes) = cut(text, runs, boxes, end, ellipsis);
-            let lines = self.lines(&kept_text, &kept_runs, &kept_boxes, Some(width));
+            let lines = self.lines(&kept_text, &kept_runs, &kept_boxes, width);
             if row_total(&lines) <= max_lines || end == 0 {
-                return (lines, true);
+                let fills_width = width.is_some() && (has_soft_wrap || trimmed_for_width);
+                return (lines, fills_width);
             }
+            trimmed_for_width = true;
             end = text[..end]
                 .char_indices()
                 .next_back()

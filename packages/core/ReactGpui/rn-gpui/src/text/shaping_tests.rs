@@ -410,3 +410,372 @@ fn resize_drag_platform_shaping_benchmark(cx: &mut gpui::TestAppContext) {
         service.shaper_count()
     );
 }
+
+fn row_texts(rows: &[rn_gpui_sys::ffi::LineFlat]) -> Vec<&str> {
+    rows.iter().map(|row| row.text.as_str()).collect()
+}
+
+#[test]
+fn number_of_lines_1_tail_clamps_multiline_shell_command_to_one_row() {
+    let (service, _) = counting_service();
+    let command = "python3 - <<'PY'\nimport re, json\nfrom collections import Counter\n\npath = \"/home/user/...\"";
+    let one_line_ref = service.shape(&paragraph(&[("python3 - <<'PY'", 14.0)], 0, 0), 500.0);
+
+    let wide = paragraph(&[(command, 14.0)], 1, 0);
+    let shaped = service.shape(&wide, 500.0);
+    let rows = measure_lines(&service, &wide, 500.0);
+    assert_eq!(
+        shaped.visual_lines,
+        1,
+        "expected 1 visual line, rows={:?}",
+        row_texts(&rows)
+    );
+    assert_eq!(rows.len(), 1, "expected 1 row, got {:?}", row_texts(&rows));
+    assert_eq!(rows[0].text, "python3 - <<'PY'…");
+    assert!(
+        (shaped.height - one_line_ref.height).abs() < 0.01,
+        "expected 1-line height {}, got {}",
+        one_line_ref.height,
+        shaped.height
+    );
+
+    // Narrow width: still 1 row, truncated within line 1 with ellipsis, no line 2 content.
+    let narrow_shaped = service.shape(&wide, 90.0);
+    let narrow_rows = measure_lines(&service, &wide, 90.0);
+    assert_eq!(narrow_shaped.visual_lines, 1);
+    assert_eq!(
+        narrow_rows.len(),
+        1,
+        "narrow rows={:?}",
+        row_texts(&narrow_rows)
+    );
+    assert!(
+        narrow_rows[0].text.ends_with('…'),
+        "narrow={:?}",
+        narrow_rows[0].text
+    );
+    assert!(
+        !narrow_rows[0].text.contains("import"),
+        "leaked line 2: {:?}",
+        narrow_rows[0].text
+    );
+    assert!((narrow_shaped.height - one_line_ref.height).abs() < 0.01);
+}
+
+#[test]
+fn number_of_lines_1_tail_clamps_short_multiline_below_wrap_width() {
+    let (service, _) = counting_service();
+    let one_line = service.shape(&paragraph(&[("a", 14.0)], 0, 0), 300.0);
+    let p = paragraph(&[("a\nb", 14.0)], 1, 0);
+    let shaped = service.shape(&p, 300.0);
+    let rows = measure_lines(&service, &p, 300.0);
+    assert_eq!(shaped.visual_lines, 1, "rows={:?}", row_texts(&rows));
+    assert_eq!(rows.len(), 1, "rows={:?}", row_texts(&rows));
+    assert_eq!(rows[0].text, "a…");
+    assert!((shaped.height - one_line.height).abs() < 0.01);
+    assert!(
+        shaped.width < 100.0,
+        "short multiline clamp should not inflate width: {}",
+        shaped.width
+    );
+}
+
+#[test]
+fn number_of_lines_1_clip_clamps_multiline_without_ellipsis() {
+    let (service, _) = counting_service();
+    let one_line = service.shape(&paragraph(&[("a", 14.0)], 0, 0), 300.0);
+    let p = paragraph(&[("a\nb\nc", 14.0)], 1, 3);
+    let shaped = service.shape(&p, 300.0);
+    let rows = measure_lines(&service, &p, 300.0);
+    assert_eq!(shaped.visual_lines, 1, "rows={:?}", row_texts(&rows));
+    assert_eq!(rows.len(), 1, "rows={:?}", row_texts(&rows));
+    assert_eq!(rows[0].text, "a");
+    assert!(!rows[0].text.contains('…'));
+    assert!((shaped.height - one_line.height).abs() < 0.01);
+}
+
+#[test]
+fn number_of_lines_2_tail_clamps_three_lines_and_trailing_newline() {
+    let (service, _) = counting_service();
+    let two_line = service.shape(&paragraph(&[("a\nb", 14.0)], 0, 0), 300.0);
+
+    for input in ["a\nb\nc", "a\nb\n"] {
+        let p = paragraph(&[(input, 14.0)], 2, 0);
+        let shaped = service.shape(&p, 300.0);
+        let rows = measure_lines(&service, &p, 300.0);
+        assert_eq!(
+            shaped.visual_lines,
+            2,
+            "input={input:?} rows={:?}",
+            row_texts(&rows)
+        );
+        assert_eq!(rows.len(), 2, "input={input:?} rows={:?}", row_texts(&rows));
+        assert_eq!(rows[0].text, "a", "input={input:?}");
+        assert_eq!(rows[1].text, "b…", "input={input:?}");
+        assert!(
+            (shaped.height - two_line.height).abs() < 0.01,
+            "input={input:?} expected height {}, got {}",
+            two_line.height,
+            shaped.height
+        );
+    }
+
+    // Trailing newline with max_lines = 1.
+    let p1 = paragraph(&[("a\nb\n", 14.0)], 1, 0);
+    let rows1 = measure_lines(&service, &p1, 300.0);
+    assert_eq!(rows1.len(), 1, "rows1={:?}", row_texts(&rows1));
+    assert_eq!(rows1[0].text, "a…");
+}
+
+#[test]
+fn head_and_middle_ellipsize_clamp_multiline_without_surviving_newlines() {
+    let (service, _) = counting_service();
+    let one_line = service.shape(&paragraph(&[("a", 14.0)], 0, 0), 300.0);
+
+    for ellipsize in [1u8, 2u8] {
+        for (input, width) in [
+            ("a\nb\nc", 300.0),
+            (
+                "very_long_first_line_that_overflows_width\nsecond_line\nthird_line",
+                110.0,
+            ),
+            ("a\nb\n", 300.0),
+        ] {
+            let p = paragraph(&[(input, 14.0)], 1, ellipsize);
+            let shaped = service.shape(&p, width);
+            let rows = measure_lines(&service, &p, width);
+            assert_eq!(
+                shaped.visual_lines,
+                1,
+                "ellipsize={ellipsize} input={input:?} width={width} rows={:?}",
+                row_texts(&rows)
+            );
+            assert_eq!(
+                rows.len(),
+                1,
+                "ellipsize={ellipsize} input={input:?} width={width} rows={:?}",
+                row_texts(&rows)
+            );
+            assert!(
+                !rows[0].text.contains('\n'),
+                "newline survived in {:?}",
+                rows[0].text
+            );
+            assert!(
+                rows[0].text.contains('…'),
+                "expected ellipsis for ellipsize={ellipsize} input={input:?}, got {:?}",
+                rows[0].text
+            );
+            assert!(
+                !rows[0].text.contains("second_line"),
+                "leaked line 2 for ellipsize={ellipsize}: {:?}",
+                rows[0].text
+            );
+            assert!((shaped.height - one_line.height).abs() < 0.01);
+        }
+
+        // max_lines = 2 with 4 lines must produce at most 2 rows and never leak line 3.
+        let p2 = paragraph(
+            &[(
+                "line1\nline2_long_enough_to_truncate_here\nline3\nline4",
+                14.0,
+            )],
+            2,
+            ellipsize,
+        );
+        let rows2 = measure_lines(&service, &p2, 110.0);
+        assert_eq!(
+            rows2.len(),
+            2,
+            "ellipsize={ellipsize} rows2={:?}",
+            row_texts(&rows2)
+        );
+        assert_eq!(rows2[0].text, "line1");
+        assert!(
+            rows2[1].text.contains('…'),
+            "ellipsize={ellipsize} row1={:?}",
+            rows2[1].text
+        );
+        assert!(
+            !rows2[1].text.contains("line3"),
+            "leaked line3: {:?}",
+            rows2[1].text
+        );
+    }
+}
+
+#[test]
+fn unconstrained_width_clamps_multiline_in_uniform_and_mixed_flow() {
+    let (service, _) = counting_service();
+
+    // Uniform font size (wrapped_lines path)
+    let uniform_one = service.shape(&paragraph(&[("a", 14.0)], 0, 0), f32::MAX);
+    let uniform = paragraph(&[("a\nb\nc", 14.0)], 1, 0);
+    let uniform_shaped = service.shape(&uniform, f32::MAX);
+    let uniform_rows = measure_lines(&service, &uniform, f32::MAX);
+    assert_eq!(
+        uniform_shaped.visual_lines,
+        1,
+        "uniform_rows={:?}",
+        row_texts(&uniform_rows)
+    );
+    assert_eq!(
+        uniform_rows.len(),
+        1,
+        "uniform_rows={:?}",
+        row_texts(&uniform_rows)
+    );
+    assert_eq!(uniform_rows[0].text, "a…");
+    assert!((uniform_shaped.height - uniform_one.height).abs() < 0.01);
+    assert!(
+        uniform_shaped.width.is_finite() && uniform_shaped.width < 1_000.0,
+        "unconstrained clamp must return finite measured width, got {}",
+        uniform_shaped.width
+    );
+
+    // Mixed font sizes (flow.rs path)
+    let mixed_one = service.shape(&paragraph(&[("a", 16.0), ("x", 12.0)], 0, 0), f32::MAX);
+    let mixed = paragraph(&[("a", 16.0), ("\nb\nc", 12.0)], 1, 0);
+    let mixed_shaped = service.shape(&mixed, f32::MAX);
+    let mixed_rows = measure_lines(&service, &mixed, f32::MAX);
+    assert_eq!(
+        mixed_shaped.visual_lines,
+        1,
+        "mixed_rows={:?}",
+        row_texts(&mixed_rows)
+    );
+    assert_eq!(
+        mixed_rows.len(),
+        1,
+        "mixed_rows={:?}",
+        row_texts(&mixed_rows)
+    );
+    assert_eq!(mixed_rows[0].text, "a…");
+    assert!((mixed_shaped.height - mixed_one.height).abs() < 0.01);
+    assert!(
+        mixed_shaped.width.is_finite() && mixed_shaped.width < 1_000.0,
+        "unconstrained mixed clamp must return finite measured width, got {}",
+        mixed_shaped.width
+    );
+}
+
+#[test]
+fn multi_run_styling_stays_aligned_when_clamping_across_newlines() {
+    let (service, _) = counting_service();
+    let multi = ParagraphFlat {
+        fragments: vec![
+            TextFragmentFlat {
+                text: "hel".to_string(),
+                font_size: 14.0,
+                font_weight: 700,
+                color: 0xFFFF_0000,
+                ..Default::default()
+            },
+            TextFragmentFlat {
+                text: "lo\nwor".to_string(),
+                font_size: 14.0,
+                font_weight: 400,
+                color: 0xFF00_FF00,
+                underline: true,
+                ..Default::default()
+            },
+            TextFragmentFlat {
+                text: "ld\nend".to_string(),
+                font_size: 14.0,
+                font_weight: 400,
+                color: 0xFF00_00FF,
+                ..Default::default()
+            },
+        ],
+        max_lines: 1,
+        ellipsize: 0,
+        ..Default::default()
+    };
+
+    let shaped = service.shape(&multi, 300.0);
+    let rows = measure_lines(&service, &multi, 300.0);
+    assert_eq!(shaped.visual_lines, 1, "rows={:?}", row_texts(&rows));
+    assert_eq!(rows.len(), 1, "rows={:?}", row_texts(&rows));
+    assert_eq!(rows[0].text, "hello…");
+
+    // Check decoration/run alignment directly on the shaped WrappedLine.
+    let super::line::ParagraphLine::Wrapped(ref wrapped) = shaped.lines[0] else {
+        panic!("expected uniform-size WrappedLine");
+    };
+    assert_eq!(wrapped.line.text.as_ref(), "hello…");
+    assert_eq!(wrapped.decoration_runs, 2);
+    assert_eq!(wrapped.line.len(), "hello…".len());
+
+    // Also test clamping when a narrow width cuts inside the first run.
+    let narrow_rows = measure_lines(&service, &multi, 30.0);
+    assert_eq!(
+        narrow_rows.len(),
+        1,
+        "narrow_rows={:?}",
+        row_texts(&narrow_rows)
+    );
+    assert!(narrow_rows[0].text.ends_with('…'));
+
+    // Also test empty first line with multi-run styling.
+    let empty_first = ParagraphFlat {
+        fragments: vec![TextFragmentFlat {
+            text: "\nsecond".to_string(),
+            font_size: 14.0,
+            font_weight: 400,
+            color: 0xFFFF_0000,
+            ..Default::default()
+        }],
+        max_lines: 1,
+        ellipsize: 0,
+        ..Default::default()
+    };
+    let empty_rows = measure_lines(&service, &empty_first, 300.0);
+    assert_eq!(
+        empty_rows.len(),
+        1,
+        "empty_rows={:?}",
+        row_texts(&empty_rows)
+    );
+    assert_eq!(empty_rows[0].text, "…");
+}
+
+#[test]
+fn line_clamp_never_exceeds_max_lines_across_modes_scripts_and_widths() {
+    let (service, _) = counting_service();
+    let samples = [
+        "python3 - <<'PY'\nimport re, json\nfrom collections import Counter\n\npath = \"/home/user/...\"",
+        "a\nb\nc",
+        "a\nb\n",
+        "\nb\nc",
+        "中文段落需要换行，但不能在标点之前。\nمرحبا بالعالم שלום 😀 é\nthird",
+        "first line\n\nthird line, long enough to wrap across several rows\nlast",
+        "unbrokenunbrokenunbrokenunbroken",
+    ];
+    for text in samples {
+        for max_lines in 1..=3 {
+            for ellipsize in 0..=3 {
+                let p = paragraph(&[(text, 14.0)], max_lines, ellipsize);
+                for width in [8.0, 40.0, 60.0, 120.0, 320.0, f32::MAX] {
+                    let shaped = service.shape(&p, width);
+                    let rows = measure_lines(&service, &p, width);
+                    assert!(
+                        shaped.visual_lines <= max_lines as usize,
+                        "text={text:?} max_lines={max_lines} ellipsize={ellipsize} width={width} visual_lines={} rows={:?}",
+                        shaped.visual_lines,
+                        row_texts(&rows)
+                    );
+                    assert!(
+                        rows.len() <= max_lines as usize,
+                        "text={text:?} max_lines={max_lines} ellipsize={ellipsize} width={width} rows={:?}",
+                        row_texts(&rows)
+                    );
+                    assert!(
+                        shaped.width.is_finite() && shaped.width < f32::MAX,
+                        "non-finite width for text={text:?} width={width}: {}",
+                        shaped.width
+                    );
+                }
+            }
+        }
+    }
+}

@@ -5,12 +5,14 @@
 //! there and keeps the paintable result in a bounded cache for the UI thread.
 
 mod cache;
+mod clamp;
 mod flow;
 mod line;
 #[cfg(test)]
 mod shaping_tests;
 
 use cache::{Lru, ShaperPool};
+use clamp::{clamp_wrapped_lines, total_rows};
 use flow::{is_mixed, RunBox, Shaper};
 use gpui::{
     canvas, font, point, prelude::*, px, App, ContentMask, Font, FontStyle, FontWeight,
@@ -1097,17 +1099,17 @@ impl TextService {
             .iter()
             .map(|fragment| fragment.line_height)
             .find(|height| height.is_finite() && *height > 0.0);
-        let (lines, was_truncated) = {
+        let (lines, fills_width) = {
             let mut pool = self.shapers.lock().unwrap_or_else(PoisonError::into_inner);
             if is_mixed(&boxes) {
-                let (lines, was_truncated) =
+                let (lines, fills_width) =
                     pool.with_unclamped(lookup.unclamped_hash, |window_text| {
                         let shaper = Shaper {
                             window_text,
                             fonts: &self.text_system,
                             inherited_line_height: explicit_line_height,
                         };
-                        let (flow_lines, was_truncated) = shaper.paragraph(
+                        let (flow_lines, fills_width) = shaper.paragraph(
                             &text,
                             &runs,
                             &boxes,
@@ -1118,11 +1120,11 @@ impl TextService {
                         let bytes: usize =
                             flow_lines.iter().map(flow::FlowLine::approx_bytes).sum();
                         let rows: usize = flow_lines.iter().map(flow::FlowLine::row_count).sum();
-                        ((flow_lines, was_truncated), bytes, rows)
+                        ((flow_lines, fills_width), bytes, rows)
                     });
                 (
                     lines.into_iter().map(ParagraphLine::Flow).collect(),
-                    was_truncated,
+                    fills_width,
                 )
             } else {
                 self.wrapped_lines(
@@ -1149,7 +1151,7 @@ impl TextService {
         let visual_lines = lines.iter().map(ParagraphLine::row_count).sum();
         let shaped = Arc::new(ShapedParagraph {
             lines,
-            width: if was_truncated {
+            width: if fills_width && width < f32::MAX {
                 width
             } else {
                 measured_width.min(width)
@@ -1163,7 +1165,7 @@ impl TextService {
     }
 
     /// The paragraph shaped and wrapped by GPUI at the size of its first run, and
-    /// whether it was cut short to fit `max_lines`.
+    /// whether horizontal truncation should fill the available width.
     #[allow(clippy::too_many_arguments)]
     fn wrapped_lines(
         &self,
@@ -1198,57 +1200,44 @@ impl TextService {
         };
 
         let run_decorations = count_decoration_runs(&runs);
-        let limited = wrap_width.filter(|_| max_lines > 0 && !text.is_empty());
-        let (shaped_lines, decoration_runs, was_truncated) = match limited {
-            None => {
-                let lines = pool.with_unclamped(unclamped_hash, |window| {
-                    let lines = shape(window, text, &runs, wrap_width, None);
-                    let (bytes, wraps) = measure_wrapped(&lines, run_decorations);
-                    (lines, bytes, wraps)
-                });
-                (lines, run_decorations, false)
-            }
-            Some(width) => {
-                let roomy = width + ROUNDING_SLACK;
-                let whole = pool.with_unclamped(unclamped_hash, |window| {
-                    let lines = shape(window, text.clone(), &runs, Some(roomy), None);
-                    let (bytes, wraps) = measure_wrapped(&lines, run_decorations);
-                    (lines, bytes, wraps)
-                });
-                let rows: usize = whole
-                    .iter()
-                    .map(|line| line.wrap_boundaries.len() + 1)
-                    .sum();
-                if rows <= max_lines {
-                    (whole, run_decorations, false)
-                } else {
-                    // `clip` shows no ellipsis; the line limit drops what is left over.
-                    let affix = if paragraph.ellipsize == 3 { "" } else { "…" };
-                    let from = match paragraph.ellipsize {
-                        1 => gpui::TruncateFrom::Start,
-                        2 => gpui::TruncateFrom::Middle,
-                        _ => gpui::TruncateFrom::End,
-                    };
-                    let mut wrapper = self
-                        .text_system
-                        .line_wrapper(base_font.clone(), px(font_size));
-                    let (cut, cut_runs) = wrapper.truncate_wrapped_line(
-                        text,
-                        px(width),
-                        max_lines,
-                        affix,
-                        &runs,
-                        from,
-                    );
-                    let cut_decorations = count_decoration_runs(&cut_runs);
-                    let cut_hash = hash_cut(&cut, font_size, &cut_runs);
-                    let lines = pool.with_clamped(max_lines, cut_hash, |window| {
-                        let lines = shape(window, cut, &cut_runs, Some(width), Some(max_lines));
-                        let (bytes, wraps) = measure_wrapped(&lines, cut_decorations);
-                        (lines, bytes, wraps)
-                    });
-                    (lines, cut_decorations, true)
+        let (shaped_lines, decoration_runs, fills_width) = if max_lines == 0 || text.is_empty() {
+            let lines = pool.with_unclamped(unclamped_hash, |window| {
+                let lines = shape(window, text, &runs, wrap_width, None);
+                let (bytes, wraps) = measure_wrapped(&lines, run_decorations);
+                (lines.into_vec(), bytes, wraps)
+            });
+            (lines, run_decorations, false)
+        } else {
+            let roomy = wrap_width.map(|w| w + ROUNDING_SLACK);
+            let (whole, needs_clamp, tight_whole) = pool.with_unclamped(unclamped_hash, |window| {
+                let whole = shape(window, text.clone(), &runs, roomy, None);
+                let (bytes, wraps) = measure_wrapped(&whole, run_decorations);
+                if total_rows(&whole) <= max_lines {
+                    return ((whole.into_vec(), false, None), bytes, wraps);
                 }
+                let tight = if max_lines > 1 && wrap_width.is_some() {
+                    Some(shape(window, text.clone(), &runs, wrap_width, None).into_vec())
+                } else {
+                    None
+                };
+                ((whole.into_vec(), true, tight), bytes, wraps)
+            });
+            if !needs_clamp {
+                (whole, run_decorations, false)
+            } else {
+                let reference = tight_whole.as_deref().unwrap_or(&whole);
+                let clamped = clamp_wrapped_lines(
+                    &self.text_system,
+                    pool,
+                    &text,
+                    &runs,
+                    reference,
+                    wrap_width,
+                    max_lines,
+                    paragraph.ellipsize,
+                    font_size,
+                );
+                (clamped.lines, clamped.decoration_runs, clamped.fills_width)
             }
         };
 
@@ -1276,7 +1265,7 @@ impl TextService {
                 })
             })
             .collect();
-        (lines, was_truncated)
+        (lines, fills_width)
     }
 }
 
