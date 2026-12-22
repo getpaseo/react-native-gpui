@@ -1971,19 +1971,8 @@ pub fn run_with(mut config: DesktopAppConfig) {
         }
         let keyboard_host = store.read(cx).host.clone();
         let keyboard_hook = frame_hook.clone();
-        let navigation_keyboard_subscription = cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle().window_id() != window_id {
-                return;
-            }
-            if let Some(event_name) =
-                crate::builtins::textinput::input::desktop_navigation_event(&event.keystroke)
-            {
-                keyboard_host.emit_device_event(event_name);
-                keyboard_hook.arm(window);
-                log::info!("[navigation] emitted {event_name} from keyboard");
-                cx.stop_propagation();
-            }
-        });
+        let navigation_keyboard_subscription =
+            intercept_navigation_keys(cx, window_id, keyboard_host, keyboard_hook);
 
         crate::desktop::perf_monitor::attach(cx, &root, 1);
         // The menu bar is prepared inside a window update (it needs the window
@@ -2997,6 +2986,31 @@ fn run_as_accessory_app() {
         let app: cocoa::base::id = msg_send![class!(NSApplication), sharedApplication];
         let _: bool = msg_send![app, setActivationPolicy: ACCESSORY];
     }
+}
+
+/// Turns the desktop back and forward keys of `window_id` into the device
+/// events JS listens to.
+pub(crate) fn intercept_navigation_keys(
+    cx: &mut gpui::App,
+    window_id: gpui::WindowId,
+    host: crate::host::Host,
+    frame_hook: crate::frame::FrameHook,
+) -> gpui::Subscription {
+    cx.intercept_keystrokes(move |event, window, cx| {
+        if window.window_handle().window_id() != window_id
+            || crate::extensions::interactive::claims(window, &event.keystroke, cx)
+        {
+            return;
+        }
+        if let Some(event_name) =
+            crate::builtins::textinput::input::desktop_navigation_event(&event.keystroke)
+        {
+            host.emit_device_event(event_name);
+            frame_hook.arm(window);
+            log::info!("[navigation] emitted {event_name} from keyboard");
+            cx.stop_propagation();
+        }
+    })
 }
 
 #[cfg(test)]

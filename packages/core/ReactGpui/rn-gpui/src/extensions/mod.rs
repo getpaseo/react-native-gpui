@@ -1,4 +1,7 @@
 pub mod input;
+pub mod interactive;
+
+pub use interactive::InteractiveComponent;
 
 use gpui::{AnyElement, App, Window};
 use rn_gpui_sys::ffi::{MountBatch, RectF};
@@ -713,6 +716,17 @@ pub trait ComponentRenderer: Send + Sync + 'static {
     /// a native control does.
     fn focusable_by_default(&self) -> bool {
         false
+    }
+
+    /// Keyboard and text input on the node's own focus handle. Called once, when
+    /// the node mounts; the node keeps the value until it unmounts. It does not
+    /// apply while `render` replaces the node's element: draw with `content`.
+    fn interactive(
+        &self,
+        _node: &ComponentNode,
+        _cx: &mut App,
+    ) -> Option<std::rc::Rc<dyn InteractiveComponent>> {
+        None
     }
 
     /// Whether this component owns a left press: its hooks run before the ones

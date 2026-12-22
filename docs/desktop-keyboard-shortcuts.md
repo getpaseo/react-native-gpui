@@ -40,7 +40,7 @@ The options `useShortcut` takes, such as `when`, `allowInTextInput`, `repeat` an
 
 The order in which a key press is handled is:
 
-1. The text input's own editing keys, unless the shortcut sets `allowInTextInput`.
+1. The text input's own editing keys, unless the shortcut sets `allowInTextInput`. A [native component that takes text](fabric-native-components#keyboard-and-text-input) counts as a text input, and the keys it claims reach it before any shortcut.
 2. The innermost `ShortcutScope`, then the scopes around it.
 3. Shortcuts with no scope, which belong to the window.
 4. Menu accelerators.

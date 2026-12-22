@@ -29,6 +29,8 @@ pub struct Host {
     dispatched_wheels: Arc<Mutex<Vec<(i32, u64, serde_json::Value)>>>,
     #[cfg(test)]
     frames: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    device_events: Arc<Mutex<Vec<String>>>,
 }
 
 impl Host {
@@ -74,6 +76,7 @@ impl Host {
             dispatched_events: Arc::new(Mutex::new(Vec::new())),
             dispatched_wheels: Arc::new(Mutex::new(Vec::new())),
             frames: Arc::default(),
+            device_events: Arc::default(),
         }
     }
 
@@ -86,6 +89,11 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn take_dispatched_events(&self) -> Vec<(i32, String, serde_json::Value)> {
         std::mem::take(&mut self.dispatched_events.lock().unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_device_events(&self) -> Vec<String> {
+        std::mem::take(&mut self.device_events.lock().unwrap())
     }
 
     #[cfg(test)]
@@ -343,7 +351,10 @@ impl Host {
 
     pub fn emit_device_event(&self, event_name: &str) {
         #[cfg(test)]
-        let _ = (self, event_name);
+        self.device_events
+            .lock()
+            .unwrap()
+            .push(event_name.to_string());
         #[cfg(not(test))]
         self.lock().emit_device_event(event_name)
     }

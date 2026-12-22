@@ -69,6 +69,11 @@ pub(crate) enum HostReport {
         bottom: f32,
         left: f32,
     },
+    /// Keyboard and text input on the node's own focus handle.
+    Interactive {
+        tag: i32,
+        component: Rc<dyn crate::extensions::InteractiveComponent>,
+    },
     /// A typed event for the node's JS emitter. The closure owns the payload and
     /// calls the generated shim, so nothing is built as JSON on the way.
     Event { tag: i32, send: Box<dyn FnOnce()> },
@@ -97,6 +102,9 @@ impl std::fmt::Debug for HostReport {
                 .field("bottom", bottom)
                 .field("left", left)
                 .finish(),
+            Self::Interactive { tag, .. } => {
+                f.debug_struct("Interactive").field("tag", tag).finish()
+            }
             Self::Event { tag, .. } => f.debug_struct("Event").field("tag", tag).finish(),
         }
     }
@@ -592,6 +600,15 @@ impl HostContext {
         self.pending_insets = Some(insets);
     }
 
+    /// Gives this node keyboard and text input on its own focus handle, and
+    /// makes it focusable. Call it from `create`.
+    pub fn set_interactive(&mut self, component: Rc<dyn crate::extensions::InteractiveComponent>) {
+        self.queue.push(HostReport::Interactive {
+            tag: self.tag,
+            component,
+        });
+    }
+
     /// The insets last reported, if this call reported any.
     pub fn insets(&self) -> Option<EdgeInsets> {
         self.pending_insets
@@ -660,6 +677,7 @@ impl TestReports {
                     bottom,
                     left,
                 }),
+                HostReport::Interactive { .. } => {}
                 HostReport::Event { send, .. } => {
                     drained.events += 1;
                     send();

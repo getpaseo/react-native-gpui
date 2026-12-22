@@ -96,12 +96,24 @@ pub fn install(cx: &mut App, app_name: &str, dev_menu: bool) {
     let model = default_menu(app_name);
     let _ = apply(cx, model, false);
     cx.on_action(|action: &MenuAccelerator, cx: &mut App| {
+        if crate::extensions::interactive::claimed_press(cx) {
+            cx.propagate();
+            return;
+        }
         trigger_item(cx, &action.id);
     });
     cx.on_action(|action: &MenuEditAction, cx: &mut App| {
+        if crate::extensions::interactive::claimed_press(cx) {
+            cx.propagate();
+            return;
+        }
         perform_edit(cx, &action.kind, None);
     });
     cx.on_action(|action: &MenuHostAction, cx: &mut App| {
+        if crate::extensions::interactive::claimed_press(cx) {
+            cx.propagate();
+            return;
+        }
         perform_host_action(cx, &action.kind, None);
     });
     // The keymap binding is what makes macOS draw the shortcut in the NSMenu and
@@ -109,6 +121,9 @@ pub fn install(cx: &mut App, app_name: &str, dev_menu: bool) {
     // because a window with no focused element has no dispatch path for the
     // keymap to resolve, and a global shortcut must work in that state too.
     let interceptor = cx.intercept_keystrokes(|event, window, cx| {
+        if crate::extensions::interactive::claims(window, &event.keystroke, cx) {
+            return;
+        }
         // Yield to a shortcut. The keymap resolves a keystroke from the focused
         // element's context, and a shortcut in a scope outranks the app-wide
         // menu accelerator — but an interceptor runs *before* the keymap is
@@ -1442,6 +1457,11 @@ pub(crate) fn perform_edit(cx: &mut App, kind: &str, handle: Option<gpui::AnyWin
         else {
             return;
         };
+        if crate::extensions::input::EditCommand::from_kind(&kind).is_some_and(|command| {
+            crate::extensions::interactive::edit_focused(command, window, cx)
+        }) {
+            return;
+        }
         let Some((tag, boundary)) = focused_text_input(cx, window) else {
             // Whatever holds the text selection takes the command when no input
             // is focused.

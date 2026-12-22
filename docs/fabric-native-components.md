@@ -172,6 +172,53 @@ fn flash(&mut self, times: i32, cx: &mut BadgeContext) {
 
 Register the component in `rn_gpui_register`, as in the example. A component that is declared in `hostComponents` but never registered, or registered but not declared, is reported when the app starts.
 
+### Keyboard and text input
+
+A component that draws its own editor, terminal or canvas can take input on its node's own focus handle. Implement `InteractiveComponent` and hand it over in `create`:
+
+```rust
+use std::rc::Rc;
+
+use gpui::{App, KeyDownEvent, Keystroke, Window};
+use react_native_gpui::extensions::{input::EditCommand, InteractiveComponent};
+
+struct Editor;
+
+impl InteractiveComponent for Editor {
+    fn claims_keystroke(&self, keystroke: &Keystroke, _cx: &App) -> bool {
+        let modifiers = keystroke.modifiers;
+        // Windows reports AltGr as Control+Alt, with the character it types.
+        let alt_gr = modifiers.control && modifiers.alt && keystroke.key_char.is_some();
+        (modifiers.control && !alt_gr) || keystroke.key == "tab"
+    }
+
+    fn takes_text(&self, _cx: &App) -> bool {
+        true
+    }
+
+    fn on_key_down(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+        // GPUI's event, with `keystroke` and `is_held`.
+    }
+
+    fn on_edit_command(&self, command: EditCommand, window: &mut Window, cx: &mut App) -> bool {
+        matches!(command, EditCommand::Copy | EditCommand::Paste)
+    }
+}
+
+// In `BadgeSpec::create`:
+cx.host_mut().set_interactive(Rc::new(Editor));
+```
+
+The node becomes focusable, and keeps `onFocus`, `onBlur`, `onKeyDown` and `onKeyUp` like any focusable view.
+
+- A claimed key reaches `on_key_down` and nothing else: no menu accelerator, [keyboard shortcut](desktop-keyboard-shortcuts), back or forward navigation or `onKeyDown`, and it types no text. Leave the app's own shortcuts unclaimed. A shortcut made of several key presses that starts with a claimed key still takes precedence.
+- `is_held` is not reliable for every key. On macOS, a key the input method hands back as a command, such as an arrow, Backspace or Escape, can arrive with `is_held` false.
+- `on_key_up` runs for every release. Return `true` to keep it from `onKeyUp`.
+- `on_edit_command` receives Undo, Redo, Cut, Copy, Paste and Select All from the Edit menu and its accelerators, with or without a text selection. Return `false` for a command the component does not handle.
+- For typed and composed text, call `window.handle_input` from `handle_input`, which runs on every paint of the node, and return `true` from `takes_text`. The node then counts as a text input: a [keyboard shortcut](desktop-keyboard-shortcuts) fires while it has focus only if it sets `allowInTextInput`, and Space and Enter are typed instead of pressing an `accessible` view.
+
+A `ComponentRenderer` returns the same trait from `interactive`. A component in a [native tree](#native-trees) has no node of its own and cannot use it.
+
 ### Hooks for a module that needs the whole window
 
 A module that links a UI library whose views expect a particular window root (for overlays, say) registers two opt-in hooks from `rn_gpui_register`. An app that links no such module sees no change.
