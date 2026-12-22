@@ -86,6 +86,189 @@ fn dock_menu(_command: &str, _params: &Value) -> Value {
     json!({"error": "the Dock menu is only available on macOS"})
 }
 
+fn write_clipboard_files(
+    paths: Vec<std::path::PathBuf>,
+    text: Option<String>,
+    cx: &mut App,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let headless = std::env::var("RN_GPUI_TEST_HEADLESS").as_deref() == Ok("1");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let headless = true;
+
+    if headless {
+        let mut entries = vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+            paths.into(),
+        ))];
+        if let Some(text) = text {
+            entries.push(gpui::ClipboardEntry::String(gpui::ClipboardString::new(
+                text,
+            )));
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem { entries });
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        write_macos_pasteboard_files(&paths, text.as_deref())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        write_windows_clipboard_files(&paths, text.as_deref())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        unreachable!()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_pasteboard_files(
+    paths: &[std::path::PathBuf],
+    text: Option<&str>,
+) -> Result<(), String> {
+    use cocoa::base::{id, nil};
+    use cocoa::foundation::{NSArray, NSAutoreleasePool, NSString};
+    use objc::runtime::{BOOL, NO};
+    use objc::{class, msg_send, sel, sel_impl};
+
+    // SAFETY: NSPasteboard is messaged on the main thread from the test driver;
+    // every allocated Foundation object is autoreleased within this local pool.
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let pb: id = msg_send![class!(NSPasteboard), generalPasteboard];
+        if pb == nil {
+            let _: () = msg_send![pool, drain];
+            return Err("generalPasteboard returned nil".to_string());
+        }
+        let filenames_type = NSString::alloc(nil).init_str("NSFilenamesPboardType");
+        let _: id = msg_send![filenames_type, autorelease];
+        let mut type_items = vec![filenames_type];
+        let string_type = if text.is_some() {
+            let ty = NSString::alloc(nil).init_str("public.utf8-plain-text");
+            let _: id = msg_send![ty, autorelease];
+            type_items.push(ty);
+            Some(ty)
+        } else {
+            None
+        };
+        let types_array = NSArray::arrayWithObjects(nil, &type_items);
+        let _: isize = msg_send![pb, declareTypes: types_array owner: nil];
+
+        let mut ns_paths = Vec::with_capacity(paths.len());
+        for path in paths {
+            let s = NSString::alloc(nil).init_str(&path.to_string_lossy());
+            let _: id = msg_send![s, autorelease];
+            ns_paths.push(s);
+        }
+        let paths_array = NSArray::arrayWithObjects(nil, &ns_paths);
+        let wrote_files: BOOL = msg_send![pb, setPropertyList: paths_array forType: filenames_type];
+        let mut error = if wrote_files == NO {
+            Some("NSPasteboard setPropertyList:forType: failed".to_string())
+        } else {
+            None
+        };
+
+        if error.is_none() {
+            if let (Some(text), Some(string_type)) = (text, string_type) {
+                let ns_text = NSString::alloc(nil).init_str(text);
+                let _: id = msg_send![ns_text, autorelease];
+                let wrote_text: BOOL = msg_send![pb, setString: ns_text forType: string_type];
+                if wrote_text == NO {
+                    error = Some("NSPasteboard setString:forType: failed".to_string());
+                }
+            }
+        }
+
+        let _: () = msg_send![pool, drain];
+        if let Some(err) = error {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn write_windows_clipboard_files(
+    paths: &[std::path::PathBuf],
+    text: Option<&str>,
+) -> Result<(), String> {
+    use windows::core::Owned;
+    use windows::Win32::Foundation::{HANDLE, POINT};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+    use windows::Win32::UI::Shell::DROPFILES;
+
+    unsafe fn set_bytes(bytes: &[u8], format: u32) -> Result<(), String> {
+        let global = Owned::new(
+            GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+                .map_err(|error| format!("GlobalAlloc failed: {error}"))?,
+        );
+        let ptr = GlobalLock(*global);
+        if ptr.is_null() {
+            return Err("GlobalLock returned null".to_string());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+        let _ = GlobalUnlock(*global);
+        SetClipboardData(format, Some(HANDLE(global.0)))
+            .map_err(|error| format!("SetClipboardData failed: {error}"))?;
+        // SetClipboardData transfers ownership of the HGLOBAL to the OS.
+        std::mem::forget(global);
+        Ok(())
+    }
+
+    let header = DROPFILES {
+        pFiles: std::mem::size_of::<DROPFILES>() as u32,
+        pt: POINT { x: 0, y: 0 },
+        fNC: false.into(),
+        fWide: true.into(),
+    };
+    let mut wide_paths: Vec<u16> = Vec::new();
+    for path in paths {
+        wide_paths.extend(path.to_string_lossy().encode_utf16());
+        wide_paths.push(0);
+    }
+    wide_paths.push(0);
+    let mut drop_bytes =
+        Vec::with_capacity(std::mem::size_of::<DROPFILES>() + wide_paths.len() * 2);
+    // SAFETY: DROPFILES is a plain repr(C) struct of integers.
+    let header_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&header as *const DROPFILES).cast::<u8>(),
+            std::mem::size_of::<DROPFILES>(),
+        )
+    };
+    drop_bytes.extend_from_slice(header_bytes);
+    for unit in wide_paths {
+        drop_bytes.extend_from_slice(&unit.to_ne_bytes());
+    }
+
+    // SAFETY: Win32 clipboard functions are called on the main thread and paired
+    // with CloseClipboard before returning.
+    unsafe {
+        OpenClipboard(None).map_err(|error| format!("OpenClipboard failed: {error}"))?;
+        let result = (|| {
+            EmptyClipboard().map_err(|error| format!("EmptyClipboard failed: {error}"))?;
+            set_bytes(&drop_bytes, CF_HDROP.0 as u32)?;
+            if let Some(text) = text {
+                let mut text_bytes = Vec::with_capacity((text.len() + 1) * 2);
+                for unit in text.encode_utf16().chain(std::iter::once(0u16)) {
+                    text_bytes.extend_from_slice(&unit.to_ne_bytes());
+                }
+                set_bytes(&text_bytes, CF_UNICODETEXT.0 as u32)?;
+            }
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
 fn instance_generation() -> u64 {
     // SAFETY: the C++ function takes no arguments and reads an atomic.
     unsafe { rn_gpui_instance_generation() }
@@ -2225,6 +2408,32 @@ async fn serve_commands(
                         })
                     }
                     Err(error) => json!({"set": false, "error": error}),
+                }
+            }
+            "setClipboardFiles" => {
+                let paths = params
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(std::path::PathBuf::from)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let text = params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                if paths.is_empty() {
+                    json!({"set": false, "error": "setClipboardFiles requires a non-empty `paths` array"})
+                } else {
+                    let count = paths.len();
+                    cx.update(|cx| match write_clipboard_files(paths, text, cx) {
+                        Ok(()) => json!({"set": true, "count": count}),
+                        Err(error) => json!({"set": false, "error": error}),
+                    })
                 }
             }
             "contextMenuPresenter" => {

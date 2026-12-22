@@ -61,6 +61,7 @@ std::string textInputPropsJson(
     object["selectTextOnFocus"] = props->traits.selectTextOnFocus;
     object["editable"] = props->editable && !props->readOnly;
     object["secure"] = props->traits.secureTextEntry;
+    object["onPaste"] = props->onPaste;
     object["eventCount"] = props->mostRecentEventCount;
     bool selection_set = props->selection.has_value();
     object["selectionSet"] = selection_set;

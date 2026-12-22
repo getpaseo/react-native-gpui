@@ -1532,6 +1532,7 @@ impl RNNode {
                     submit_behavior: text_input.submit_behavior,
                     max_length: text_input.max_length,
                     context_menu_hidden: text_input.context_menu_hidden,
+                    has_on_paste: text_input.on_paste,
                     secure_text: text_input.secure,
                     ..crate::builtins::textinput::input::TextInputState::EMPTY
                 })

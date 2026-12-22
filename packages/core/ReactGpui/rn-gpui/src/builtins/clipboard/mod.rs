@@ -211,4 +211,125 @@ mod tests {
             "file:///C:/Users/Jane%20Doe/clip.png"
         );
     }
+
+    #[gpui::test]
+    fn has_image_and_get_image_support_external_image_files(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "rn-gpui-clip-ext-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png = encode_rgba_fixture(6, 4, ::image::ImageFormat::Png);
+        let tiff = encode_rgba_fixture(5, 3, ::image::ImageFormat::Tiff);
+        let png_path = dir.join("Screenshot 2026-12-22 at 19.32.24.png");
+        let tiff_path = dir.join("capture.tiff");
+        let txt_path = dir.join("notes.txt");
+        std::fs::write(&png_path, &png).unwrap();
+        std::fs::write(&tiff_path, &tiff).unwrap();
+        std::fs::write(&txt_path, b"plain text file").unwrap();
+
+        cx.update(|app| {
+            // Finder-style PNG external path + companion filename string.
+            app.write_to_clipboard(gpui::ClipboardItem {
+                entries: vec![
+                    gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                        vec![png_path.clone()].into(),
+                    )),
+                    gpui::ClipboardEntry::String(gpui::ClipboardString::new(
+                        "Screenshot 2026-12-22 at 19.32.24".to_string(),
+                    )),
+                ],
+            });
+            assert!(clip_img::has_image(app.read_from_clipboard().as_ref()));
+            let out_png = clip_img::read_clipboard_image(app.read_from_clipboard().as_ref(), None)
+                .unwrap()
+                .expect("expected PNG from external path");
+            assert_eq!(out_png.mime_type, "image/png");
+            assert_eq!(out_png.width, 6.0);
+            assert_eq!(out_png.height, 4.0);
+            let decoded_png = base64::engine::general_purpose::STANDARD
+                .decode(&out_png.data)
+                .unwrap();
+            assert_eq!(decoded_png, png);
+
+            let out_jpeg = clip_img::read_clipboard_image(
+                app.read_from_clipboard().as_ref(),
+                Some(GetImageFormat::Jpeg),
+            )
+            .unwrap()
+            .expect("expected JPEG transcoded from external PNG");
+            assert_eq!(out_jpeg.mime_type, "image/jpeg");
+            assert_eq!(out_jpeg.width, 6.0);
+            assert_eq!(out_jpeg.height, 4.0);
+
+            // Finder-copied TIFF file -> transcoded to PNG.
+            app.write_to_clipboard(gpui::ClipboardItem {
+                entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    vec![tiff_path.clone()].into(),
+                ))],
+            });
+            assert!(clip_img::has_image(app.read_from_clipboard().as_ref()));
+            let from_tiff =
+                clip_img::read_clipboard_image(app.read_from_clipboard().as_ref(), None)
+                    .unwrap()
+                    .expect("expected PNG transcoded from external TIFF");
+            assert_eq!(from_tiff.mime_type, "image/png");
+            assert_eq!(from_tiff.width, 5.0);
+            assert_eq!(from_tiff.height, 3.0);
+
+            // Non-image external file (.txt) -> not an image.
+            app.write_to_clipboard(gpui::ClipboardItem {
+                entries: vec![
+                    gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                        vec![txt_path.clone()].into(),
+                    )),
+                    gpui::ClipboardEntry::String(gpui::ClipboardString::new(
+                        "notes.txt".to_string(),
+                    )),
+                ],
+            });
+            assert!(!clip_img::has_image(app.read_from_clipboard().as_ref()));
+            assert_eq!(
+                clip_img::read_clipboard_image(app.read_from_clipboard().as_ref(), None).unwrap(),
+                None
+            );
+
+            // Directory / non-existent path -> not an image.
+            app.write_to_clipboard(gpui::ClipboardItem {
+                entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    vec![dir.clone(), dir.join("missing.png")].into(),
+                ))],
+            });
+            assert!(!clip_img::has_image(app.read_from_clipboard().as_ref()));
+            assert_eq!(
+                clip_img::read_clipboard_image(app.read_from_clipboard().as_ref(), None).unwrap(),
+                None
+            );
+
+            // Oversized image file exceeding the safety cap -> skipped without OOM.
+            let huge_path = dir.join("huge.png");
+            {
+                let mut huge = std::fs::File::create(&huge_path).unwrap();
+                std::io::Write::write_all(&mut huge, &png).unwrap();
+                huge.set_len(clip_img::MAX_CLIPBOARD_IMAGE_FILE_BYTES + 1)
+                    .unwrap();
+            }
+            app.write_to_clipboard(gpui::ClipboardItem {
+                entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    vec![huge_path].into(),
+                ))],
+            });
+            assert!(!clip_img::has_image(app.read_from_clipboard().as_ref()));
+            assert_eq!(
+                clip_img::read_clipboard_image(app.read_from_clipboard().as_ref(), None).unwrap(),
+                None
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

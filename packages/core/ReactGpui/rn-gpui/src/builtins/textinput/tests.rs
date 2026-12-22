@@ -1617,3 +1617,391 @@ fn read_only_text_input_ignores_text_and_image_paste(cx: &mut TestAppContext) {
         "non-editable TextInput must not emit topPaste"
     );
 }
+
+fn percent_decode_uri_path(uri: &str) -> std::path::PathBuf {
+    let stripped = uri
+        .strip_prefix("file://")
+        .expect("pasted URI must use file:// scheme");
+    #[cfg(target_os = "windows")]
+    let stripped = stripped.strip_prefix('/').unwrap_or(stripped);
+    let bytes = stripped.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    std::path::PathBuf::from(String::from_utf8(out).expect("valid utf-8 decoded path"))
+}
+
+fn make_paste_temp_dir(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "rn-gpui-textinput-ext-{label}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn enable_on_paste(input: &Input, cx: &mut TestAppContext, text: &str) {
+    let event_count = input.event_count(cx);
+    input.commit(
+        cx,
+        serde_json::json!({
+            "text": text,
+            "multiline": true,
+            "onPaste": true,
+            "eventCount": event_count,
+        }),
+    );
+    input.take_events(cx);
+}
+
+#[gpui::test]
+fn finder_external_paths_with_filename_text_emits_top_paste_when_on_paste_is_set(
+    cx: &mut TestAppContext,
+) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "draft",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    enable_on_paste(&input, cx, "draft");
+
+    let dir = make_paste_temp_dir("finder-png");
+    let png = encode_test_image(4, 3, image::ImageFormat::Png);
+    let png_path = dir.join("Screenshot 2026-12-22 at 19.32.24.png");
+    std::fs::write(&png_path, &png).unwrap();
+
+    cx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(vec![png_path.clone()].into())),
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new(
+                "Screenshot 2026-12-22 at 19.32.24".to_string(),
+            )),
+        ],
+    });
+    input.press(cx, "secondary-v");
+
+    assert_eq!(
+        input.text(cx),
+        "draft",
+        "filename text must not be inserted when onPaste handles ExternalPaths"
+    );
+    let events = input.take_events(cx);
+    assert!(
+        !events.iter().any(|(name, _)| name == "topChange"),
+        "ExternalPaths paste must not emit topChange, got {events:?}"
+    );
+    let (_, payload) = events
+        .iter()
+        .find(|(name, _)| name == "topPaste")
+        .expect("expected topPaste event for Finder ExternalPaths clipboard");
+    let files = payload["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 1);
+    let file = &files[0];
+    let uri = file["uri"].as_str().expect("uri string");
+    assert!(
+        uri.starts_with("file://"),
+        "expected file:// URI, got {uri}"
+    );
+    assert!(
+        uri.contains("Screenshot%202026-12-22%20at%2019.32.24.png"),
+        "spaces in URI must be percent-encoded, got {uri}"
+    );
+    assert_eq!(percent_decode_uri_path(uri), png_path);
+    assert_eq!(file["fileName"], "Screenshot 2026-12-22 at 19.32.24.png");
+    assert_eq!(file["type"], "image/png");
+    assert_eq!(file["fileSize"], png.len());
+    assert_eq!(file["width"], 4);
+    assert_eq!(file["height"], 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn finder_external_paths_falls_back_to_filename_text_without_on_paste(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    let dir = make_paste_temp_dir("plain-input");
+    let png = encode_test_image(4, 3, image::ImageFormat::Png);
+    let png_path = dir.join("Screenshot 2026-12-22 at 19.32.24.png");
+    std::fs::write(&png_path, &png).unwrap();
+
+    cx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(vec![png_path.clone()].into())),
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new(
+                "Screenshot 2026-12-22 at 19.32.24".to_string(),
+            )),
+        ],
+    });
+    input.press(cx, "secondary-v");
+
+    assert_eq!(input.text(cx), "Screenshot 2026-12-22 at 19.32.24");
+    let events = input.take_events(cx);
+    assert!(
+        events.iter().any(|(name, _)| name == "topChange"),
+        "plain TextInput without onPaste must insert companion filename text"
+    );
+    assert!(
+        !events.iter().any(|(name, _)| name == "topPaste"),
+        "plain TextInput without onPaste must not emit topPaste"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn finder_external_paths_tiff_transcodes_to_png(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    enable_on_paste(&input, cx, "");
+
+    let dir = make_paste_temp_dir("finder-tiff");
+    let tiff = encode_test_image(5, 2, image::ImageFormat::Tiff);
+    let tiff_path = dir.join("Capture 1.tiff");
+    std::fs::write(&tiff_path, &tiff).unwrap();
+
+    cx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                vec![tiff_path.clone()].into(),
+            )),
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new("Capture 1.tiff".to_string())),
+        ],
+    });
+    input.press(cx, "secondary-v");
+
+    assert_eq!(input.text(cx), "");
+    let events = input.take_events(cx);
+    let (_, payload) = events
+        .iter()
+        .find(|(name, _)| name == "topPaste")
+        .expect("expected topPaste for Finder TIFF file");
+    let file = &payload["files"][0];
+    assert_eq!(file["type"], "image/png");
+    assert_eq!(file["fileName"], "Capture 1.png");
+    assert_eq!(file["width"], 5);
+    assert_eq!(file["height"], 2);
+    let disk_path = percent_decode_uri_path(file["uri"].as_str().unwrap());
+    let disk_bytes = std::fs::read(&disk_path).expect("transcoded PNG must exist on disk");
+    assert_eq!(
+        image::guess_format(&disk_bytes).expect("valid PNG"),
+        image::ImageFormat::Png
+    );
+    let _ = std::fs::remove_file(disk_path);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn finder_external_paths_delivers_multiple_files_and_skips_directories(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    enable_on_paste(&input, cx, "");
+
+    let dir = make_paste_temp_dir("finder-multi");
+    let sub_dir = dir.join("folder");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let png = encode_test_image(3, 2, image::ImageFormat::Png);
+    let png_path = dir.join("one.png");
+    let pdf_path = dir.join("report 2.pdf");
+    let missing_path = dir.join("missing.png");
+    std::fs::write(&png_path, &png).unwrap();
+    std::fs::write(&pdf_path, b"%PDF-1.4\nhello").unwrap();
+
+    cx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                vec![
+                    png_path.clone(),
+                    sub_dir.clone(),
+                    missing_path,
+                    pdf_path.clone(),
+                ]
+                .into(),
+            )),
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new(
+                "one.png\nfolder\nreport 2.pdf".to_string(),
+            )),
+        ],
+    });
+    input.press(cx, "secondary-v");
+
+    assert_eq!(input.text(cx), "");
+    let events = input.take_events(cx);
+    let (_, payload) = events
+        .iter()
+        .find(|(name, _)| name == "topPaste")
+        .expect("expected topPaste for multi-file Finder paste");
+    let files = payload["files"].as_array().expect("files array");
+    assert_eq!(
+        files.len(),
+        2,
+        "directories and missing files must be skipped, got {files:?}"
+    );
+    assert_eq!(files[0]["fileName"], "one.png");
+    assert_eq!(files[0]["type"], "image/png");
+    assert_eq!(files[0]["width"], 3);
+    assert_eq!(files[0]["height"], 2);
+    assert_eq!(files[1]["fileName"], "report 2.pdf");
+    assert_eq!(files[1]["type"], "application/pdf");
+    assert_eq!(files[1]["fileSize"], b"%PDF-1.4\nhello".len());
+    assert!(files[1]["uri"].as_str().unwrap().contains("report%202.pdf"));
+    assert!(files[1].get("width").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn show_text_menu_enables_paste_for_external_paths_only_clipboard(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    let fake = std::rc::Rc::new(crate::desktop::context_menu::FakeContextMenu::new());
+    cx.update(|app| {
+        app.set_global(crate::desktop::context_menu::FakeContextMenuGlobal(
+            fake.clone(),
+        ));
+        app.set_global(crate::desktop::context_menu::ContextMenuPresenterGlobal(
+            fake.clone(),
+        ));
+    });
+
+    let dir = make_paste_temp_dir("menu-ext");
+    let png = encode_test_image(2, 2, image::ImageFormat::Png);
+    let png_path = dir.join("clip.png");
+    std::fs::write(&png_path, &png).unwrap();
+
+    // Empty ExternalPaths -> Paste disabled.
+    cx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+            Vec::new().into(),
+        ))],
+    });
+    cx.update_window(input.window, |_, window, app| {
+        assert!(super::input::show_text_menu(
+            1,
+            point(px(10.0), px(10.0)),
+            window,
+            app
+        ));
+    })
+    .unwrap();
+    let empty_ext_model = cx.update(|app| crate::desktop::context_menu::fake_model(app).unwrap());
+    let paste_for_empty_ext = empty_ext_model["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "paste")
+        .unwrap()["enabled"]
+        .as_bool()
+        .unwrap();
+    assert!(
+        !paste_for_empty_ext,
+        "Paste must be disabled when ExternalPaths is empty"
+    );
+
+    // Regular file ExternalPaths-only -> Paste enabled.
+    cx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+            vec![png_path].into(),
+        ))],
+    });
+    cx.update_window(input.window, |_, window, app| {
+        assert!(super::input::show_text_menu(
+            1,
+            point(px(10.0), px(10.0)),
+            window,
+            app
+        ));
+    })
+    .unwrap();
+    let file_model = cx.update(|app| crate::desktop::context_menu::fake_model(app).unwrap());
+    let paste_for_file = file_model["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "paste")
+        .unwrap()["enabled"]
+        .as_bool()
+        .unwrap();
+    assert!(
+        paste_for_file,
+        "Paste must be enabled when clipboard contains ExternalPaths with a regular file"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn finder_external_paths_directory_only_skips_top_paste_and_falls_back_to_text(
+    cx: &mut TestAppContext,
+) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    enable_on_paste(&input, cx, "");
+
+    let dir = make_paste_temp_dir("finder-dir-only");
+    cx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(vec![dir.clone()].into())),
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new("Desktop".to_string())),
+        ],
+    });
+    input.press(cx, "secondary-v");
+
+    assert_eq!(input.text(cx), "Desktop");
+    let events = input.take_events(cx);
+    assert!(
+        !events.iter().any(|(name, _)| name == "topPaste"),
+        "directory-only ExternalPaths must not emit topPaste"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

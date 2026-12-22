@@ -973,6 +973,23 @@ export class DesktopApp {
     }
   }
 
+  /**
+   * Seeds the clipboard with OS file-manager external paths (and optional
+   * companion text, matching macOS Finder `Cmd+C`).
+   */
+  async setClipboardFiles(
+    input: string[] | { paths: string[]; text?: string },
+  ): Promise<void> {
+    const params = Array.isArray(input) ? { paths: input } : input;
+    const result = await this.request<{ set: boolean; error?: string }>(
+      'setClipboardFiles',
+      params,
+    );
+    if (!result.set) {
+      throw new Error(result.error ?? 'setClipboardFiles failed');
+    }
+  }
+
   async contextMenuPresenter(): Promise<{ presenter: string }> {
     return this.request('contextMenuPresenter');
   }

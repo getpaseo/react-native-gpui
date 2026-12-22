@@ -4,6 +4,7 @@ All notable changes to `@react-native-gpui/testing` are listed here. Each versio
 
 ## Unreleased
 
+- Added `app.setClipboardFiles(input)` helper for seeding OS file-manager external paths (with optional companion text) in native driver tests.
 - Added `app.setClipboardImage(input)` and `app.clipboardImage()` helpers for seeding and inspecting clipboard images in native driver tests.
 - `hostCounters` types the counters `@react-native-gpui/core` added: `animatedPropsApplied`, `inheritedNodesWalked` and `snapshotsCopied`.
 
