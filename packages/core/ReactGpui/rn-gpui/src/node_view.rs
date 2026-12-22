@@ -4099,6 +4099,9 @@ impl DirectScroller {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if !crate::wheel::scroll_layer_contains(self.tag, event.position, window, cx) {
+            return;
+        }
         let now = cx.background_executor().now();
         let allowed = {
             let mut gesture = self.gesture.borrow_mut();

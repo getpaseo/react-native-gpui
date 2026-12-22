@@ -2119,10 +2119,12 @@ impl OverlayHost {
         self.portals.retain(|(existing, _)| *existing != tag);
     }
 
-    pub(crate) fn portal_rank(&self, tag: i32) -> Option<usize> {
-        self.portals
-            .iter()
-            .position(|(existing, _)| *existing == tag)
+    pub(crate) fn overlay_surfaces(&self) -> impl DoubleEndedIterator<Item = i32> + '_ {
+        self.overlays.iter().map(|(surface_id, _)| *surface_id)
+    }
+
+    pub(crate) fn portal_tags(&self) -> impl DoubleEndedIterator<Item = i32> + '_ {
+        self.portals.iter().map(|(tag, _)| *tag)
     }
 }
 

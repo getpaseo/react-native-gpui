@@ -1950,3 +1950,477 @@ fn new_gesture_after_ended_resets_axis_lock(cx: &mut TestAppContext) {
     assert!((outer.y - 12.0).abs() < 0.1, "outer={outer:?}");
     assert!((inner.x - 10.0).abs() < 0.1, "inner={inner:?}");
 }
+
+#[gpui::test]
+fn portal_scrollview_does_not_chain_wheel_to_background_scrollview_at_boundaries(
+    cx: &mut TestAppContext,
+) {
+    crate::builtins::modal::register();
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
+        make_node(2, 1, 0, "ScrollView", [0.0, 0.0, 400.0, 300.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":400,"contentHeight":1200,"horizontal":false,"enabled":true}"#
+                    .into();
+        }),
+        make_node(3, 2, 0, "View", [0.0, 0.0, 400.0, 1200.0], |_| {}),
+        make_node(200, 1, 1, "ModalHostView", [0.0, 0.0, 400.0, 300.0], |op| {
+            op.extension_props_json = r#"{"visible":true}"#.into();
+        }),
+        make_node(201, 200, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
+        make_node(202, 200, 1, "View", [0.0, 0.0, 400.0, 300.0], |op| {
+            op.view.pointer_events = crate::events::POINTER_EVENTS_BOX_NONE;
+        }),
+        make_node(203, 202, 0, "View", [40.0, 40.0, 220.0, 200.0], |_| {}),
+        make_node(204, 203, 0, "View", [0.0, 0.0, 220.0, 40.0], |_| {}),
+        make_node(205, 203, 1, "ScrollView", [0.0, 40.0, 220.0, 160.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":220,"contentHeight":320,"horizontal":false,"enabled":true}"#
+                    .into();
+        }),
+        make_node(206, 205, 0, "View", [0.0, 0.0, 220.0, 320.0], |_| {}),
+    ];
+    let store = mount_sized(cx, 400.0, 300.0, ops);
+
+    // Scroll popover to bottom (max_scroll = 160).
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        140.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-160.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(205, cx))
+            .y
+            - 160.0)
+            .abs()
+            < 0.1
+    );
+    assert_eq!(
+        cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y,
+        0.0
+    );
+
+    // Keep scrolling past bottom boundary (wheel + momentum tail): background must NOT scroll.
+    for _ in 0..3 {
+        dispatch_scroll(
+            cx,
+            &store,
+            100.0,
+            140.0,
+            ScrollDelta::Pixels(point(px(0.0), px(-60.0))),
+            gpui::TouchPhase::Moved,
+            Default::default(),
+        );
+    }
+    draw_frame(cx, &store);
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(205, cx))
+            .y
+            - 160.0)
+            .abs()
+            < 0.1
+    );
+    assert_eq!(
+        cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y,
+        0.0,
+        "scrolling past bottom boundary of portal ScrollView must not scroll background ScrollView"
+    );
+
+    // Scroll over non-scrolling popover header and modal backdrop: background must NOT scroll.
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        55.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-50.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    dispatch_scroll(
+        cx,
+        &store,
+        350.0,
+        250.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-50.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert_eq!(
+        cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y,
+        0.0,
+        "scrolling over portal header or backdrop must not scroll background ScrollView"
+    );
+
+    // Scroll back up past top boundary: background must still stay at 0.0.
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        140.0,
+        ScrollDelta::Pixels(point(px(0.0), px(240.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert_eq!(
+        cx.read_entity(&store, |s, cx| s.node_scroll_offset(205, cx))
+            .y,
+        0.0
+    );
+    assert_eq!(
+        cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y,
+        0.0
+    );
+
+    // Hiding the modal restores normal background scrolling.
+    let mut hide = op(MountKind::Update, 200, -1, "ModalHostView");
+    hide.frame = RectF {
+        x: 0.0,
+        y: 0.0,
+        w: 400.0,
+        h: 300.0,
+    };
+    hide.extension_props_json = r#"{"visible":false}"#.into();
+    apply_ops(cx, &store, vec![hide]);
+    draw_frame(cx, &store);
+
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        140.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-40.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y
+            - 40.0)
+            .abs()
+            < 0.1,
+        "hiding modal must allow background ScrollView to scroll again"
+    );
+}
+
+#[gpui::test]
+fn floating_sibling_overlay_isolates_wheel_from_background_scrollview(cx: &mut TestAppContext) {
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
+        make_node(2, 1, 0, "ScrollView", [0.0, 0.0, 400.0, 300.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":400,"contentHeight":1200,"horizontal":false,"enabled":true}"#
+                    .into();
+        }),
+        make_node(3, 2, 0, "View", [0.0, 0.0, 400.0, 1200.0], |_| {}),
+        // Floating sibling popover card over background ScrollView.
+        make_node(10, 1, 1, "View", [40.0, 40.0, 200.0, 160.0], |_| {}),
+        make_node(11, 10, 0, "ScrollView", [0.0, 0.0, 200.0, 160.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":200,"contentHeight":240,"horizontal":false,"enabled":true}"#
+                    .into();
+        }),
+        make_node(12, 11, 0, "View", [0.0, 0.0, 200.0, 240.0], |_| {}),
+        // Non-overflowing sibling card (like an unscrollable popover).
+        make_node(20, 1, 2, "View", [260.0, 40.0, 120.0, 120.0], |_| {}),
+        make_node(21, 20, 0, "ScrollView", [0.0, 0.0, 120.0, 120.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":120,"contentHeight":120,"horizontal":false,"enabled":true}"#
+                    .into();
+        }),
+        make_node(22, 21, 0, "View", [0.0, 0.0, 120.0, 120.0], |_| {}),
+    ];
+    let store = mount_sized(cx, 400.0, 300.0, ops);
+
+    // Scroll sibling popover to its bottom (max_scroll = 80), then past it.
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-80.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-60.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(11, cx))
+            .y
+            - 80.0)
+            .abs()
+            < 0.1
+    );
+    assert_eq!(
+        cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y,
+        0.0,
+        "floating sibling popover at boundary must not scroll background ScrollView"
+    );
+
+    // Wheel over non-overflowing sibling card must not scroll background ScrollView.
+    dispatch_scroll(
+        cx,
+        &store,
+        300.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-60.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert_eq!(
+        cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y,
+        0.0,
+        "wheel over non-overflowing floating sibling card must not scroll background ScrollView"
+    );
+
+    // Wheel outside both overlays scrolls the background ScrollView.
+    dispatch_scroll(
+        cx,
+        &store,
+        10.0,
+        10.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-45.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y
+            - 45.0)
+            .abs()
+            < 0.1,
+        "wheel outside floating overlays must scroll background ScrollView"
+    );
+}
+
+#[gpui::test]
+fn pointer_events_none_and_box_none_overlays_still_allow_background_scroll(
+    cx: &mut TestAppContext,
+) {
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
+        make_node(2, 1, 0, "ScrollView", [0.0, 0.0, 400.0, 300.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":400,"contentHeight":1200,"horizontal":false,"enabled":true}"#
+                    .into();
+        }),
+        make_node(3, 2, 0, "View", [0.0, 0.0, 400.0, 1200.0], |_| {}),
+        make_node(10, 1, 1, "View", [0.0, 0.0, 400.0, 300.0], |op| {
+            op.view.pointer_events = crate::events::POINTER_EVENTS_BOX_NONE;
+        }),
+        make_node(11, 10, 0, "View", [40.0, 40.0, 120.0, 120.0], |_| {}),
+        make_node(12, 10, 1, "View", [200.0, 0.0, 200.0, 300.0], |op| {
+            op.view.pointer_events = crate::events::POINTER_EVENTS_NONE;
+        }),
+    ];
+    let store = mount_sized(cx, 400.0, 300.0, ops);
+
+    // Interactive card inside box-none overlay blocks background scroll.
+    dispatch_scroll(
+        cx,
+        &store,
+        80.0,
+        80.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-50.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert_eq!(
+        cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y,
+        0.0
+    );
+
+    // Empty box-none region falls through to background ScrollView.
+    dispatch_scroll(
+        cx,
+        &store,
+        10.0,
+        10.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y
+            - 30.0)
+            .abs()
+            < 0.1
+    );
+
+    // pointerEvents="none" shade falls through to background ScrollView.
+    dispatch_scroll(
+        cx,
+        &store,
+        250.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-25.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y
+            - 55.0)
+            .abs()
+            < 0.1
+    );
+}
+
+#[gpui::test]
+fn nested_scrollviews_inside_portal_still_chain_without_escaping_portal(cx: &mut TestAppContext) {
+    crate::builtins::modal::register();
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
+        make_node(2, 1, 0, "ScrollView", [0.0, 0.0, 400.0, 300.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":400,"contentHeight":1200,"horizontal":false,"enabled":true}"#
+                    .into();
+        }),
+        make_node(3, 2, 0, "View", [0.0, 0.0, 400.0, 1200.0], |_| {}),
+        make_node(200, 1, 1, "ModalHostView", [0.0, 0.0, 400.0, 300.0], |op| {
+            op.extension_props_json = r#"{"visible":true}"#.into();
+        }),
+        make_node(
+            201,
+            200,
+            0,
+            "ScrollView",
+            [20.0, 20.0, 300.0, 200.0],
+            |op| {
+                op.extension_props_json =
+                    r#"{"contentWidth":300,"contentHeight":400,"horizontal":false,"enabled":true}"#
+                        .into();
+            },
+        ),
+        make_node(202, 201, 0, "View", [0.0, 0.0, 300.0, 400.0], |_| {}),
+        make_node(203, 202, 0, "ScrollView", [0.0, 0.0, 300.0, 120.0], |op| {
+            op.extension_props_json =
+                r#"{"contentWidth":800,"contentHeight":120,"horizontal":true,"enabled":true}"#
+                    .into();
+        }),
+        make_node(204, 203, 0, "View", [0.0, 0.0, 800.0, 120.0], |_| {}),
+    ];
+    let store = mount_sized(cx, 400.0, 300.0, ops);
+
+    // Vertical scroll over inner horizontal ScrollView chains to outer portal vertical ScrollView
+    // all the way to its bottom (max_scroll = 200), then stops without leaking to background.
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        80.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-200.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        80.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-80.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+
+    assert!(
+        (cx.read_entity(&store, |s, cx| s.node_scroll_offset(201, cx))
+            .y
+            - 200.0)
+            .abs()
+            < 0.1,
+        "vertical wheel over inner horizontal ScrollView must chain to outer portal vertical ScrollView"
+    );
+    assert_eq!(
+        cx.read_entity(&store, |s, cx| s.node_scroll_offset(203, cx))
+            .x,
+        0.0
+    );
+    assert_eq!(
+        cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx))
+            .y,
+        0.0,
+        "portal nested scroll must never escape portal into background ScrollView"
+    );
+}
+
+#[gpui::test]
+fn portal_does_not_block_root_capture_press_reset_after_host_claimed_press(
+    cx: &mut TestAppContext,
+) {
+    crate::builtins::modal::register();
+    let ops = vec![
+        make_node(1, -1, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
+        make_node(200, 1, 0, "ModalHostView", [0.0, 0.0, 400.0, 300.0], |op| {
+            op.extension_props_json = r#"{"visible":true}"#.into();
+        }),
+        make_node(201, 200, 0, "View", [40.0, 40.0, 120.0, 40.0], |_| {}),
+    ];
+    let store = mount_sized(cx, 400.0, 300.0, ops);
+
+    // Simulate a previous press inside a host container leaving PRESS_CLAIMED set.
+    crate::events::claim_press();
+    let window = store.read_with(cx, |s, _| s.window);
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position: point(px(80.0), px(60.0)),
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Left,
+                position: point(px(80.0), px(60.0)),
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let dispatched: Vec<(i32, String)> = cx
+        .read_entity(&store, |s, _| s.host.take_dispatched_events())
+        .into_iter()
+        .map(|(tag, name, _)| (tag, name))
+        .collect();
+    assert!(
+        dispatched.contains(&(201, "topTouchStart".into()))
+            && dispatched.contains(&(201, "topTouchEnd".into())),
+        "press inside visible portal must still reset root capture press state, got {dispatched:?}"
+    );
+}

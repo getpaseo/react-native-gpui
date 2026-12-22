@@ -1,10 +1,13 @@
-use crate::events::{self, ModifierState, Target};
+use crate::events::{
+    self, ModifierState, Target, POINTER_EVENTS_BOX_NONE, POINTER_EVENTS_BOX_ONLY,
+    POINTER_EVENTS_NONE,
+};
 use crate::node_tree::NodeTree;
 use crate::node_view::RNNode;
-use crate::store::{store_from, OverlayHost};
+use crate::store::store_from;
 use gpui::{
-    px, AnyWindowHandle, App, AppContext as _, AsyncApp, DispatchPhase, PinchEvent, PlatformInput,
-    Point, ScrollDelta, ScrollEvent, TouchPhase, Window,
+    point, px, AnyWindowHandle, App, AppContext as _, AsyncApp, DispatchPhase, PinchEvent,
+    PlatformInput, Point, ScrollDelta, ScrollEvent, TouchPhase, Window,
 };
 use serde_json::{json, Value};
 use std::{
@@ -50,6 +53,7 @@ struct State {
     replaying: bool,
     after_lift: bool,
     window: Option<AnyWindowHandle>,
+    scroll_dispatch: Option<(AnyWindowHandle, Option<Vec<i32>>)>,
 }
 
 thread_local! {
@@ -82,9 +86,16 @@ pub(crate) fn install(window: &mut Window) {
         if phase == DispatchPhase::Capture {
             LAST_SCROLL_MS.store(epoch_ms() as u64, std::sync::atomic::Ordering::Relaxed);
             note_scroll_delta(event, window.scale_factor());
-        }
-        if phase == DispatchPhase::Capture && intercept(Wheel::Scroll(event.clone()), window, cx) {
-            cx.stop_propagation();
+            STATE.with_borrow_mut(|state| {
+                state.scroll_dispatch = Some((window.window_handle(), None));
+            });
+            if intercept(Wheel::Scroll(event.clone()), window, cx) {
+                cx.stop_propagation();
+            }
+        } else {
+            STATE.with_borrow_mut(|state| {
+                state.scroll_dispatch = None;
+            });
         }
     });
     window.on_mouse_event(|event: &PinchEvent, phase, window, cx| {
@@ -152,63 +163,98 @@ fn any_handler(cx: &App) -> bool {
 
 fn contains(node: &RNNode, page: Point<gpui::Pixels>) -> bool {
     let origin = node.absolute_origin();
+    let frame = node.own_layout_frame_cached();
     let (scale_x, scale_y) = node.cumulative_scale();
     page.x >= origin.x
         && page.y >= origin.y
-        && page.x < origin.x + px(node.frame.w * scale_x)
-        && page.y < origin.y + px(node.frame.h * scale_y)
+        && page.x < origin.x + px(frame.w * scale_x)
+        && page.y < origin.y + px(frame.h * scale_y)
 }
 
-fn clipped_out(tree: &NodeTree, tag: i32, page: Point<gpui::Pixels>) -> bool {
-    let mut parent = tree.nodes.get(&tag).and_then(|n| n.parent);
-    while let Some(p) = parent {
-        let Some(ancestor) = tree.nodes.get(&p) else {
-            break;
-        };
-        if (ancestor.view.overflow_hidden || ancestor.scroll.is_some()) && !contains(ancestor, page)
-        {
-            return true;
+fn page_point_for(
+    store: &crate::store::ViewStore,
+    node: &RNNode,
+    position: Point<gpui::Pixels>,
+    cx: &App,
+) -> Point<gpui::Pixels> {
+    let zoom = crate::desktop::zoom::get(node.surface_id);
+    if node.surface_is_placed() {
+        return point(position.x / zoom, position.y / zoom);
+    }
+    let insets = crate::desktop::window_frame::insets_of(node.surface_id);
+    let offset_x = insets.left;
+    let has_menu_bar = store
+        .roots
+        .get(&node.surface_id)
+        .is_some_and(|root| root.read(cx).menu_bar.is_some());
+    let menu_bar = if has_menu_bar {
+        crate::desktop::gpui_menu::menu_bar_inset_for_window_id(node.surface_id as u32)
+    } else {
+        0.0
+    };
+    let offset_y = menu_bar + insets.top;
+    point(
+        (position.x - px(offset_x)) / zoom,
+        (position.y - px(offset_y)) / zoom,
+    )
+}
+
+/// Top-down reverse-paint-order hit-test within a subtree, respecting
+/// visibility, `pointerEvents`, clipping, and node transforms.
+fn hit_test_node(tree: &NodeTree, tag: i32, page: Point<gpui::Pixels>) -> Option<i32> {
+    let node = tree.nodes.get(&tag)?;
+    if node.view.display_none || node.backface_hidden() {
+        return None;
+    }
+    let pointer_events = node.view.pointer_events;
+    if pointer_events == POINTER_EVENTS_NONE {
+        return None;
+    }
+    let page = match node.gpui_transform(node.cumulative_scale()) {
+        Some(matrix) => {
+            let origin = node.absolute_origin();
+            let about =
+                gpui::TransformationMatrix::about(f32::from(origin.x), f32::from(origin.y), matrix);
+            let inverse = about.inverse()?;
+            inverse.transform_logical_point(page)
         }
-        parent = ancestor.parent;
+        None => page,
+    };
+    let in_box = contains(node, page);
+    if (node.view.overflow_hidden || node.scroll.is_some()) && !in_box {
+        return None;
     }
-    false
+    if pointer_events != POINTER_EVENTS_BOX_ONLY {
+        for &child in node.children.iter().rev() {
+            if let Some(hit) = hit_test_node(tree, child, page) {
+                return Some(hit);
+            }
+        }
+    }
+    if pointer_events != POINTER_EVENTS_BOX_NONE && in_box {
+        Some(tag)
+    } else {
+        None
+    }
 }
 
-/// Where a node sits in paint order: its visible portal rank in `OverlayHost`
-/// (above main-surface nodes, with later portals stacked higher), followed by
-/// its index among its siblings at each level from the root. Detached hidden
-/// portals return `None`. A later sibling paints over an earlier one, and a
-/// node over its ancestors, which is how the tuples compare.
-fn paint_path(
+fn hit_test_roots(
+    store: &crate::store::ViewStore,
     tree: &NodeTree,
-    overlay_host: &OverlayHost,
-    tag: i32,
-) -> Option<(Option<usize>, Vec<usize>)> {
-    let mut path = Vec::new();
-    let mut current = tag;
-    while let Some(parent_tag) = tree.nodes.get(&current).and_then(|n| n.parent) {
-        let Some(parent) = tree.nodes.get(&parent_tag) else {
-            break;
+    roots: &[i32],
+    position: Point<gpui::Pixels>,
+    cx: &App,
+) -> Option<i32> {
+    for &root_tag in roots.iter().rev() {
+        let Some(node) = tree.nodes.get(&root_tag) else {
+            continue;
         };
-        let index = parent
-            .children
-            .iter()
-            .position(|&child| child == current)
-            .unwrap_or(0);
-        path.push(index);
-        current = parent_tag;
+        let page = page_point_for(store, node, position, cx);
+        if let Some(hit) = hit_test_node(tree, root_tag, page) {
+            return Some(hit);
+        }
     }
-    path.reverse();
-    if tree.portal_tags.contains(&current) {
-        let rank = overlay_host.portal_rank(current)?;
-        return Some((Some(rank), path));
-    }
-    let surface_id = tree.nodes.get(&current)?.surface_id;
-    let in_surface_root = tree
-        .root_tags
-        .get(&surface_id)
-        .is_some_and(|roots| roots.contains(&current));
-    in_surface_root.then_some((None, path))
+    None
 }
 
 static SCROLL_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -267,48 +313,110 @@ pub(crate) fn target_at_stats(reset: bool) -> (u64, f64) {
 pub(crate) fn target_at(cx: &App, position: Point<gpui::Pixels>) -> Option<Target> {
     use std::sync::atomic::Ordering::Relaxed;
     let started = std::time::Instant::now();
-    let target = find_target(cx, position);
+    let target = find_target_in_window(None, cx, position);
     TARGET_AT_CALLS.fetch_add(1, Relaxed);
     TARGET_AT_NANOS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     target
 }
 
-fn find_target(cx: &App, position: Point<gpui::Pixels>) -> Option<Target> {
-    let store = store_from(cx)?;
-    let store = store.read(cx);
-    let tree = store.tree.borrow();
-    let overlay_host = store.overlay_host.read(cx);
-    let conversion = tree
-        .nodes
-        .keys()
-        .find_map(|&tag| events::target(&tree, tag))?;
-    let page = conversion.page(position);
-    let mut hit: Option<((Option<usize>, Vec<usize>), i32)> = None;
-    for (&tag, node) in &tree.nodes {
-        if node.view.display_none {
-            continue;
-        }
-        if !contains(node, page) || clipped_out(&tree, tag, page) {
-            continue;
-        }
-        let Some(path) = paint_path(&tree, overlay_host, tag) else {
-            continue;
-        };
-        if hit.as_ref().map_or(true, |(best, _)| path > *best) {
-            hit = Some((path, tag));
-        }
+/// Whether `tag` lies in the active pointer layer's ancestor chain for the
+/// current wheel event at `position`. Prevents scrolling a background or
+/// sibling container behind a modal/portal or floating overlay.
+pub(crate) fn scroll_layer_contains(
+    tag: i32,
+    position: Point<gpui::Pixels>,
+    window: &Window,
+    cx: &App,
+) -> bool {
+    if store_from(cx).is_none() {
+        return true;
     }
-    let (_, tag) = hit?;
-    events::target(&tree, tag)
+    let handle = window.window_handle();
+    if let Some(contains) = STATE.with_borrow(|state| {
+        let (active_window, cached) = state.scroll_dispatch.as_ref()?;
+        if *active_window != handle {
+            return None;
+        }
+        cached.as_ref().map(|chain| chain.contains(&tag))
+    }) {
+        return contains;
+    }
+    let chain = find_target_in_window(Some(handle), cx, position)
+        .map(|target| target.chain)
+        .unwrap_or_default();
+    let contains = chain.contains(&tag);
+    STATE.with_borrow_mut(|state| {
+        if let Some((active_window, cached)) = state.scroll_dispatch.as_mut() {
+            if *active_window == handle {
+                *cached = Some(chain);
+            }
+        }
+    });
+    contains
 }
 
-fn target_with_handler(
-    _window: &Window,
+fn find_target_in_window(
+    window: Option<AnyWindowHandle>,
     cx: &App,
     position: Point<gpui::Pixels>,
 ) -> Option<Target> {
     let store = store_from(cx)?;
-    let target = target_at(cx, position)?;
+    let store = store.read(cx);
+    let tree = store.tree.borrow();
+    let overlay_host = store.overlay_host.read(cx);
+    let check_overlay_host = window.is_none_or(|w| w == store.window);
+    let mut checked_overlays = Vec::new();
+    if check_overlay_host {
+        // OverlayHost paints portals first and overlay surfaces on top.
+        for surface_id in overlay_host.overlay_surfaces().rev() {
+            checked_overlays.push(surface_id);
+            if let Some(roots) = tree.root_tags.get(&surface_id) {
+                if let Some(hit) = hit_test_roots(store, &tree, roots, position, cx) {
+                    return events::target(&tree, hit);
+                }
+            }
+        }
+        for portal_tag in overlay_host.portal_tags().rev() {
+            let Some(node) = tree.nodes.get(&portal_tag) else {
+                continue;
+            };
+            let page = page_point_for(store, node, position, cx);
+            if let Some(hit) = hit_test_node(&tree, portal_tag, page) {
+                return events::target(&tree, hit);
+            }
+        }
+    }
+    let primary_surface_id = store.primary_surface_id;
+    for (&surface_id, roots) in &tree.root_tags {
+        if surface_id == primary_surface_id || checked_overlays.contains(&surface_id) {
+            continue;
+        }
+        if window.is_some_and(|w| store.window_for(surface_id).is_some_and(|sw| sw != w)) {
+            continue;
+        }
+        if let Some(hit) = hit_test_roots(store, &tree, roots, position, cx) {
+            return events::target(&tree, hit);
+        }
+    }
+    if !checked_overlays.contains(&primary_surface_id)
+        && !window.is_some_and(|w| {
+            store
+                .window_for(primary_surface_id)
+                .is_some_and(|sw| sw != w)
+        })
+    {
+        if let Some(roots) = tree.root_tags.get(&primary_surface_id) {
+            if let Some(hit) = hit_test_roots(store, &tree, roots, position, cx) {
+                return events::target(&tree, hit);
+            }
+        }
+    }
+    None
+}
+
+fn target_with_handler(window: &Window, cx: &App, position: Point<gpui::Pixels>) -> Option<Target> {
+    let store = store_from(cx)?;
+    let target = find_target_in_window(Some(window.window_handle()), cx, position)?;
     let store = store.read(cx);
     let tree = store.tree.borrow();
     let wants = target
@@ -681,5 +789,41 @@ mod tests {
         hide_bottom.extension_props_json = r#"{"visible":false}"#.into();
         apply_ops(cx, &store, vec![hide_bottom]);
         assert_eq!(dispatch_wheel_at(cx, &store, &host, 200.0, 150.0), 11);
+    }
+
+    #[gpui::test]
+    fn wheel_hit_test_skips_pointer_events_none_and_box_none_overlays(cx: &mut TestAppContext) {
+        let ops = vec![
+            make_node(1, -1, 0, "View", [0.0, 0.0, 500.0, 400.0], |_| {}),
+            make_node(10, 1, 0, "View", [0.0, 0.0, 500.0, 400.0], |op| {
+                op.view.on_wheel = true;
+            }),
+            make_node(20, 1, 1, "View", [0.0, 0.0, 500.0, 400.0], |op| {
+                op.view.pointer_events = crate::events::POINTER_EVENTS_BOX_NONE;
+            }),
+            make_node(21, 20, 0, "View", [0.0, 0.0, 200.0, 200.0], |op| {
+                op.view.pointer_events = crate::events::POINTER_EVENTS_NONE;
+            }),
+            make_node(22, 20, 1, "View", [250.0, 0.0, 200.0, 200.0], |op| {
+                op.view.on_wheel = true;
+            }),
+        ];
+
+        let (store, host) = mount_window(cx, ops);
+        assert_eq!(
+            dispatch_wheel_at(cx, &store, &host, 100.0, 100.0),
+            10,
+            "pointerEvents=none overlay must not block wheel hit-test"
+        );
+        assert_eq!(
+            dispatch_wheel_at(cx, &store, &host, 220.0, 300.0),
+            10,
+            "empty pointerEvents=box-none overlay must fall through to background"
+        );
+        assert_eq!(
+            dispatch_wheel_at(cx, &store, &host, 300.0, 100.0),
+            22,
+            "interactive child inside box-none overlay must win wheel hit-test"
+        );
     }
 }
