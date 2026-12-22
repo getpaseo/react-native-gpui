@@ -1,12 +1,57 @@
-use gpui::{prelude::*, AnyElement, App, ObjectFit, StyledImage, Window};
+use std::sync::Arc;
+
+use gpui::{prelude::*, AnyElement, App, ObjectFit, RenderImage, StyledImage, Window};
 use serde_json::Value;
 
 use crate::extensions::{register_component_renderer, ComponentNode, ComponentRenderer};
 
+mod cache;
+mod data_uri;
 mod processed;
+
+pub(crate) fn render_image_bytes(image: &RenderImage) -> usize {
+    let mut total = 0usize;
+    for frame in 0..image.frame_count() {
+        let size = image.size(frame);
+        let width = usize::try_from(size.width.0).unwrap_or(0);
+        let height = usize::try_from(size.height.0).unwrap_or(0);
+        total = total.saturating_add(width.saturating_mul(height).saturating_mul(4));
+    }
+    total
+}
+
+pub(crate) fn drop_images(
+    images: Vec<Arc<RenderImage>>,
+    mut current_window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    for image in images {
+        cx.drop_image(image, current_window.as_deref_mut());
+    }
+}
+
+pub(crate) fn flush_dropped(mut current_window: Option<&mut Window>, cx: &mut App) {
+    let data_dropped = data_uri::take_dropped();
+    let processed_dropped = processed::take_dropped();
+    drop_images(data_dropped, current_window.as_deref_mut(), cx);
+    drop_images(processed_dropped, current_window, cx);
+}
 
 pub(crate) fn clear_processed_cache() {
     processed::clear_cache();
+    data_uri::clear_cache();
+}
+
+pub(crate) fn on_node_removed(tag: i32, cx: &mut App) {
+    data_uri::release_node(tag, None, cx);
+    flush_dropped(None, cx);
+}
+
+pub(crate) fn on_all_nodes_removed(cx: &mut App) {
+    data_uri::release_all(cx);
+    cache::clear_shared(cx);
+    processed::clear_cache();
+    flush_dropped(None, cx);
 }
 
 struct ImageRenderer;
@@ -15,10 +60,16 @@ impl ComponentRenderer for ImageRenderer {
     fn content(
         &self,
         node: &ComponentNode,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) -> Option<AnyElement> {
-        paint(&node.props, (node.frame.w, node.frame.h))
+        paint(
+            Some(node.tag),
+            &node.props,
+            (node.frame.w, node.frame.h),
+            window,
+            cx,
+        )
     }
 
     fn render(
@@ -40,15 +91,44 @@ fn fit_for(resize_mode: Option<&str>) -> ObjectFit {
     }
 }
 
-fn plain(uri: &str) -> Option<gpui::Img> {
+fn plain(
+    uri: &str,
+    tag: Option<i32>,
+    image_cache: &gpui::Entity<cache::BoundedImageCache>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<gpui::Img> {
     if let Some(data) = uri.strip_prefix("data:") {
-        crate::node_view::decode_data_image(data).map(|image| gpui::img(std::sync::Arc::new(image)))
-    } else if let Some(path) = crate::image_loader::file_uri_path(uri) {
-        Some(gpui::img(path))
+        data_uri::image_for(data, tag, window, cx).map(gpui::img)
     } else {
-        Some(gpui::img(
-            crate::image_loader::dev_server_asset_url(uri).into_owned(),
-        ))
+        if let Some(tag) = tag {
+            data_uri::release_node(tag, Some(window), cx);
+        }
+        if let Some(path) = crate::image_loader::file_uri_path(uri) {
+            Some(gpui::img(path).image_cache(image_cache))
+        } else {
+            Some(
+                gpui::img(crate::image_loader::dev_server_asset_url(uri).into_owned())
+                    .image_cache(image_cache),
+            )
+        }
+    }
+}
+
+fn plain_placeholder(
+    uri: &str,
+    image_cache: &gpui::Entity<cache::BoundedImageCache>,
+    renderer: gpui::SvgRenderer,
+) -> Option<gpui::Img> {
+    if let Some(data) = uri.strip_prefix("data:") {
+        data_uri::image_cached(data, renderer).map(gpui::img)
+    } else if let Some(path) = crate::image_loader::file_uri_path(uri) {
+        Some(gpui::img(path).image_cache(image_cache))
+    } else {
+        Some(
+            gpui::img(crate::image_loader::dev_server_asset_url(uri).into_owned())
+                .image_cache(image_cache),
+        )
     }
 }
 
@@ -97,7 +177,14 @@ fn tiled(uri: String, tint: u32, blur: f32) -> AnyElement {
     .into_any_element()
 }
 
-fn paint(props: &Value, size: (f32, f32)) -> Option<AnyElement> {
+fn paint(
+    tag: Option<i32>,
+    props: &Value,
+    size: (f32, f32),
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    flush_dropped(Some(window), cx);
     let uri = props.get("uri")?.as_str()?;
     let resize_mode = props.get("resizeMode").and_then(Value::as_str);
     let tint = props.get("tintColor").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -106,16 +193,23 @@ fn paint(props: &Value, size: (f32, f32)) -> Option<AnyElement> {
         .and_then(Value::as_f64)
         .unwrap_or(0.0) as f32;
     if resize_mode == Some("repeat") {
+        if let Some(tag) = tag {
+            data_uri::release_node(tag, Some(window), cx);
+        }
         return Some(tiled(uri.to_owned(), tint, blur));
     }
     let fit = fit_for(resize_mode);
+    let image_cache = cache::BoundedImageCache::shared(cx);
     let mut image = if tint >> 24 != 0 || blur > 0.0 {
+        if let Some(tag) = tag {
+            data_uri::release_node(tag, Some(window), cx);
+        }
         let uri = uri.to_owned();
         gpui::img(move |window: &mut Window, cx: &mut App| {
             processed::image(&uri, tint, blur, window, cx)
         })
     } else {
-        plain(uri)?
+        plain(uri, tag, &image_cache, window, cx)?
     };
     if let Some(default) = props
         .get("defaultSource")
@@ -123,9 +217,11 @@ fn paint(props: &Value, size: (f32, f32)) -> Option<AnyElement> {
         .map(str::to_owned)
     {
         let mode = resize_mode.map(str::to_owned);
+        let placeholder_cache = image_cache.clone();
+        let renderer = cx.svg_renderer();
         image = image.with_loading(move || {
             let fit = fit_for(mode.as_deref());
-            plain(&default)
+            plain_placeholder(&default, &placeholder_cache, renderer.clone())
                 .map(|placeholder| placeholder.size_full().object_fit(fit).into_any_element())
                 .unwrap_or_else(|| gpui::Empty.into_any_element())
         });
@@ -160,11 +256,15 @@ mod tests {
     struct Frame(serde_json::Value, (f32, f32));
 
     impl Render for Frame {
-        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
             div()
                 .size_full()
                 .bg(rgb(0xffffff))
-                .children(paint(&self.0, self.1))
+                .children(paint(None, &self.0, self.1, window, cx))
         }
     }
 
@@ -291,5 +391,140 @@ mod tests {
             painted(cx, "stretch", (40, 20), (60.0, 60.0)),
             (0, 0, 60, 60),
         );
+    }
+}
+
+#[cfg(all(test, feature = "visual-capture"))]
+mod atlas_leak_tests {
+    use super::paint;
+    use base64::Engine;
+    use gpui::{div, prelude::*, px, ImageSource, Resource, TestAppContext, Window};
+    use serde_json::json;
+
+    struct ImageFrame(serde_json::Value);
+
+    impl Render for ImageFrame {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .size_full()
+                .children(paint(Some(1), &self.0, (40.0, 40.0), window, cx))
+        }
+    }
+
+    fn png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(width, height, image::Rgba(color))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[gpui::test]
+    fn data_uri_image_does_not_leak_into_unbounded_asset_cache(cx: &mut TestAppContext) {
+        let raw = png_bytes(16, 16, [255, 0, 0, 255]);
+        let uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&raw)
+        );
+        let probe_image = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, raw));
+        let props = json!({ "uri": uri, "resizeMode": "cover" });
+        let window = cx.add_window(|_, _| ImageFrame(props));
+        let scene = gpui::size(px(80.0), px(80.0));
+        for _ in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.resize(scene);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        let leaked_into_global_assets = cx.update(|cx| probe_image.is_asset_cached(cx));
+        assert!(
+            !leaked_into_global_assets,
+            "data: URI image must use our bounded cache instead of leaking into unbounded App::assets"
+        );
+    }
+
+    #[gpui::test]
+    fn file_uri_image_uses_bounded_image_cache_instead_of_unbounded_asset_cache(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::env::temp_dir().join(format!(
+            "rn-gpui-bounded-cache-test-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&path, png_bytes(16, 16, [0, 255, 0, 255])).unwrap();
+        let uri = gpui::http_client::Url::from_file_path(&path)
+            .unwrap()
+            .to_string();
+        let props = json!({ "uri": uri, "resizeMode": "cover" });
+        let window = cx.add_window(|_, _| ImageFrame(props));
+        let scene = gpui::size(px(80.0), px(80.0));
+        for _ in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.resize(scene);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        let source = ImageSource::Resource(Resource::Path(path.clone().into()));
+        let leaked_into_global_assets = cx.update(|cx| source.is_asset_cached(cx));
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            !leaked_into_global_assets,
+            "file:// Image must use the shared bounded gpui::ImageCache instead of unbounded Window::asset_cache"
+        );
+    }
+
+    #[gpui::test]
+    fn data_uri_image_reuses_image_id_across_paints(cx: &mut TestAppContext) {
+        let raw = png_bytes(16, 16, [0, 0, 255, 255]);
+        let payload = format!(
+            "image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&raw)
+        );
+        let uri = format!("data:{payload}");
+        let props = json!({ "uri": uri, "resizeMode": "cover" });
+        let window = cx.add_window(|_, _| ImageFrame(props));
+        let scene = gpui::size(px(80.0), px(80.0));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.resize(scene);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let (first_id, second_id) = cx
+            .update_window(window.into(), |_, window, cx| {
+                let first = super::data_uri::image_for(&payload, Some(900_001), window, cx)
+                    .expect("data URI cached on first lookup");
+                let second = super::data_uri::image_for(&payload, Some(900_001), window, cx)
+                    .expect("data URI cached on second lookup");
+                (first.id, second.id)
+            })
+            .unwrap();
+        assert_eq!(
+            first_id, second_id,
+            "repeatedly painting the same data: URI must reuse the exact same ImageId"
+        );
+
+        let mut probe =
+            gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]);
+        probe.id = first_id;
+        let in_atlas = cx
+            .update_window(window.into(), |_, window, _| {
+                window.has_image_atlas_entry(&probe)
+            })
+            .unwrap();
+        assert!(
+            in_atlas,
+            "painted data: URI image should be in sprite atlas"
+        );
+        cx.update(|cx| super::on_node_removed(900_001, cx));
     }
 }

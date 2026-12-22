@@ -1064,6 +1064,7 @@ fn finish_node_render(
         os_owns_press,
         native_surface,
         gradient,
+        dropped_gradient,
         mut text_overlay,
         hit_slop,
         cursor_style,
@@ -1137,7 +1138,7 @@ fn finish_node_render(
         let os_owns_press = cfg!(target_os = "windows") && control_area.is_some();
         let handlers = node.pointer_handlers(control_area, os_owns_press);
         let native_surface = node.native_surface.clone();
-        let gradient = node.gradient_element(frame, (scale_x, scale_y));
+        let (gradient, dropped_gradient) = node.gradient_element(frame, (scale_x, scale_y));
         let hit_slop = node.view.hit_slop;
         let cursor_style = crate::style::cursor_style(node.view.cursor);
         let gpui_transform = node.gpui_transform((scale_x, scale_y));
@@ -1208,6 +1209,7 @@ fn finish_node_render(
             os_owns_press,
             native_surface,
             gradient,
+            dropped_gradient,
             text_overlay,
             hit_slop,
             cursor_style,
@@ -1217,6 +1219,9 @@ fn finish_node_render(
         )
     };
     let _ = os_owns_press;
+    if let Some(dropped_gradient) = dropped_gradient {
+        cx.drop_image(dropped_gradient, Some(window));
+    }
     if needs_focus_notify {
         cx.defer(crate::interaction::refresh_text_colors);
     }

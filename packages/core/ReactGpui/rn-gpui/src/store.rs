@@ -45,6 +45,13 @@ pub(crate) fn tree_from(cx: &App) -> Option<Rc<RefCell<NodeTree>>> {
 /// How often a surface is sent a new size during a live resize.
 const RESIZE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Number of deleted nodes in a single mount batch that triggers `TextService`
+/// idle trimming (e.g. switching workspaces or closing a large pane).
+const BULK_UNMOUNT_DELETE_THRESHOLD: usize = 64;
+/// Smaller deletion count that still triggers trimming when it removes at least
+/// 25% of mounted views.
+const BULK_UNMOUNT_RATIO_MIN_DELETES: usize = 32;
+
 /// The queue every host component report goes into, and the store's one
 /// delivery point for them.
 pub(crate) type HostReportQueue = crate::host_component::HostReportQueue;
@@ -354,19 +361,29 @@ impl ViewStore {
 
     pub fn surface_stopped(&mut self, surface_id: i32, cx: &mut Context<Self>) {
         if surface_id == rn_gpui_sys::ALL_SURFACES {
-            let count = self.tree.borrow().nodes.len();
-            log::info!(
-                "[store] React instance going away: dropping {count} nodes and every root child"
-            );
-            {
+            let removed_nodes: Vec<RNNode> = {
                 let mut tree = self.tree.borrow_mut();
-                tree.nodes.clear();
+                let removed = tree.nodes.drain().map(|(_, node)| node).collect();
                 tree.boundaries.clear();
                 tree.root_tags.clear();
                 tree.portal_tags.clear();
                 tree.scrollbars.clear();
                 tree.enclosing_boundary.clear();
                 tree.focused_tag.set(None);
+                removed
+            };
+            let count = removed_nodes.len();
+            log::info!(
+                "[store] React instance going away: dropping {count} nodes and every root child"
+            );
+            for mut node in removed_nodes {
+                if let Some(image) = node.take_gradient_image() {
+                    cx.drop_image(image, None);
+                }
+            }
+            crate::builtins::image::on_all_nodes_removed(cx);
+            if count > 0 {
+                crate::text::trim_caches();
             }
             self.snapshots.clear();
             self.accessibility_modal_tags.clear();
@@ -405,10 +422,15 @@ impl ViewStore {
             self.active_touch_target = None;
             crate::interaction::clear();
         }
+        let mut dropped_gradients = Vec::new();
         {
             let mut tree = self.tree.borrow_mut();
             for &tag in &stale {
-                tree.nodes.remove(&tag);
+                if let Some(mut node) = tree.nodes.remove(&tag) {
+                    if let Some(image) = node.take_gradient_image() {
+                        dropped_gradients.push(image);
+                    }
+                }
                 tree.boundaries.remove(&tag);
                 tree.enclosing_boundary.remove(&tag);
                 tree.portal_tags.remove(&tag);
@@ -420,7 +442,11 @@ impl ViewStore {
             tree.root_tags.remove(&surface_id);
             tree.roots.remove(&surface_id);
         }
+        for image in dropped_gradients {
+            cx.drop_image(image, None);
+        }
         for &tag in &stale {
+            crate::builtins::image::on_node_removed(tag, cx);
             crate::live_scroll::remove(tag);
             self.snapshots.remove(&tag);
             self.accessibility_modal_tags.remove(&tag);
@@ -428,6 +454,9 @@ impl ViewStore {
                 host.remove_portal(tag);
                 cx.notify();
             });
+        }
+        if dropped > 0 {
+            crate::text::trim_caches();
         }
         let live: HashSet<i32> = self.tree.borrow().nodes.keys().copied().collect();
         self.hovered.borrow_mut().retain(|tag| live.contains(tag));
@@ -855,6 +884,8 @@ impl ViewStore {
         }
         let anchors = self.capture_scroll_anchors();
         let mut dirty = DirtyBoundaries::default();
+        let nodes_before = self.tree.borrow().nodes.len();
+        let mut deleted_count = 0usize;
 
         for op in batch.ops.iter() {
             let portal_spec = crate::extensions::component_portal(
@@ -964,16 +995,24 @@ impl ViewStore {
                             dirty.mark_tag(&tree, ptag);
                         }
                     }
-                    {
+                    let removed_node = {
                         let mut tree = self.tree.borrow_mut();
-                        tree.nodes.remove(&op.tag);
+                        let removed_node = tree.nodes.remove(&op.tag);
                         tree.boundaries.remove(&op.tag);
                         tree.enclosing_boundary.remove(&op.tag);
                         tree.portal_tags.remove(&op.tag);
                         if tree.focused_tag.get() == Some(op.tag) {
                             tree.focused_tag.set(None);
                         }
+                        removed_node
+                    };
+                    if let Some(mut node) = removed_node {
+                        deleted_count += 1;
+                        if let Some(image) = node.take_gradient_image() {
+                            cx.drop_image(image, None);
+                        }
                     }
+                    crate::builtins::image::on_node_removed(op.tag, cx);
                     crate::live_scroll::remove(op.tag);
                     self.drop_snapshot(op.tag);
                     for observer in &observers {
@@ -1226,13 +1265,18 @@ impl ViewStore {
                         unchanged,
                     )) = existing
                     {
-                        let pending_host = if !unchanged {
+                        let (pending_host, dropped_gradient) = if !unchanged {
                             let mut tree = self.tree.borrow_mut();
                             let node = tree.nodes.get_mut(&op.tag).unwrap();
-                            node.update_from_op_without_host(op)
+                            let pending = node.update_from_op_without_host(op);
+                            let dropped = node.take_stale_gradient_image();
+                            (pending, dropped)
                         } else {
-                            None
+                            (None, None)
                         };
+                        if let Some(image) = dropped_gradient {
+                            cx.drop_image(image, None);
+                        }
                         if let Some(pending) = pending_host {
                             let result = crate::node_view::RNNode::run_pending_host_update(
                                 pending,
@@ -1413,6 +1457,12 @@ impl ViewStore {
         dirty.flush(cx);
 
         self.deliver_own_host_reports(cx);
+        if deleted_count >= BULK_UNMOUNT_DELETE_THRESHOLD
+            || (deleted_count >= BULK_UNMOUNT_RATIO_MIN_DELETES
+                && deleted_count.saturating_mul(4) >= nodes_before)
+        {
+            crate::text::trim_caches();
+        }
         self.host.on_render();
         cx.defer(crate::virtual_view::update);
         let hook = self.frame_hook.clone();
@@ -4421,6 +4471,168 @@ mod test_app_context_tests {
                 event(2, "topKeyDown", "Control", true),
                 event(2, "topKeyUp", "Control", false),
             ]
+        );
+    }
+
+    #[cfg(feature = "visual-capture")]
+    #[gpui::test]
+    fn gradient_cache_drops_atlas_entry_on_resize_and_delete(cx: &mut TestAppContext) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        let gradient_json = serde_json::json!({
+            "layers": [{
+                "kind": "linear",
+                "angle": 90.0,
+                "stops": [
+                    {"color": 0xffff0000u32, "position": null},
+                    {"color": 0xff0000ffu32, "position": null}
+                ]
+            }]
+        })
+        .to_string();
+
+        let mut node_op = create(1, "View");
+        node_op.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 40.0,
+        };
+        node_op.view.background_json = gradient_json.clone();
+        apply(cx, &store, vec![node_op, insert(1, -1)]);
+        draw(cx, window);
+
+        let first_id = cx
+            .read_entity(&store, |store, _| {
+                store
+                    .tree
+                    .borrow()
+                    .nodes
+                    .get(&1)
+                    .and_then(crate::node_view::RNNode::gradient_image_id)
+            })
+            .expect("gradient image cached after draw");
+        let mut first_probe =
+            gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]);
+        first_probe.id = first_id;
+        let first_in_atlas = window
+            .update(cx, |_, window, _| {
+                window.has_image_atlas_entry(&first_probe)
+            })
+            .unwrap();
+        assert!(
+            first_in_atlas,
+            "initial gradient should be uploaded to atlas"
+        );
+
+        // Resize the node so GradientCache regenerates its RenderImage.
+        let mut resize_op = op(MountKind::Update);
+        resize_op.tag = 1;
+        resize_op.component = "View";
+        resize_op.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 140.0,
+            h: 60.0,
+        };
+        resize_op.layout_changed = true;
+        resize_op.props_changed = false;
+        apply(cx, &store, vec![resize_op]);
+        draw(cx, window);
+
+        let second_id = cx
+            .read_entity(&store, |store, _| {
+                store
+                    .tree
+                    .borrow()
+                    .nodes
+                    .get(&1)
+                    .and_then(crate::node_view::RNNode::gradient_image_id)
+            })
+            .expect("new gradient image cached after resize");
+        assert_ne!(
+            first_id, second_id,
+            "resize must produce a new gradient image"
+        );
+
+        let mut second_probe =
+            gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]);
+        second_probe.id = second_id;
+        let (first_after_resize, second_after_resize) = window
+            .update(cx, |_, window, _| {
+                (
+                    window.has_image_atlas_entry(&first_probe),
+                    window.has_image_atlas_entry(&second_probe),
+                )
+            })
+            .unwrap();
+        assert!(
+            !first_after_resize,
+            "replaced gradient image must be dropped from sprite atlas on resize"
+        );
+        assert!(second_after_resize, "new gradient image should be in atlas");
+
+        // Delete the node and ensure its cached gradient is dropped from the atlas.
+        apply(cx, &store, vec![remove(1, -1), delete(1)]);
+        let second_after_delete = window
+            .update(cx, |_, window, _| {
+                window.has_image_atlas_entry(&second_probe)
+            })
+            .unwrap();
+        assert!(
+            !second_after_delete,
+            "unmounted gradient image must be dropped from sprite atlas on MountKind::Delete"
+        );
+    }
+
+    #[gpui::test]
+    fn bulk_unmount_trims_text_service_to_idle_budget(cx: &mut TestAppContext) {
+        cx.update(crate::text::install_measure_handler);
+        let (store, _root) = store_with_root(cx);
+        let base = "The quick brown fox jumps over the lazy dog while switching workspaces. ";
+        for i in 0..700 {
+            let body = format!("bulk-unmount-msg #{i}: {}", base.repeat(8));
+            let paragraph = rn_gpui_sys::ffi::ParagraphFlat {
+                fragments: vec![rn_gpui_sys::ffi::TextFragmentFlat {
+                    text: body,
+                    font_size: 14.0,
+                    font_weight: 400,
+                    color: 0xFF00_0000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            crate::text::test_shape_for_store(&paragraph, 280.0);
+        }
+        assert!(
+            crate::text::test_total_cached_bytes() > (4 << 20),
+            "expected text cache > 4 MiB before bulk unmount, got {}",
+            crate::text::test_total_cached_bytes()
+        );
+
+        let (trims_before, _) = crate::text::test_trim_stats();
+        let mut mount_ops = vec![create(1, "View"), insert(1, -1)];
+        for tag in 2..=81 {
+            mount_ops.push(create(tag, "View"));
+            mount_ops.push(insert(tag, 1));
+        }
+        apply(cx, &store, mount_ops);
+
+        let mut delete_ops = Vec::new();
+        for tag in 2..=81 {
+            delete_ops.push(remove(tag, 1));
+            delete_ops.push(delete(tag));
+        }
+        apply(cx, &store, delete_ops);
+
+        let (trims_after, post_trim_bytes) = crate::text::test_trim_stats();
+        assert!(
+            trims_after > trims_before,
+            "bulk unmount should invoke text::trim_caches() (before={trims_before}, after={trims_after})"
+        );
+        assert!(
+            post_trim_bytes <= (4 << 20),
+            "bulk unmount should trim TextService to <= 4 MiB, got {post_trim_bytes}"
         );
     }
 }

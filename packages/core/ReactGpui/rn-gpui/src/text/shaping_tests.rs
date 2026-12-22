@@ -779,3 +779,60 @@ fn line_clamp_never_exceeds_max_lines_across_modes_scripts_and_widths() {
         }
     }
 }
+
+#[gpui::test]
+fn text_service_idle_trim_shrinks_cache_after_idle_delay(cx: &mut gpui::TestAppContext) {
+    let text_system = cx.update(|cx| cx.text_system().clone());
+    let service = Arc::new(TextService::new(text_system));
+    let _idle_task = super::spawn_idle_trim_task(
+        service.clone(),
+        cx.update(|cx| cx.background_executor().clone()),
+    );
+    let base = "The quick brown fox jumps over the lazy dog while idle trimming kicks in. ";
+    for i in 0..700 {
+        let body = format!("idle-trim-msg #{i}: {}", base.repeat(8));
+        let p = paragraph(&[(&body, 14.0)], 0, 0);
+        service.shape(&p, 280.0);
+    }
+    assert!(
+        service.total_cached_bytes() > (4 << 20),
+        "expected > 4 MiB before idle delay, got {}",
+        service.total_cached_bytes()
+    );
+
+    // 10s without reaching the 15s idle window must keep caches warm.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    cx.run_until_parked();
+    assert!(
+        service.total_cached_bytes() > (4 << 20),
+        "cache should stay warm before 15s idle window elapses"
+    );
+
+    // Activity resets the idle timer so another 10s still stays warm.
+    let active = paragraph(&[("active scroll paragraph", 14.0)], 0, 0);
+    service.shape(&active, 280.0);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    cx.run_until_parked();
+    assert!(
+        service.total_cached_bytes() > (4 << 20),
+        "recent shaping activity should defer idle trimming"
+    );
+
+    // Once 15s pass with no shaping activity, trim to <= 4 MiB and drop shapers.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(15));
+    cx.run_until_parked();
+
+    assert_eq!(
+        service.shaper_count(),
+        0,
+        "idle trim should drop retained WindowTextSystem shapers"
+    );
+    assert!(
+        service.total_cached_bytes() <= (4 << 20),
+        "idle trim should shrink TextService to <= 4 MiB, got {}",
+        service.total_cached_bytes()
+    );
+}
