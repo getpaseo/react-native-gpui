@@ -1071,6 +1071,7 @@ fn finish_node_render(
         gpui_transform,
         filter_json,
         needs_focus_notify,
+        occlude_portal,
     ) = {
         let mut tree_mut = tree.borrow_mut();
         let Some(node) = tree_mut.nodes.get_mut(&tag) else {
@@ -1143,6 +1144,12 @@ fn finish_node_render(
         let cursor_style = crate::style::cursor_style(node.view.cursor);
         let gpui_transform = node.gpui_transform((scale_x, scale_y));
         let filter_json = node.view.filter_json.clone();
+        let occlude_portal = is_portal
+            && !node.inherited.ignores_pointer
+            && !matches!(
+                node.view.pointer_events,
+                crate::events::POINTER_EVENTS_NONE | crate::events::POINTER_EVENTS_BOX_NONE
+            );
 
         let mut text_overlay = None;
         if let Some(paragraph) = node.paragraph.clone() {
@@ -1216,6 +1223,7 @@ fn finish_node_render(
             gpui_transform,
             filter_json,
             needs_focus_notify,
+            occlude_portal,
         )
     };
     let _ = os_owns_press;
@@ -1543,6 +1551,9 @@ fn finish_node_render(
             let tree_ti = tree.clone();
             if multiline {
                 element = element.on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
+                    if !crate::wheel::scroll_layer_contains(tag, event.position, window, cx) {
+                        return;
+                    }
                     let delta = match &event.delta {
                         gpui::ScrollDelta::Pixels(delta) => f32::from(delta.y),
                         gpui::ScrollDelta::Lines(lines) => lines.y * 40.0,
@@ -1572,7 +1583,10 @@ fn finish_node_render(
                     }
                 });
             } else {
-                element = element.on_scroll(move |event: &gpui::ScrollEvent, _window, cx| {
+                element = element.on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
+                    if !crate::wheel::scroll_layer_contains(tag, event.position, window, cx) {
+                        return;
+                    }
                     let delta = match &event.delta {
                         gpui::ScrollDelta::Pixels(delta) => {
                             let x = f32::from(delta.x);
@@ -1635,6 +1649,10 @@ fn finish_node_render(
         }
     }
 
+    if occlude_portal && pointer_area.is_none() {
+        element = element.occlude();
+    }
+
     // Gate `.id(tag)` and `a11y` attributes on `accessibility_active`,
     // stateful hover listeners, or host/extension components whose inner GPUI
     // elements may reuse static string element IDs across sibling instances.
@@ -1684,7 +1702,9 @@ fn finish_node_render(
 
     let element_any = match pointer_area {
         Some(handlers) => {
-            PointerArea::new(element_any, tag, handlers, hit_slop, cursor_style).into_any_element()
+            let area = PointerArea::new(element_any, tag, handlers, hit_slop, cursor_style);
+            let area = if occlude_portal { area.occlude() } else { area };
+            area.into_any_element()
         }
         None => element_any,
     };
