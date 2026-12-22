@@ -622,41 +622,29 @@ pub(crate) fn paste_clipboard_by_tag(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
-    let editable = tree
+    let Some(has_on_paste) = tree
         .borrow()
         .nodes
         .get(&tag)
-        .is_some_and(|node| node.component == "TextInput" && node.input().editable);
-    if !editable {
+        .filter(|node| node.component == "TextInput" && node.input().editable)
+        .map(|node| node.input().has_on_paste)
+    else {
         return false;
-    }
+    };
     let Some(item) = cx.read_from_clipboard() else {
         return false;
     };
+    // When the input handles pasted files (`onPaste`), OS file-manager copies
+    // (`ExternalPaths`) take priority over the companion filename string that
+    // macOS Finder writes alongside `NSFilenamesPboardType`.
+    if has_on_paste {
+        let files = crate::builtins::clipboard::image::materialize_pasted_external_paths(&item);
+        if !files.is_empty() {
+            return dispatch_pasted_files(tree, tag, files, window, cx);
+        }
+    }
     if let Some(text) = item.text().filter(|text| !text.is_empty()) {
-        let effect = {
-            let mut tree_mut = tree.borrow_mut();
-            let Some(this) = tree_mut.nodes.get_mut(&tag) else {
-                return false;
-            };
-            if this.component != "TextInput" || !this.input().editable {
-                return false;
-            }
-            let max_length = this.input().max_length;
-            let input = this.input_mut();
-            replace_plain_text(
-                &mut input.text,
-                &mut input.selection,
-                &mut input.marked,
-                None,
-                &text,
-                max_length,
-            );
-            this.sync_input_paragraph();
-            build_change_effect(this)
-        };
-        finish_input_effect(tree, tag, effect, window, cx);
-        return true;
+        return insert_pasted_text(tree, tag, &text, window, cx);
     }
     let Some(image) = crate::builtins::clipboard::image::first_image(&item) else {
         return false;
@@ -668,18 +656,56 @@ pub(crate) fn paste_clipboard_by_tag(
             return false;
         }
     };
+    dispatch_pasted_files(tree, tag, vec![file], window, cx)
+}
+
+fn insert_pasted_text(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    text: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let effect = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(this) = tree_mut.nodes.get_mut(&tag) else {
+            return false;
+        };
+        if this.component != "TextInput" || !this.input().editable {
+            return false;
+        }
+        let max_length = this.input().max_length;
+        let input = this.input_mut();
+        replace_plain_text(
+            &mut input.text,
+            &mut input.selection,
+            &mut input.marked,
+            None,
+            text,
+            max_length,
+        );
+        this.sync_input_paragraph();
+        build_change_effect(this)
+    };
+    finish_input_effect(tree, tag, effect, window, cx);
+    true
+}
+
+fn dispatch_pasted_files(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    files: Vec<crate::builtins::clipboard::image::MaterializedClipboardFile>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
     let mut effect = InputEffect::none();
     effect.events.push((
         "topPaste",
         serde_json::json!({
-            "files": [{
-                "uri": file.uri,
-                "type": file.mime_type,
-                "fileName": file.file_name,
-                "fileSize": file.file_size,
-                "width": file.width,
-                "height": file.height,
-            }],
+            "files": files
+                .iter()
+                .map(crate::builtins::clipboard::image::MaterializedClipboardFile::to_json)
+                .collect::<Vec<_>>(),
         }),
     ));
     finish_input_effect(tree, tag, effect, window, cx);
@@ -1336,6 +1362,7 @@ pub(crate) struct TextInputState {
     pub(crate) submit_behavior: SubmitBehavior,
     pub(crate) max_length: usize,
     pub(crate) context_menu_hidden: bool,
+    pub(crate) has_on_paste: bool,
     /// Until when a click selects all, because it is the one that focused the input.
     pub(crate) select_all_until: Option<std::time::Instant>,
     pub(crate) secure_text: bool,
@@ -1438,6 +1465,7 @@ impl TextInputState {
         submit_behavior: SubmitBehavior::Default,
         max_length: usize::MAX,
         context_menu_hidden: false,
+        has_on_paste: false,
         select_all_until: None,
         secure_text: false,
         selection: 0..0,
@@ -1557,6 +1585,7 @@ pub(crate) fn apply_update(this: &mut RNNode, op: &rn_gpui_sys::ffi::MountOp) {
     this.input_mut().submit_behavior = next.submit_behavior;
     this.input_mut().max_length = next.max_length;
     this.input_mut().context_menu_hidden = next.context_menu_hidden;
+    this.input_mut().has_on_paste = next.on_paste;
 }
 
 /// The `setTextAndSelection` view command: a one-time write of the text, the
@@ -1623,6 +1652,7 @@ pub(crate) struct TextInputProps {
     pub submit_behavior: SubmitBehavior,
     pub max_length: usize,
     pub context_menu_hidden: bool,
+    pub on_paste: bool,
     pub event_count: i32,
     pub selection: Option<Range<usize>>,
 }
@@ -1674,6 +1704,7 @@ impl TextInputProps {
                 .and_then(serde_json::Value::as_u64)
                 .map_or(usize::MAX, |length| length as usize),
             context_menu_hidden: flag("contextMenuHidden", false),
+            on_paste: flag("onPaste", false),
             event_count: number("eventCount") as i32,
             selection,
         }

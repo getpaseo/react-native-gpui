@@ -7,7 +7,7 @@ All upstream props work as documented in the [React Native TextInput reference](
 
 ## Desktop props
 
-- `onPaste`: called with `{ nativeEvent: { files } }` when the user pastes a clipboard image (via `Cmd/Ctrl+V`, `Edit > Paste`, or right-click `Paste`) while the clipboard contains an image and no non-empty text. Each entry in `files` carries `{ uri, type, fileName, fileSize, width, height }`, where `uri` is a `file://` URI pointing to the materialized image file (non-web raster formats such as TIFF or BMP are transcoded to PNG).
+- `onPaste`: called with `{ nativeEvent: { files } }` when the user pastes clipboard files or images (via `Cmd/Ctrl+V`, `Edit > Paste`, or right-click `Paste`). When `onPaste` is set, OS file-manager copies (`ExternalPaths`, such as macOS Finder `Cmd+C`) take priority over the companion filename text and emit `files` without inserting text; inputs without `onPaste` fall back to pasting the filename text. Each entry in `files` carries `{ uri, type, fileName, fileSize }` (plus `width` and `height` for raster images), where `uri` is a percent-encoded `file://` URI (non-web raster formats such as TIFF or BMP are transcoded to PNG).
 
 ## Differences
 

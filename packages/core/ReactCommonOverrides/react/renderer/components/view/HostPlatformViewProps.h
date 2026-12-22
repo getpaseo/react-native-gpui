@@ -146,7 +146,13 @@ class HostPlatformViewProps : public BaseViewProps {
                 rawProps,
                 "onWheelCapture",
                 false,
-                false)) {}
+                false)),
+        onPaste(convertRawProp(
+            context,
+            rawProps,
+            "onPaste",
+            sourceProps.onPaste,
+            false)) {}
 
   void setProp(
       const PropsParserContext& context,
@@ -183,6 +189,7 @@ class HostPlatformViewProps : public BaseViewProps {
       // keeps its listener.
       RAW_SET_PROP_SWITCH_CASE_BASIC(onContextMenu);
       RAW_SET_PROP_SWITCH_CASE_BASIC(onWheel);
+      RAW_SET_PROP_SWITCH_CASE_BASIC(onPaste);
     }
   }
 
@@ -212,6 +219,8 @@ class HostPlatformViewProps : public BaseViewProps {
   bool onContextMenu{false};
   /// True when the view has an `onWheel` or `onWheelCapture` handler.
   bool onWheel{false};
+  /// True when the view has an `onPaste` handler.
+  bool onPaste{false};
 };
 
 } // namespace facebook::react

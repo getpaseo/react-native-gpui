@@ -299,6 +299,7 @@ LoomTextInput parseLoomTextInput(
       read<bool>(context, props, "editable", true) &&
           !read<bool>(context, props, "readOnly", false));
   json.boolean("secure", read<bool>(context, props, "secureTextEntry", false));
+  json.boolean("onPaste", read<bool>(context, props, "onPaste", false));
   input.eventCount = read<int64_t>(context, props, "mostRecentEventCount", 0);
   json.number("eventCount", static_cast<double>(input.eventCount));
   int32_t start = 0;

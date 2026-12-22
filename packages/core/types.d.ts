@@ -177,15 +177,17 @@ export type DesktopContextMenuEvent =
 
 /** A clipboard file materialized for a `TextInput` `onPaste` event. */
 export interface DesktopPastedFile {
-  /** `file://` URI pointing to the materialized file on disk. */
+  /** `file://` URI pointing to the file on disk. */
   uri: string;
-  /** MIME type such as `image/png` or `image/jpeg`. */
+  /** MIME type such as `image/png`, `image/jpeg`, or `application/pdf`. */
   type: string;
   fileName: string;
   /** File size in bytes. */
   fileSize: number;
-  width: number;
-  height: number;
+  /** Pixel width when the pasted file is a raster image. */
+  width?: number;
+  /** Pixel height when the pasted file is a raster image. */
+  height?: number;
 }
 
 export interface DesktopPasteEventData {
@@ -200,9 +202,11 @@ export type ContextMenuEvent = DesktopContextMenuEvent;
 declare module 'react-native' {
   interface TextInputProps {
     /**
-     * Called when an image is pasted into this input via Cmd/Ctrl+V,
-     * Edit > Paste, or the input's context menu while the clipboard holds an
-     * image with no non-empty text.
+     * Called when files or images are pasted into this input via Cmd/Ctrl+V,
+     * Edit > Paste, or the input's context menu. File-manager copies
+     * (`ExternalPaths`) take priority over companion filename text when
+     * `onPaste` is set; plain inputs without `onPaste` fall back to pasting
+     * the filename text.
      */
     onPaste?: (event: DesktopPasteEvent) => void;
   }
