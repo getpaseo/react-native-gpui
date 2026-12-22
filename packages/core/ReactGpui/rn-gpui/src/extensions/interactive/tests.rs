@@ -300,6 +300,11 @@ fn mount(cx: &mut TestAppContext, component: &'static str) -> Mounted {
     });
     cx.update(|cx| {
         crate::desktop::app_menu::install(cx, "Test", false);
+        // No in-window menu bar is drawn here, so the driver must not click below one.
+        crate::desktop::gpui_menu::set_menu_bar_visible(
+            crate::desktop::windows::MAIN_WINDOW_KEY,
+            false,
+        );
         crate::bootstrap::intercept_navigation_keys(cx, window.window_id(), host, frame_hook)
             .detach();
     });
