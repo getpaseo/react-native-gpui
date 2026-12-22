@@ -1272,3 +1272,348 @@ fn modal_sync_skips_restore_when_focus_is_already_in_modal(cx: &mut TestAppConte
         "closing modal must not restore focus to the modal's own descendant"
     );
 }
+
+fn encode_test_image(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(width, height, |x, y| {
+        image::Rgba([
+            (x * 40) as u8,
+            (y * 60) as u8,
+            200,
+            if format == image::ImageFormat::Jpeg {
+                255
+            } else {
+                180
+            },
+        ])
+    });
+    let dyn_img = if format == image::ImageFormat::Jpeg {
+        image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(img).to_rgb8())
+    } else {
+        image::DynamicImage::ImageRgba8(img)
+    };
+    let mut bytes = Vec::new();
+    dyn_img
+        .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+        .expect("encode test image");
+    bytes
+}
+
+fn clipboard_image_item(bytes: Vec<u8>, format: gpui::ImageFormat) -> gpui::ClipboardItem {
+    let id = gpui::hash(&bytes);
+    gpui::ClipboardItem::new_image(&gpui::Image { format, bytes, id })
+}
+
+fn file_uri_to_path(uri: &str) -> std::path::PathBuf {
+    let stripped = uri
+        .strip_prefix("file://")
+        .expect("pasted URI must use file:// scheme");
+    #[cfg(target_os = "windows")]
+    let stripped = stripped.strip_prefix('/').unwrap_or(stripped);
+    std::path::PathBuf::from(stripped)
+}
+
+#[gpui::test]
+fn cmd_or_ctrl_v_pastes_text_even_without_app_menu(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "hi ",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("world".to_string()));
+    input.press(cx, "secondary-v");
+    assert_eq!(input.text(cx), "hi world");
+    let events = input.take_events(cx);
+    assert!(
+        events
+            .iter()
+            .any(|(name, payload)| name == "topChange" && payload["text"] == "hi world"),
+        "expected topChange with pasted text, got {events:?}"
+    );
+}
+
+#[gpui::test]
+fn cmd_or_ctrl_v_with_image_clipboard_emits_top_paste_file(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "hello",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    let png = encode_test_image(4, 3, image::ImageFormat::Png);
+    cx.write_to_clipboard(clipboard_image_item(png.clone(), gpui::ImageFormat::Png));
+    input.press(cx, "secondary-v");
+
+    assert_eq!(input.text(cx), "hello");
+    let events = input.take_events(cx);
+    assert!(
+        !events.iter().any(|(name, _)| name == "topChange"),
+        "image paste must not emit topChange, got {events:?}"
+    );
+    let (_, payload) = events
+        .iter()
+        .find(|(name, _)| name == "topPaste")
+        .expect("expected topPaste event for clipboard image");
+    let files = payload["files"]
+        .as_array()
+        .expect("topPaste payload must include files array");
+    assert_eq!(files.len(), 1);
+    let file = &files[0];
+    assert_eq!(file["type"], "image/png");
+    assert_eq!(file["fileSize"], png.len());
+    assert_eq!(file["width"], 4);
+    assert_eq!(file["height"], 3);
+    let uri = file["uri"].as_str().expect("file uri must be string");
+    let path = file_uri_to_path(uri);
+    let disk_bytes = std::fs::read(&path).expect("pasted file must exist on disk");
+    assert_eq!(disk_bytes, png);
+    let _ = std::fs::remove_file(path);
+}
+
+#[gpui::test]
+fn paste_clipboard_with_tiff_image_transcodes_to_png(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    let tiff = encode_test_image(5, 2, image::ImageFormat::Tiff);
+    cx.write_to_clipboard(clipboard_image_item(tiff, gpui::ImageFormat::Tiff));
+    input.press(cx, "secondary-v");
+
+    let events = input.take_events(cx);
+    let (_, payload) = events
+        .iter()
+        .find(|(name, _)| name == "topPaste")
+        .expect("expected topPaste event for TIFF clipboard image");
+    let file = &payload["files"][0];
+    assert_eq!(file["type"], "image/png");
+    assert_eq!(file["width"], 5);
+    assert_eq!(file["height"], 2);
+    let path = file_uri_to_path(file["uri"].as_str().unwrap());
+    let disk_bytes = std::fs::read(&path).expect("transcoded PNG must exist on disk");
+    assert_eq!(
+        image::guess_format(&disk_bytes).expect("valid PNG bytes"),
+        image::ImageFormat::Png
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[gpui::test]
+fn paste_clipboard_prefers_non_empty_text_over_image_and_falls_back_when_text_is_empty(
+    cx: &mut TestAppContext,
+) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    let png = encode_test_image(2, 2, image::ImageFormat::Png);
+    let image_entry = gpui::ClipboardEntry::Image(gpui::Image {
+        format: gpui::ImageFormat::Png,
+        id: gpui::hash(&png),
+        bytes: png.clone(),
+    });
+
+    // Non-empty text + image: paste text.
+    cx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new("caption".to_string())),
+            image_entry.clone(),
+        ],
+    });
+    input.press(cx, "secondary-v");
+    assert_eq!(input.text(cx), "caption");
+    let events = input.take_events(cx);
+    assert!(!events.iter().any(|(name, _)| name == "topPaste"));
+
+    // Empty text + image: paste image.
+    cx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::String(gpui::ClipboardString::new(String::new())),
+            image_entry,
+        ],
+    });
+    input.press(cx, "secondary-v");
+    assert_eq!(input.text(cx), "caption");
+    let events = input.take_events(cx);
+    let (_, payload) = events
+        .iter()
+        .find(|(name, _)| name == "topPaste")
+        .expect("empty text entry must fall back to pasting clipboard image");
+    let path = file_uri_to_path(payload["files"][0]["uri"].as_str().unwrap());
+    let _ = std::fs::remove_file(path);
+}
+
+#[gpui::test]
+fn show_text_menu_enables_paste_for_image_only_clipboard(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    let fake = std::rc::Rc::new(crate::desktop::context_menu::FakeContextMenu::new());
+    cx.update(|app| {
+        app.set_global(crate::desktop::context_menu::FakeContextMenuGlobal(
+            fake.clone(),
+        ));
+        app.set_global(crate::desktop::context_menu::ContextMenuPresenterGlobal(
+            fake.clone(),
+        ));
+    });
+
+    // Empty clipboard -> Paste disabled.
+    cx.write_to_clipboard(gpui::ClipboardItem { entries: vec![] });
+    cx.update_window(input.window, |_, window, app| {
+        assert!(super::input::show_text_menu(
+            1,
+            point(px(10.0), px(10.0)),
+            window,
+            app
+        ));
+    })
+    .unwrap();
+    let empty_model = cx.update(|app| crate::desktop::context_menu::fake_model(app).unwrap());
+    let paste_disabled = empty_model["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "paste")
+        .unwrap()["enabled"]
+        .as_bool()
+        .unwrap();
+    assert!(!paste_disabled, "Paste must be disabled on empty clipboard");
+
+    // Image-only clipboard -> Paste enabled.
+    let png = encode_test_image(2, 2, image::ImageFormat::Png);
+    cx.write_to_clipboard(clipboard_image_item(png, gpui::ImageFormat::Png));
+    cx.update_window(input.window, |_, window, app| {
+        assert!(super::input::show_text_menu(
+            1,
+            point(px(10.0), px(10.0)),
+            window,
+            app
+        ));
+    })
+    .unwrap();
+    let image_model = cx.update(|app| crate::desktop::context_menu::fake_model(app).unwrap());
+    let paste_enabled = image_model["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "paste")
+        .unwrap()["enabled"]
+        .as_bool()
+        .unwrap();
+    assert!(
+        paste_enabled,
+        "Paste must be enabled when clipboard contains an image"
+    );
+}
+
+#[gpui::test]
+fn cmd_or_ctrl_v_with_app_menu_pastes_text_and_image_once(cx: &mut TestAppContext) {
+    cx.update(|app| crate::desktop::app_menu::install(app, "Tester", false));
+    let input = mount(
+        cx,
+        Spec {
+            text: "a",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    // Text paste through app_menu must insert once (no double paste).
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("bc".to_string()));
+    input.press(cx, "secondary-v");
+    cx.run_until_parked();
+    assert_eq!(input.text(cx), "abc");
+    let text_events = input.take_events(cx);
+    assert_eq!(
+        text_events
+            .iter()
+            .filter(|(name, _)| name == "topChange")
+            .count(),
+        1,
+        "text paste with app_menu must emit exactly one topChange, got {text_events:?}"
+    );
+
+    // Image paste through app_menu must emit exactly one topPaste.
+    let png = encode_test_image(3, 3, image::ImageFormat::Png);
+    cx.write_to_clipboard(clipboard_image_item(png, gpui::ImageFormat::Png));
+    input.press(cx, "secondary-v");
+    cx.run_until_parked();
+    assert_eq!(input.text(cx), "abc");
+    let img_events = input.take_events(cx);
+    let paste_events: Vec<_> = img_events
+        .iter()
+        .filter(|(name, _)| name == "topPaste")
+        .collect();
+    assert_eq!(
+        paste_events.len(),
+        1,
+        "image paste with app_menu must emit exactly one topPaste, got {img_events:?}"
+    );
+    let path = file_uri_to_path(paste_events[0].1["files"][0]["uri"].as_str().unwrap());
+    let _ = std::fs::remove_file(path);
+}
+
+#[gpui::test]
+fn read_only_text_input_ignores_text_and_image_paste(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "locked",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    let mut update = op(MountKind::Update);
+    update.tag = 1;
+    update.component = "TextInput";
+    update.extension_props_json = serde_json::json!({
+        "text": "locked",
+        "multiline": true,
+        "editable": false,
+        "eventCount": 0,
+    })
+    .to_string();
+    apply(cx, &input.store, vec![update]);
+    input.take_events(cx);
+
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("nope".to_string()));
+    input.press(cx, "secondary-v");
+    assert_eq!(input.text(cx), "locked");
+    let text_events = input.take_events(cx);
+    assert!(
+        !text_events
+            .iter()
+            .any(|(name, _)| name == "topChange" || name == "topPaste"),
+        "non-editable TextInput must not emit topChange or topPaste, got {text_events:?}"
+    );
+
+    let png = encode_test_image(2, 2, image::ImageFormat::Png);
+    cx.write_to_clipboard(clipboard_image_item(png, gpui::ImageFormat::Png));
+    input.press(cx, "secondary-v");
+    assert_eq!(input.text(cx), "locked");
+    assert!(
+        !input
+            .take_events(cx)
+            .iter()
+            .any(|(name, _)| name == "topPaste"),
+        "non-editable TextInput must not emit topPaste"
+    );
+}

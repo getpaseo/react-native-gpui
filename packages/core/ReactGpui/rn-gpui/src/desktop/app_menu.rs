@@ -154,7 +154,9 @@ pub fn handle_accelerator(
         state
             .accelerators
             .iter()
-            .find(|(bound, _)| bound == keystroke)
+            .find(|(bound, _)| {
+                keystroke.should_match(&gpui::KeybindingKeystroke::from_keystroke(bound.clone()))
+            })
             .map(|(_, action)| action.clone())
     };
     if std::env::var_os("RN_GPUI_DEBUG_DESKTOP").is_some() {
@@ -1434,7 +1436,10 @@ pub(crate) fn perform_edit(cx: &mut App, kind: &str, handle: Option<gpui::AnyWin
     // forbids re-entering the same window.
     cx.defer(move |cx| {
         let debug = std::env::var_os("RN_GPUI_DEBUG_DESKTOP").is_some();
-        let Some(window) = handle.or_else(|| cx.active_window()) else {
+        let Some(window) = handle
+            .or_else(|| cx.active_window())
+            .or_else(|| crate::desktop::windows::main_window_handle(cx))
+        else {
             return;
         };
         let Some((tag, boundary)) = focused_text_input(cx, window) else {
@@ -1601,6 +1606,27 @@ mod tests {
         assert_eq!(
             accelerator_action("dev:custom"),
             AcceleratorAction::Press("dev:custom".into())
+        );
+    }
+
+    #[gpui::test]
+    fn handle_accelerator_matches_keystroke_carrying_key_char(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.update(|app| install(app, "Tester", false));
+        let (store, _root) = crate::store::test_support::store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        let mut stroke =
+            gpui::Keystroke::parse_with_os("secondary-v", crate::desktop::keymap::host_os())
+                .unwrap();
+        stroke.key_char = Some("v".to_string());
+        let matched = cx
+            .update_window(window, |_, window, app| {
+                handle_accelerator(app, window, &stroke)
+            })
+            .unwrap();
+        assert!(
+            matched,
+            "menu accelerator must still match when platform keystroke sets key_char"
         );
     }
 }

@@ -2197,6 +2197,44 @@ async fn serve_commands(
                     json!({"set": true})
                 })
             }
+            "clipboardImage" => cx.update(|cx| {
+                match crate::builtins::clipboard::image::read_clipboard_image(
+                    cx.read_from_clipboard().as_ref(),
+                    None,
+                ) {
+                    Ok(Some(image)) => json!({
+                        "hasImage": true,
+                        "mimeType": image.mime_type,
+                        "width": image.width,
+                        "height": image.height,
+                        "data": image.data,
+                    }),
+                    Ok(None) => json!({"hasImage": false}),
+                    Err(error) => json!({"hasImage": false, "error": error}),
+                }
+            }),
+            "setClipboardImage" => {
+                let decoded = if let Some(base64) = params.get("base64").and_then(Value::as_str) {
+                    crate::builtins::clipboard::image::decode_base64_image(base64)
+                } else if let Some(path) = params.get("path").and_then(Value::as_str) {
+                    std::fs::read(path)
+                        .map_err(|error| format!("failed to read clipboard image file: {error}"))
+                        .and_then(crate::builtins::clipboard::image::image_from_bytes)
+                } else {
+                    Err("setClipboardImage requires `base64` or `path`".to_string())
+                };
+                match decoded {
+                    Ok(image) => {
+                        let mime = image.format.mime_type();
+                        let len = image.bytes.len();
+                        cx.update(|cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+                            json!({"set": true, "mimeType": mime, "bytes": len})
+                        })
+                    }
+                    Err(error) => json!({"set": false, "error": error}),
+                }
+            }
             "contextMenuPresenter" => {
                 cx.update(|cx| json!({"presenter": crate::desktop::context_menu::presenter_name(cx)}))
             }

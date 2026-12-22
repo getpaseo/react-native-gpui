@@ -2082,16 +2082,34 @@ fn handle_node_key_down(
     }
     let primary_modifier = if cfg!(target_os = "macos") {
         event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
     } else {
         event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.alt
     };
-    if component == "TextInput"
-        && primary_modifier
-        && event.keystroke.key == "a"
-        && !event.keystroke.modifiers.alt
-    {
-        crate::builtins::textinput::input::select_all_by_tag(tree, tag, window, cx);
-        cx.stop_propagation();
+    if component == "TextInput" && primary_modifier {
+        let shift = event.keystroke.modifiers.shift;
+        match event.keystroke.key.as_str() {
+            "a" if !shift => {
+                crate::builtins::textinput::input::select_all_by_tag(tree, tag, window, cx);
+                cx.stop_propagation();
+            }
+            "c" if !shift => {
+                crate::builtins::textinput::input::copy_selection_by_tag(tree, tag, cx);
+                cx.stop_propagation();
+            }
+            "x" if !shift => {
+                crate::builtins::textinput::input::cut_selection_by_tag(tree, tag, window, cx);
+                cx.stop_propagation();
+            }
+            "v" => {
+                crate::builtins::textinput::input::paste_clipboard_by_tag(tree, tag, window, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
     }
     if component == "TextInput"
         && crate::builtins::textinput::input::handle_key_by_tag(

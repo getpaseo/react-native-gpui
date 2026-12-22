@@ -315,9 +315,8 @@ pub(crate) fn show_text_menu(
     window: &mut Window,
     cx: &mut gpui::App,
 ) -> bool {
-    let can_paste = cx
-        .read_from_clipboard()
-        .is_some_and(|item| item.text().is_some_and(|text| !text.is_empty()));
+    let can_paste =
+        crate::builtins::clipboard::image::has_pasteable_content(cx.read_from_clipboard().as_ref());
     let Some(store) = store_from(cx) else {
         return false;
     };
@@ -623,33 +622,66 @@ pub(crate) fn paste_clipboard_by_tag(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
-    let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-        return false;
-    };
-    if text.is_empty() {
+    let editable = tree
+        .borrow()
+        .nodes
+        .get(&tag)
+        .is_some_and(|node| node.component == "TextInput" && node.input().editable);
+    if !editable {
         return false;
     }
-    let effect = {
-        let mut tree_mut = tree.borrow_mut();
-        let Some(this) = tree_mut.nodes.get_mut(&tag) else {
-            return false;
+    let Some(item) = cx.read_from_clipboard() else {
+        return false;
+    };
+    if let Some(text) = item.text().filter(|text| !text.is_empty()) {
+        let effect = {
+            let mut tree_mut = tree.borrow_mut();
+            let Some(this) = tree_mut.nodes.get_mut(&tag) else {
+                return false;
+            };
+            if this.component != "TextInput" || !this.input().editable {
+                return false;
+            }
+            let max_length = this.input().max_length;
+            let input = this.input_mut();
+            replace_plain_text(
+                &mut input.text,
+                &mut input.selection,
+                &mut input.marked,
+                None,
+                &text,
+                max_length,
+            );
+            this.sync_input_paragraph();
+            build_change_effect(this)
         };
-        if !this.input().editable {
+        finish_input_effect(tree, tag, effect, window, cx);
+        return true;
+    }
+    let Some(image) = crate::builtins::clipboard::image::first_image(&item) else {
+        return false;
+    };
+    let file = match crate::builtins::clipboard::image::materialize_pasted_image(image) {
+        Ok(file) => file,
+        Err(error) => {
+            log::warn!("[textinput] failed to materialize pasted clipboard image: {error}");
             return false;
         }
-        let max_length = this.input().max_length;
-        let input = this.input_mut();
-        replace_plain_text(
-            &mut input.text,
-            &mut input.selection,
-            &mut input.marked,
-            None,
-            &text,
-            max_length,
-        );
-        this.sync_input_paragraph();
-        build_change_effect(this)
     };
+    let mut effect = InputEffect::none();
+    effect.events.push((
+        "topPaste",
+        serde_json::json!({
+            "files": [{
+                "uri": file.uri,
+                "type": file.mime_type,
+                "fileName": file.file_name,
+                "fileSize": file.file_size,
+                "width": file.width,
+                "height": file.height,
+            }],
+        }),
+    ));
     finish_input_effect(tree, tag, effect, window, cx);
     true
 }

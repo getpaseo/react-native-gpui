@@ -14,6 +14,16 @@ import TextInputState from './TextInputState';
 const NativeTextInput = NativeComponentRegistry.get('TextInput', () => ({
   ...RCTTextInputViewConfig,
   uiViewClassName: 'TextInput',
+  directEventTypes: {
+    ...RCTTextInputViewConfig.directEventTypes,
+    topPaste: {
+      registrationName: 'onPaste',
+    },
+  },
+  validAttributes: {
+    ...RCTTextInputViewConfig.validAttributes,
+    onPaste: true,
+  },
 }));
 const Commands = codegenNativeCommands({
   supportedCommands: ['focus', 'blur', 'clear', 'setTextAndSelection'],
