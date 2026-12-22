@@ -949,6 +949,30 @@ export class DesktopApp {
     await this.request('setClipboardText', { text });
   }
 
+  async clipboardImage(): Promise<{
+    hasImage: boolean;
+    mimeType?: string;
+    width?: number;
+    height?: number;
+    data?: string;
+    error?: string;
+  }> {
+    return this.request('clipboardImage');
+  }
+
+  async setClipboardImage(
+    input: string | { base64?: string; path?: string },
+  ): Promise<void> {
+    const params = typeof input === 'string' ? { base64: input } : input;
+    const result = await this.request<{ set: boolean; error?: string }>(
+      'setClipboardImage',
+      params,
+    );
+    if (!result.set) {
+      throw new Error(result.error ?? 'setClipboardImage failed');
+    }
+  }
+
   async contextMenuPresenter(): Promise<{ presenter: string }> {
     return this.request('contextMenuPresenter');
   }

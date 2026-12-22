@@ -175,10 +175,38 @@ export type DesktopWheelEvent = NativeSyntheticEvent<DesktopWheelEventData>;
 export type DesktopContextMenuEvent =
   NativeSyntheticEvent<DesktopContextMenuEventData>;
 
+/** A clipboard file materialized for a `TextInput` `onPaste` event. */
+export interface DesktopPastedFile {
+  /** `file://` URI pointing to the materialized file on disk. */
+  uri: string;
+  /** MIME type such as `image/png` or `image/jpeg`. */
+  type: string;
+  fileName: string;
+  /** File size in bytes. */
+  fileSize: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopPasteEventData {
+  files: DesktopPastedFile[];
+}
+
+export type DesktopPasteEvent = NativeSyntheticEvent<DesktopPasteEventData>;
+
 /** Kept for the name existing code uses. */
 export type ContextMenuEvent = DesktopContextMenuEvent;
 
 declare module 'react-native' {
+  interface TextInputProps {
+    /**
+     * Called when an image is pasted into this input via Cmd/Ctrl+V,
+     * Edit > Paste, or the input's context menu while the clipboard holds an
+     * image with no non-empty text.
+     */
+    onPaste?: (event: DesktopPasteEvent) => void;
+  }
+
   interface ScrollViewProps {
     /**
      * Pins the scroll view to the end of its main axis on initial mount (before
