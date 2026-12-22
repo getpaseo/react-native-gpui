@@ -27,6 +27,7 @@ thread_local! {
     static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static CLAIMED: RefCell<Vec<Keystroke>> = const { RefCell::new(Vec::new()) };
     static HANDLES_EDITS: Cell<bool> = const { Cell::new(true) };
+    static TAKES_TEXT: Cell<bool> = const { Cell::new(false) };
     static SINK: RefCell<Option<Entity<TextSink>>> = const { RefCell::new(None) };
 }
 
@@ -150,6 +151,10 @@ impl InteractiveComponent for Stub {
                 .iter()
                 .any(|key| key.key == keystroke.key && key.modifiers == keystroke.modifiers)
         })
+    }
+
+    fn takes_text(&self, _cx: &App) -> bool {
+        TAKES_TEXT.get()
     }
 
     fn on_key_down(&self, event: &KeyDownEvent, _window: &mut Window, _cx: &mut App) {
@@ -279,6 +284,13 @@ fn stub_node(component: &'static str) -> MountOp {
     framed(node, 36.0)
 }
 
+fn root_node() -> MountOp {
+    let mut root = framed(create(ROOT, "View"), 100.0);
+    root.view.focusable = true;
+    root.view.accessibility_responds_to_interaction = true;
+    root
+}
+
 /// A focusable `View`, as `KeyboardRoot` is, around the stub, with the menu
 /// accelerators and back/forward keys installed as an app installs them.
 fn mount(cx: &mut TestAppContext, component: &'static str) -> Mounted {
@@ -291,6 +303,7 @@ fn mount(cx: &mut TestAppContext, component: &'static str) -> Mounted {
     take_log();
     claim(&[]);
     HANDLES_EDITS.set(true);
+    TAKES_TEXT.set(false);
 
     let (store, _root) = store_with_root(cx);
     let window = store.read_with(cx, |store, _| store.window);
@@ -309,15 +322,12 @@ fn mount(cx: &mut TestAppContext, component: &'static str) -> Mounted {
             .detach();
     });
 
-    let mut root = framed(create(ROOT, "View"), 100.0);
-    root.view.focusable = true;
-    root.view.accessibility_responds_to_interaction = true;
     let mut stub = stub_node(component);
     stub.view.accessibility_responds_to_interaction = true;
     apply(
         cx,
         &store,
-        vec![root, insert(ROOT, -1), stub, insert(STUB, ROOT)],
+        vec![root_node(), insert(ROOT, -1), stub, insert(STUB, ROOT)],
     );
     cx.run_until_parked();
     draw(cx, window);
@@ -375,6 +385,31 @@ impl Mounted {
 
     fn is_open(&self, cx: &mut TestAppContext) -> bool {
         cx.update_window(self.window, |_, _, _| ()).is_ok()
+    }
+
+    /// Has the component take text, and builds both nodes again, `accessible`
+    /// or not.
+    fn take_text(&self, cx: &mut TestAppContext, accessible: bool) {
+        TAKES_TEXT.set(true);
+        let updates = [root_node(), stub_node(RENDERER)].map(|mut node| {
+            node.kind = MountKind::Update;
+            node.view.accessibility_responds_to_interaction = true;
+            node.view.accessible = accessible;
+            node
+        });
+        apply(cx, &self.store, updates.to_vec());
+        draw(cx, self.window);
+        draw(cx, self.window);
+    }
+
+    fn install_shortcuts(&self, cx: &mut TestAppContext, shortcuts: serde_json::Value) {
+        cx.update(|cx| {
+            crate::desktop::keymap::register(cx);
+            let shortcuts = crate::desktop::keymap::parse_shortcuts(&shortcuts).unwrap();
+            crate::desktop::keymap::install(cx, shortcuts);
+        });
+        cx.run_until_parked();
+        draw(cx, self.window);
     }
 
     fn sink(&self, cx: &mut TestAppContext) -> (String, String) {
@@ -473,16 +508,10 @@ fn unclaimed_keys_behave_as_on_any_focused_node(cx: &mut TestAppContext) {
 fn a_claimed_key_beats_an_app_shortcut(cx: &mut TestAppContext) {
     let app = mount(cx, RENDERER);
     app.click_stub(cx);
-    cx.update(|cx| {
-        crate::desktop::keymap::register(cx);
-        let shortcuts = crate::desktop::keymap::parse_shortcuts(&serde_json::json!([
-            {"id": "palette", "keys": "mod+k", "allowInTextInput": true},
-        ]))
-        .unwrap();
-        crate::desktop::keymap::install(cx, shortcuts);
-    });
-    cx.run_until_parked();
-    draw(cx, app.window);
+    app.install_shortcuts(
+        cx,
+        serde_json::json!([{"id": "palette", "keys": "mod+k", "allowInTextInput": true}]),
+    );
 
     claim(&["secondary-k"]);
     app.press(cx, "secondary-k");
@@ -513,6 +542,89 @@ fn edit_commands_reach_the_component_without_a_text_selection(cx: &mut TestAppCo
         app.press(cx, key);
         assert_eq!(take_log(), vec![format!("edit {command}")], "{key}");
     }
+}
+
+#[gpui::test]
+fn an_edit_command_the_component_declines_goes_to_the_text_selection(cx: &mut TestAppContext) {
+    const PARAGRAPH: i32 = 3;
+    let app = mount(cx, RENDERER);
+    app.click_stub(cx);
+    let mut paragraph = create(PARAGRAPH, "Paragraph");
+    paragraph.frame = RectF {
+        x: 0.0,
+        y: 40.0,
+        w: 120.0,
+        h: 40.0,
+    };
+    paragraph.has_paragraph = true;
+    paragraph.paragraph.selectable = true;
+    paragraph.paragraph.fragments = vec![rn_gpui_sys::ffi::TextFragmentFlat {
+        text: "selected".into(),
+        font_size: 16.0,
+        font_weight: 400,
+        ..Default::default()
+    }];
+    apply(cx, &app.store, vec![paragraph, insert(PARAGRAPH, ROOT)]);
+    draw(cx, app.window);
+    cx.update(|cx| crate::builtins::text_select::select_all(PARAGRAPH, cx));
+    HANDLES_EDITS.set(false);
+
+    app.press(cx, "secondary-c");
+
+    assert_eq!(app.focused(cx), Some(STUB));
+    assert_eq!(take_log(), vec!["edit Copy"]);
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("selected"));
+}
+
+#[gpui::test]
+fn paste_without_formatting_reaches_the_component_as_paste(cx: &mut TestAppContext) {
+    let app = mount(cx, RENDERER);
+    app.click_stub(cx);
+    cx.update(|cx| {
+        let menu = serde_json::json!([{"type": "submenu", "label": "Edit", "items": [
+            {"type": "role", "role": "pasteWithoutFormatting"},
+        ]}]);
+        crate::desktop::app_menu::set_application_menu(cx, Some(&menu)).unwrap();
+    });
+    cx.run_until_parked();
+
+    app.press(cx, "secondary-shift-v");
+
+    assert_eq!(take_log(), vec!["edit Paste"]);
+}
+
+#[gpui::test]
+fn a_component_taking_text_types_a_key_that_is_a_shortcut_elsewhere(cx: &mut TestAppContext) {
+    let app = mount(cx, RENDERER);
+    app.click_stub(cx);
+    app.install_shortcuts(cx, serde_json::json!([{"id": "next", "keys": "j"}]));
+
+    app.press(cx, "j");
+    assert_eq!(app.sink(cx).1, "", "the shortcut takes it");
+    assert_eq!(app.take_events(cx), Vec::<String>::new());
+
+    app.take_text(cx, false);
+    app.press(cx, "j");
+    assert_eq!(app.sink(cx).1, "j");
+    assert_eq!(app.take_events(cx), vec![format!("topKeyDown {STUB}")]);
+}
+
+#[gpui::test]
+fn a_component_taking_text_types_space_and_enter_inside_accessible_views(cx: &mut TestAppContext) {
+    let app = mount(cx, RENDERER);
+    app.click_stub(cx);
+    app.take_text(cx, true);
+    TAKES_TEXT.set(false);
+
+    app.press(cx, "space");
+    app.press(cx, "enter");
+    assert_eq!(app.sink(cx).1, "", "each is an accessibility click");
+
+    app.take_text(cx, true);
+    app.press(cx, "space");
+    app.press(cx, "enter");
+    assert_eq!(app.sink(cx).1, " \n");
 }
 
 #[gpui::test]
@@ -587,12 +699,14 @@ fn a_host_component_can_be_interactive(cx: &mut TestAppContext) {
 fn the_test_driver_types_into_the_node(cx: &mut TestAppContext) {
     let app = mount(cx, RENDERER);
 
+    TAKES_TEXT.set(true);
     for (method, params) in [
         ("type", serde_json::json!({"tag": STUB, "text": "a"})),
         (
             "ime",
             serde_json::json!({"tag": STUB, "steps": [{"mark": "に"}, {"commit": "日"}]}),
         ),
+        ("press", serde_json::json!({"key": "x"})),
     ] {
         let reply = crate::test_driver::serve_request(
             serde_json::json!({"id": 1, "method": method, "params": params}),
@@ -604,5 +718,5 @@ fn the_test_driver_types_into_the_node(cx: &mut TestAppContext) {
     }
 
     assert_eq!(app.focused(cx), Some(STUB));
-    assert_eq!(app.sink(cx), ("に".to_string(), "a日".to_string()));
+    assert_eq!(app.sink(cx), ("に".to_string(), "a日x".to_string()));
 }

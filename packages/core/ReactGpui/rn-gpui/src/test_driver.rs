@@ -1618,7 +1618,7 @@ async fn serve_commands(
                     if let Some((position, _)) = crate::builtins::native_root::pointer_target(tag) {
                         return Some(position);
                     }
-                    if !takes_text(store.tree.borrow().nodes.get(&tag)?) {
+                    if !takes_text(store.tree.borrow().nodes.get(&tag)?, cx) {
                         return None;
                     }
                     node_frame(store, tag, cx)
@@ -1684,7 +1684,7 @@ async fn serve_commands(
                     if let Some((position, _)) = crate::builtins::native_root::pointer_target(tag) {
                         return Some(position);
                     }
-                    if !takes_text(store.tree.borrow().nodes.get(&tag)?) {
+                    if !takes_text(store.tree.borrow().nodes.get(&tag)?, cx) {
                         return None;
                     }
                     node_frame(store, tag, cx).map(|frame| {
@@ -2805,8 +2805,11 @@ fn activate_accessibility_probe(window: &gpui::Window) {
     }
 }
 
-fn takes_text(node: &RNNode) -> bool {
-    node.interactive.is_some() || (node.component == "TextInput" && node.input().editable)
+fn takes_text(node: &RNNode, cx: &App) -> bool {
+    match &node.interactive {
+        Some(component) => component.takes_text(cx),
+        None => node.component == "TextInput" && node.input().editable,
+    }
 }
 
 /// The window-space center of a surface-space frame. Pointer events dispatched

@@ -763,7 +763,7 @@ fn finish_node_render(
     let is_text_input = component == "TextInput";
     let mut element = div();
 
-    // Key context (ShortcutScope / renderer / TextInput marker).
+    // Key context (ShortcutScope / renderer / text input marker).
     let key_context = {
         let mut context = gpui::KeyContext::default();
         let mut claimed = false;
@@ -790,7 +790,12 @@ fn finish_node_render(
                 }
             }
         }
-        if is_text_input {
+        let interactive = tree
+            .borrow()
+            .nodes
+            .get(&tag)
+            .and_then(|node| node.interactive.clone());
+        if is_text_input || interactive.is_some_and(|component| component.takes_text(cx)) {
             if let Ok(marker) = gpui::KeyContext::parse(crate::desktop::keymap::TEXT_INPUT_CONTEXT)
             {
                 context.extend(&marker);
@@ -2084,6 +2089,7 @@ fn handle_node_key_down(
     if !event.is_held
         && matches!(event.keystroke.key.as_str(), "enter" | "space")
         && component != "TextInput"
+        && !crate::extensions::interactive::focused_takes_text(window, cx)
         && (accessible
             || matches!(
                 role,

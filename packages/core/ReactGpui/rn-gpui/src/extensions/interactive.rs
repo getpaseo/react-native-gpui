@@ -24,6 +24,15 @@ pub trait InteractiveComponent: 'static {
         false
     }
 
+    /// Whether the component is taking typed text. While true the node counts
+    /// as a text input: a shortcut fires there only if it sets
+    /// `allowInTextInput`, and Space and Enter are not turned into an
+    /// accessibility click. Asked when the node is built and when a key is
+    /// pressed.
+    fn takes_text(&self, _cx: &App) -> bool {
+        false
+    }
+
     /// A claimed key went down.
     fn on_key_down(&self, _event: &KeyDownEvent, _window: &mut Window, _cx: &mut App) {}
 
@@ -61,6 +70,11 @@ pub(crate) fn focused(window: &Window, cx: &App) -> Option<(i32, Rc<dyn Interact
         let component = node.interactive.as_ref()?;
         (node.focus_handle.as_ref() == Some(&focused)).then(|| (tag, component.clone()))
     })
+}
+
+/// Whether the focused node is an interactive one taking typed text.
+pub(crate) fn focused_takes_text(window: &Window, cx: &App) -> bool {
+    focused(window, cx).is_some_and(|(_, component)| component.takes_text(cx))
 }
 
 /// Paints over the node to register the component's input handler.

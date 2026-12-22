@@ -164,7 +164,7 @@ impl EditCommand {
             "redo" => Some(Self::Redo),
             "cut" => Some(Self::Cut),
             "copy" => Some(Self::Copy),
-            "paste" => Some(Self::Paste),
+            "paste" | "pasteWithoutFormatting" => Some(Self::Paste),
             "selectAll" => Some(Self::SelectAll),
             _ => None,
         }
