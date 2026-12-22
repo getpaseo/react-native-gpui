@@ -7,6 +7,14 @@ All upstream props work as documented in the [React Native ScrollView reference]
 
 ## Desktop props
 
+### `pinToEnd`
+
+```tsx
+<ScrollView pinToEnd />
+```
+
+When `true`, the scroll view mounts at the end of its main axis (`maxScroll`) on the very first frame and stays pinned to the end across content and viewport size changes without waiting for a JavaScript `onLayout` → `scrollTo` round-trip. Any user wheel/trackpad scroll that moves away from the end, scrollbar thumb drag, explicit `scrollTo` call, or setting `pinToEnd` to `false` immediately releases the pin so the scroller never fights the user. Toggling `pinToEnd` from `false` to `true` re-arms the pin.
+
 ### `onScrollBarDragStart`, `onScrollBarDrag`, `onScrollBarDragEnd`
 
 ```tsx

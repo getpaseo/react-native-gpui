@@ -967,3 +967,356 @@ fn a_header_redraws_when_the_screen_beneath_it_goes(cx: &mut TestAppContext) {
         "nothing to go back to"
     );
 }
+
+fn pinned_scroll_view(content_height: f32, pin_to_end: Option<bool>) -> Vec<[MountOp; 2]> {
+    let pin_field = match pin_to_end {
+        Some(value) => format!(r#","pinToEnd":{value}"#),
+        None => String::new(),
+    };
+    let mut nodes = vec![
+        node(1, -1, 0, "View", [0.0, 0.0, 200.0, 100.0], |_| {}),
+        node(2, 1, 0, "ScrollView", [0.0, 0.0, 200.0, 100.0], |op| {
+            op.extension_props_json = format!(
+                r#"{{"contentWidth":200,"contentHeight":{content_height},"scrollEventThrottle":16{pin_field}}}"#
+            );
+            op.view.background_color = 0xff20_2020;
+        }),
+    ];
+    let rows = (content_height / ROW_HEIGHT).ceil() as i32;
+    for row in 0..rows {
+        let tag = 100 + row * 10;
+        nodes.push(node(
+            tag,
+            2,
+            row,
+            "View",
+            [0.0, row as f32 * ROW_HEIGHT, 200.0, ROW_HEIGHT],
+            |op| op.view.background_color = 0xff40_4040,
+        ));
+    }
+    nodes
+}
+
+fn update_scroll_view(
+    cx: &mut TestAppContext,
+    store: &Entity<ViewStore>,
+    content_height: f32,
+    pin_to_end: Option<bool>,
+) {
+    let pin_field = match pin_to_end {
+        Some(value) => format!(r#","pinToEnd":{value}"#),
+        None => String::new(),
+    };
+    let [mut update, _] = node(2, 1, 0, "ScrollView", [0.0, 0.0, 200.0, 100.0], |op| {
+        op.extension_props_json = format!(
+            r#"{{"contentWidth":200,"contentHeight":{content_height},"scrollEventThrottle":16{pin_field}}}"#
+        );
+        op.view.background_color = 0xff20_2020;
+        op.props_changed = true;
+    });
+    update.kind = MountKind::Update;
+    apply_ops(cx, store, vec![update]);
+    frame(cx, store);
+}
+
+fn scroll_events(
+    cx: &mut TestAppContext,
+    store: &Entity<ViewStore>,
+) -> Vec<(i32, serde_json::Value)> {
+    cx.run_until_parked();
+    cx.read_entity(store, |store, _| store.host.take_dispatched_events())
+        .into_iter()
+        .filter(|(_, name, _)| name == "topScroll")
+        .map(|(tag, _, payload)| (tag, payload))
+        .collect()
+}
+
+#[gpui::test]
+fn pin_to_end_paints_frame_1_at_bottom_without_intermediate_zero_frame(cx: &mut TestAppContext) {
+    let content_height = ROWS as f32 * ROW_HEIGHT;
+    let max_scroll_y = content_height - 100.0;
+    let store = mount(cx, pinned_scroll_view(content_height, Some(true)));
+
+    let offset = store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx));
+    assert!(
+        (offset.y - max_scroll_y).abs() < 0.5,
+        "Frame 1 must paint at max_scroll_y={max_scroll_y}, got y={}",
+        offset.y
+    );
+
+    let first_row_renders = store.read_with(cx, |store, cx| store.node_render_count(100, cx));
+    let last_row_tag = 100 + (ROWS - 1) * 10;
+    let last_row_renders =
+        store.read_with(cx, |store, cx| store.node_render_count(last_row_tag, cx));
+    assert_eq!(
+        first_row_renders, 0,
+        "top row must be culled on Frame 1 (never painted at y=0)"
+    );
+    assert!(
+        last_row_renders >= 1,
+        "bottom row must be painted on Frame 1"
+    );
+
+    let dispatched = scroll_events(cx, &store);
+    let last_y = dispatched
+        .iter()
+        .filter(|(tag, _)| *tag == 2)
+        .filter_map(|(_, payload)| payload["contentOffset"]["y"].as_f64())
+        .last();
+    assert_eq!(
+        last_y,
+        Some(f64::from(max_scroll_y)),
+        "onScroll must synchronize pinned offset to JS"
+    );
+}
+
+#[gpui::test]
+fn pin_to_end_follows_content_growth_and_shrink_while_pinned(cx: &mut TestAppContext) {
+    let store = mount(cx, pinned_scroll_view(50.0, Some(true)));
+    assert_eq!(
+        store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y),
+        0.0
+    );
+
+    update_scroll_view(cx, &store, 800.0, Some(true));
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 700.0).abs() < 0.5
+    );
+
+    update_scroll_view(cx, &store, 1500.0, Some(true));
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 1400.0).abs() < 0.5
+    );
+
+    update_scroll_view(cx, &store, 900.0, Some(true));
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 800.0).abs() < 0.5
+    );
+}
+
+#[gpui::test]
+fn pin_to_end_releases_on_user_wheel_scroll_up_and_does_not_snap_back(cx: &mut TestAppContext) {
+    let store = mount(cx, pinned_scroll_view(2000.0, Some(true)));
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 1900.0).abs() < 0.5
+    );
+
+    // Downward wheel bump while already at bottom must not disarm the pin.
+    wheel(cx, &store, 20.0, 20.0, 40.0);
+    frame(cx, &store);
+    update_scroll_view(cx, &store, 2200.0, Some(true));
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 2100.0).abs() < 0.5,
+        "downward wheel at bottom must keep pin active"
+    );
+
+    // Upward wheel scroll immediately releases the pin.
+    wheel(cx, &store, 20.0, 20.0, -60.0);
+    frame(cx, &store);
+    let after_scroll = store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y);
+    assert!(
+        (after_scroll - 2040.0).abs() < 1.0,
+        "expected upward wheel to land at ~2040, got {after_scroll}"
+    );
+
+    // Subsequent content growth must NOT snap back to the bottom.
+    update_scroll_view(cx, &store, 2600.0, Some(true));
+    let after_growth = store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y);
+    assert!(
+        (after_growth - after_scroll).abs() < 1.0,
+        "released pin must not snap back on growth: got {after_growth}, expected {after_scroll}"
+    );
+}
+
+#[gpui::test]
+fn pin_to_end_releases_on_explicit_scroll_to_and_rearms_on_false_to_true(cx: &mut TestAppContext) {
+    let store = mount(cx, pinned_scroll_view(2000.0, Some(true)));
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 1900.0).abs() < 0.5
+    );
+
+    // scrollToEnd while pinned keeps pin active.
+    let tree = store.read_with(cx, |store, _| store.tree.clone());
+    cx.update(|cx| {
+        crate::node_view::scroll_command_by_tag(
+            &tree,
+            2,
+            "scrollToEnd",
+            &serde_json::json!([false]),
+            cx,
+        );
+    });
+    frame(cx, &store);
+    update_scroll_view(cx, &store, 2200.0, Some(true));
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 2100.0).abs() < 0.5,
+        "scrollToEnd must not disarm an active pin"
+    );
+
+    // Explicit scrollTo releases the pin immediately.
+    cx.update(|cx| {
+        crate::node_view::scroll_command_by_tag(
+            &tree,
+            2,
+            "scrollTo",
+            &serde_json::json!([0, 300, false]),
+            cx,
+        );
+    });
+    frame(cx, &store);
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 300.0).abs() < 0.5
+    );
+
+    update_scroll_view(cx, &store, 2600.0, Some(true));
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 300.0).abs() < 0.5,
+        "explicit scrollTo must release pin"
+    );
+
+    // Toggling pinToEnd false -> true re-arms and snaps to the new end.
+    update_scroll_view(cx, &store, 2600.0, Some(false));
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 300.0).abs() < 0.5
+    );
+    update_scroll_view(cx, &store, 2600.0, Some(true));
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 2500.0).abs() < 0.5,
+        "false -> true transition must re-arm and snap to end"
+    );
+
+    update_scroll_view(cx, &store, 2800.0, Some(true));
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 2700.0).abs() < 0.5
+    );
+}
+
+#[gpui::test]
+fn default_scroll_view_without_pin_to_end_starts_at_zero(cx: &mut TestAppContext) {
+    let store = mount(cx, pinned_scroll_view(2000.0, None));
+    assert_eq!(
+        store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y),
+        0.0
+    );
+    assert!(store.read_with(cx, |store, cx| store.node_render_count(100, cx)) >= 1);
+    assert_eq!(
+        store.read_with(cx, |store, cx| store.node_render_count(490, cx)),
+        0
+    );
+
+    update_scroll_view(cx, &store, 2500.0, None);
+    assert_eq!(
+        store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y),
+        0.0
+    );
+}
+
+#[gpui::test]
+fn pin_to_end_works_on_horizontal_scroll_view(cx: &mut TestAppContext) {
+    let store = mount(
+        cx,
+        vec![
+            node(1, -1, 0, "View", [0.0, 0.0, 200.0, 100.0], |_| {}),
+            node(2, 1, 0, "ScrollView", [0.0, 0.0, 200.0, 100.0], |op| {
+                op.extension_props_json = r#"{"horizontal":true,"contentWidth":1000,"contentHeight":100,"pinToEnd":true}"#.to_string();
+                op.view.background_color = 0xff20_2020;
+            }),
+        ],
+    );
+    let offset = store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx));
+    assert!(
+        (offset.x - 800.0).abs() < 0.5 && offset.y.abs() < 0.5,
+        "expected horizontal pin at (800, 0), got ({}, {})",
+        offset.x,
+        offset.y
+    );
+}
+
+#[gpui::test]
+fn pin_to_end_follows_viewport_resize_and_defers_while_trackpad_dragging(cx: &mut TestAppContext) {
+    let store = mount(cx, pinned_scroll_view(2000.0, Some(true)));
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 1900.0).abs() < 0.5
+    );
+
+    // Viewport grows taller (e.g. composer collapses): max_scroll shrinks from 1900 to 1800.
+    let [mut resize, _] = node(2, 1, 0, "ScrollView", [0.0, 0.0, 200.0, 200.0], |op| {
+        op.extension_props_json =
+            r#"{"contentWidth":200,"contentHeight":2000,"scrollEventThrottle":16,"pinToEnd":true}"#
+                .to_string();
+        op.view.background_color = 0xff20_2020;
+        op.props_changed = true;
+    });
+    resize.kind = MountKind::Update;
+    apply_ops(cx, &store, vec![resize]);
+    frame(cx, &store);
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 1800.0).abs() < 0.5,
+        "viewport resize while pinned must keep end aligned"
+    );
+
+    // Trackpad drag starts at the bottom (downward delta >= AXIS_LOCK_SLOP so the vertical axis
+    // latches without moving off the end): content growth mid-drag must not yank the offset while
+    // the user's fingers are on the trackpad.
+    let window = store.read_with(cx, |store, _| store.window);
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: point(px(20.0), px(20.0)),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-6.0))),
+                modifiers: Default::default(),
+                touch_phase: gpui::TouchPhase::Started,
+                source: gpui::ScrollSource::Pointer,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    frame(cx, &store);
+
+    let [mut grow_mid_drag, _] = node(2, 1, 0, "ScrollView", [0.0, 0.0, 200.0, 200.0], |op| {
+        op.extension_props_json =
+            r#"{"contentWidth":200,"contentHeight":2300,"scrollEventThrottle":16,"pinToEnd":true}"#
+                .to_string();
+        op.view.background_color = 0xff20_2020;
+        op.props_changed = true;
+    });
+    grow_mid_drag.kind = MountKind::Update;
+    apply_ops(cx, &store, vec![grow_mid_drag]);
+    frame(cx, &store);
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 1800.0).abs() < 0.5,
+        "content growth during active trackpad drag must not yank the scroll offset"
+    );
+
+    // Ending the gesture without scrolling away from the end lets the next layout re-sync to end.
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: point(px(20.0), px(20.0)),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+                modifiers: Default::default(),
+                touch_phase: gpui::TouchPhase::Ended,
+                source: gpui::ScrollSource::Pointer,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    frame(cx, &store);
+
+    let [mut grow_after_drag, _] = node(2, 1, 0, "ScrollView", [0.0, 0.0, 200.0, 200.0], |op| {
+        op.extension_props_json =
+            r#"{"contentWidth":200,"contentHeight":2400,"scrollEventThrottle":16,"pinToEnd":true}"#
+                .to_string();
+        op.view.background_color = 0xff20_2020;
+        op.props_changed = true;
+    });
+    grow_after_drag.kind = MountKind::Update;
+    apply_ops(cx, &store, vec![grow_after_drag]);
+    frame(cx, &store);
+    assert!(
+        (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 2200.0).abs() < 0.5,
+        "ending a non-moving drag at the end must keep pin active"
+    );
+}

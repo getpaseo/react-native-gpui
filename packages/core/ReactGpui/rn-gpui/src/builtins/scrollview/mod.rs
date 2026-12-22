@@ -40,6 +40,10 @@ impl ComponentRenderer for ScrollViewRenderer {
             snap: crate::scroll_snap::SnapSpec::from_props(props),
             deceleration: crate::scroll_momentum::deceleration_from(props),
             event_throttle_ms: number("scrollEventThrottle"),
+            pin_to_end: props
+                .get("pinToEnd")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 }

@@ -813,6 +813,7 @@ pub(crate) fn scroll_command_by_tag(
                     number(0).map_or(current.x, |x| x as f32).clamp(0.0, max.0),
                     number(1).map_or(current.y, |y| y as f32).clamp(0.0, max.1),
                 );
+                node.parts_mut().pin_to_end_active.set(false);
                 Action::ScrollTo(target, flag(2))
             }
             "scrollToEnd" => {
@@ -969,6 +970,61 @@ pub(crate) fn set_scroll_offset_by_tag(
             },
         );
     }
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(SCROLL_STATE_SYNC_DELAY)
+            .await;
+        if sync_generation.get() == generation && pending.replace(false) {
+            let offset = position.get();
+            host.set_scroll_offset(tag, offset.x, offset.y);
+        }
+    })
+    .detach();
+    true
+}
+
+/// Snaps a `pinToEnd` scroll view synchronously during mount batch application
+/// before Frame 1 paints, without triggering a redundant notification or
+/// flashing the scroll indicator.
+pub(crate) fn pin_scroll_to_end_by_tag(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    offset: Point<f32>,
+    host: &crate::host::Host,
+    cx: &mut App,
+) -> bool {
+    let info = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(node) = tree_mut.nodes.get_mut(&tag) else {
+            return false;
+        };
+        let content = node.scroll.as_ref().map_or((0.0, 0.0), |s| s.content_size);
+        let event = node.scroll.as_ref().and_then(|s| s.event.clone());
+        let viewport = (node.frame.w, node.frame.h);
+        let parts = node.parts_mut();
+        parts.gesture.borrow_mut().generation += 1;
+        parts.programmatic.set(true);
+        parts.position.set(offset);
+        crate::live_scroll::publish(tag, offset.x, offset.y);
+        parts.handle_stale = true;
+        let generation = parts.sync_generation.get() + 1;
+        parts.sync_generation.set(generation);
+        parts.sync_pending.set(true);
+        (
+            content,
+            event,
+            viewport,
+            generation,
+            parts.position.clone(),
+            parts.sync_generation.clone(),
+            parts.sync_pending.clone(),
+        )
+    };
+    let (content, event, viewport, generation, position, sync_generation, pending) = info;
+    if let Some(event_name) = &event {
+        host.dispatch_event(tag, event_name, &scroll_payload(offset, content, viewport));
+    }
+    let host = host.clone();
     cx.spawn(async move |cx| {
         cx.background_executor()
             .timer(SCROLL_STATE_SYNC_DELAY)
@@ -1383,9 +1439,11 @@ impl RNNode {
             crate::builtins::textinput::input::TextInputProps::from_json(&op.extension_props_json);
         let extension_props = crate::extensions::parse_extension_props(&op.extension_props_json);
         let scroll = crate::extensions::component_scroll(&op.component, &extension_props);
-        let scroll_parts = scroll
-            .as_ref()
-            .map(|scroll| Box::new(ScrollParts::at(point(scroll.offset.0, scroll.offset.1))));
+        let scroll_parts = scroll.as_ref().map(|scroll| {
+            let parts = ScrollParts::at(point(scroll.offset.0, scroll.offset.1));
+            parts.pin_to_end_active.set(scroll.pin_to_end);
+            Box::new(parts)
+        });
         let (host_component, host_container, mask_children) =
             Self::create_host_component(op, &host_reports, surface_id, app);
         let frame =
@@ -1674,6 +1732,8 @@ impl RNNode {
             self.sync_input_paragraph();
         }
         if let Some(next) = crate::extensions::component_scroll(&op.component, &extension_props) {
+            let was_pinned = self.scroll.as_ref().is_some_and(|prev| prev.pin_to_end);
+            let now_pinned = next.pin_to_end;
             if let Some(previous) = &mut self.scroll {
                 previous.content_size = next.content_size;
                 previous.horizontal = next.horizontal;
@@ -1683,10 +1743,17 @@ impl RNNode {
                 previous.snap = next.snap;
                 previous.deceleration = next.deceleration;
                 previous.event_throttle_ms = next.event_throttle_ms;
+                previous.pin_to_end = next.pin_to_end;
             } else {
                 self.scroll = Some(Box::new(next));
             }
-            self.parts_mut().handle_stale = true;
+            let parts = self.parts_mut();
+            parts.handle_stale = true;
+            if !now_pinned {
+                parts.pin_to_end_active.set(false);
+            } else if !was_pinned {
+                parts.pin_to_end_active.set(true);
+            }
         }
         let pending_host = self.prepare_host_update(op);
         if op.props_changed {
@@ -2737,6 +2804,31 @@ impl RNNode {
         )
     }
 
+    pub(crate) fn is_end_pin_active(&self) -> bool {
+        self.scroll.as_ref().is_some_and(|s| s.pin_to_end)
+            && self.scroll_parts.as_ref().is_some_and(|parts| {
+                parts.pin_to_end_active.get() && !parts.gesture.borrow().dragging
+            })
+    }
+
+    pub(crate) fn end_pin_target(&self) -> Option<Point<f32>> {
+        if !self.is_end_pin_active() {
+            return None;
+        }
+        let scroll = self.scroll.as_ref()?;
+        let current = self.scroll_offset();
+        let max = self.max_scroll();
+        let target = if scroll.horizontal {
+            point(max.0, current.y)
+        } else {
+            point(current.x, max.1)
+        };
+        if (target.x - current.x).abs() < 0.01 && (target.y - current.y).abs() < 0.01 {
+            return None;
+        }
+        Some(target)
+    }
+
     pub(crate) fn scroll_indicator_shown(&self, cx: &App) -> bool {
         self.scroll_parts
             .as_ref()
@@ -3596,6 +3688,7 @@ pub(crate) struct ScrollParts {
     pub(crate) handle: gpui::ScrollHandle,
     pub(crate) handle_stale: bool,
     pub(crate) gesture: Rc<std::cell::RefCell<ScrollGesture>>,
+    pub(crate) pin_to_end_active: Rc<Cell<bool>>,
 }
 
 impl ScrollParts {
@@ -3614,6 +3707,7 @@ impl ScrollParts {
             handle: gpui::ScrollHandle::new(),
             handle_stale: true,
             gesture: Rc::default(),
+            pin_to_end_active: Rc::new(Cell::new(false)),
         }
     }
 }
@@ -3855,6 +3949,7 @@ pub(crate) struct DirectScroller {
     horizontal: bool,
     snap: Option<crate::scroll_snap::SnapSpec>,
     gesture: Rc<std::cell::RefCell<ScrollGesture>>,
+    pin_to_end_active: Rc<Cell<bool>>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     deceleration: f32,
     redraws: Option<WeakEntity<RNBoundaryView>>,
@@ -3878,6 +3973,7 @@ impl DirectScroller {
         horizontal: bool,
         snap: Option<crate::scroll_snap::SnapSpec>,
         gesture: Rc<std::cell::RefCell<ScrollGesture>>,
+        pin_to_end_active: Rc<Cell<bool>>,
         deceleration: f32,
         redraws: Option<WeakEntity<RNBoundaryView>>,
         tree: Rc<RefCell<NodeTree>>,
@@ -3897,6 +3993,7 @@ impl DirectScroller {
             horizontal,
             snap,
             gesture,
+            pin_to_end_active,
             deceleration,
             redraws,
             tree,
@@ -3994,6 +4091,7 @@ impl DirectScroller {
         };
 
         if moved {
+            self.pin_to_end_active.set(false);
             self.position.set(next);
             self.handle.set_offset(point(
                 px(-next.x * self.scale.0),
@@ -4030,6 +4128,7 @@ impl DirectScroller {
         if (next.x - old.x).abs() < 0.01 && (next.y - old.y).abs() < 0.01 {
             return;
         }
+        self.pin_to_end_active.set(false);
         self.position.set(next);
         self.handle.set_offset(point(
             px(-next.x * self.scale.0),

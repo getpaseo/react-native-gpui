@@ -630,6 +630,10 @@ pub struct ScrollSpec {
     /// The least time, in milliseconds, between two scroll events; zero or
     /// one frame lets every change through.
     pub event_throttle_ms: f32,
+    /// Pins the scroll offset to the end of the main axis on mount and across
+    /// content or viewport layout changes until released by user scrolling, an
+    /// explicit `scrollTo`, or the prop turning off.
+    pub pin_to_end: bool,
 }
 
 /// Paints one component name.

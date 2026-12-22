@@ -141,6 +141,7 @@ export const __INTERNAL_VIEW_CONFIG: PartialViewConfig =
           maximumZoomScale: true,
           minimumZoomScale: true,
           pagingEnabled: true,
+          pinToEnd: true,
           pinchGestureEnabled: true,
           scrollEnabled: true,
           scrollEventThrottle: true,

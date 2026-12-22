@@ -250,6 +250,7 @@ std::string parseLoomScrollView(
   tail.boolean("horizontal", horizontal);
   tail.boolean("enabled", read<bool>(context, props, "scrollEnabled", true));
   tail.boolean("indicator", horizontal ? horizontalIndicator : vertical);
+  tail.boolean("pinToEnd", read<bool>(context, props, "pinToEnd", false));
   body += "," + tail.body();
   return body;
 }

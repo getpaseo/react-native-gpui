@@ -39,6 +39,7 @@ std::string scrollViewPropsJson(
     object["snapToInterval"] = props->snapToInterval;
     object["snapToStart"] = props->snapToStart;
     object["snapToEnd"] = props->snapToEnd;
+    object["pinToEnd"] = props->pinToEnd;
     object["disableIntervalMomentum"] = props->disableIntervalMomentum;
     folly::dynamic offsets = folly::dynamic::array;
     for (const auto offset : props->snapToOffsets) {

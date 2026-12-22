@@ -250,6 +250,9 @@ pub(crate) struct NodeTree {
     /// `ScrollView` after each mount batch regardless of insertion order or
     /// viewport culling.
     pub(crate) scrollbars: HashSet<i32>,
+    /// Mounted `ScrollView` node tags that have `pinToEnd` enabled, kept in a
+    /// side set so batches without pinned scrollers pay zero node scans.
+    pub(crate) pinned_scrolls: HashSet<i32>,
     /// Cached per-node enclosing boundary tag (`Some(boundary_tag)` for the
     /// nearest strict ancestor boundary, or `None` => `SurfaceRootView`).
     pub(crate) enclosing_boundary: HashMap<i32, Option<i32>>,
@@ -270,6 +273,7 @@ impl NodeTree {
             root_tags: HashMap::new(),
             portal_tags: HashSet::new(),
             scrollbars: HashSet::new(),
+            pinned_scrolls: HashSet::new(),
             enclosing_boundary: HashMap::new(),
             roots: HashMap::new(),
             focused_tag: Rc::new(Cell::new(None)),
