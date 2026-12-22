@@ -125,6 +125,8 @@ pub struct ViewStore {
     resizes_in_flight: HashMap<i32, std::time::Instant>,
     pending_resizes: HashMap<i32, (f32, f32, f32)>,
     sent_sizes: HashMap<i32, (f32, f32)>,
+    #[cfg(test)]
+    last_batch_deleted_nodes: usize,
 }
 
 impl ViewStore {
@@ -187,6 +189,8 @@ impl ViewStore {
             resizes_in_flight: HashMap::new(),
             pending_resizes: HashMap::new(),
             sent_sizes: HashMap::new(),
+            #[cfg(test)]
+            last_batch_deleted_nodes: 0,
         }
     }
 
@@ -1473,6 +1477,14 @@ impl ViewStore {
         });
         self.schedule_hover_retarget(cx);
         crate::builtins::native_root::draw_settling_now(target, cx);
+        #[cfg(test)]
+        {
+            self.last_batch_deleted_nodes = deleted_count;
+        }
+        let _ = crate::desktop::memory_pressure::maybe_relieve_malloc_after_unmount(
+            deleted_count,
+            cx.background_executor(),
+        );
     }
 
     fn capture_scroll_anchors(&self) -> Vec<ScrollAnchor> {
@@ -4633,6 +4645,51 @@ mod test_app_context_tests {
         assert!(
             post_trim_bytes <= (4 << 20),
             "bulk unmount should trim TextService to <= 4 MiB, got {post_trim_bytes}"
+        );
+    }
+
+    #[gpui::test]
+    fn bulk_unmount_counts_only_mounted_deletes_and_handles_relief_threshold(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, _root) = store_with_root(cx);
+        let threshold = crate::desktop::memory_pressure::BULK_UNMOUNT_DELETE_THRESHOLD as i32;
+
+        // Mount `threshold - 1` nodes under root tag 1, then delete them plus one nonexistent tag.
+        let mut mount_below = vec![create(1, "View"), insert(1, -1)];
+        let mut delete_below = Vec::new();
+        for i in 0..(threshold - 1) {
+            let tag = 10 + i;
+            mount_below.push(create(tag, "View"));
+            mount_below.push(insert(tag, 1));
+            delete_below.push(delete(tag));
+        }
+        // Nonexistent tag must not inflate the deleted node count.
+        delete_below.push(delete(999_999));
+        apply(cx, &store, mount_below);
+        apply(cx, &store, delete_below);
+        let below_count = cx.read_entity(&store, |store, _| store.last_batch_deleted_nodes);
+        assert_eq!(
+            below_count,
+            crate::desktop::memory_pressure::BULK_UNMOUNT_DELETE_THRESHOLD - 1
+        );
+
+        // Now mount and delete exactly `threshold` nodes in a single batch.
+        let mut mount_at = Vec::new();
+        let mut delete_at = Vec::new();
+        for i in 0..threshold {
+            let tag = 10_000 + i;
+            mount_at.push(create(tag, "View"));
+            mount_at.push(insert(tag, 1));
+            delete_at.push(delete(tag));
+        }
+        apply(cx, &store, mount_at);
+        apply(cx, &store, delete_at);
+        cx.run_until_parked();
+        let at_count = cx.read_entity(&store, |store, _| store.last_batch_deleted_nodes);
+        assert_eq!(
+            at_count,
+            crate::desktop::memory_pressure::BULK_UNMOUNT_DELETE_THRESHOLD
         );
     }
 }

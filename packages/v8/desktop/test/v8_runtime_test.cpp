@@ -210,10 +210,37 @@ int main() {
         (std::strstr(flags, "--max-old-space-size") ||
          std::strstr(flags, "--max_old_space_size"));
     if (!hasOverride) {
-      EXPECT(stats.heap_size_limit() <= 640ULL * 1024 * 1024);
+      EXPECT(stats.heap_size_limit() <= 512ULL * 1024 * 1024);
     } else {
       EXPECT(stats.heap_size_limit() > 640ULL * 1024 * 1024);
     }
+  }
+  // Active-session pressure heuristic: triggers kModerate once per cooldown for
+  // bloated or high-physical heaps, and ignores small, tight, or in-cooldown
+  // heaps.
+  {
+    constexpr size_t MiB = 1024ULL * 1024;
+    rngpui::v8engine::ActivePressurePolicy policy;
+    // Small heap even with 3x bloat must not trigger.
+    EXPECT(!policy.shouldNotify({96 * MiB, 32 * MiB, 96 * MiB}, 10000));
+    // Exactly at floor must not trigger.
+    EXPECT(!policy.shouldNotify({128 * MiB, 64 * MiB, 128 * MiB}, 10000));
+    // Above floor but tight (140 / 110 = 1.27x <= 1.5x) and physical <= 160 MiB
+    // must not trigger.
+    EXPECT(!policy.shouldNotify({140 * MiB, 110 * MiB, 140 * MiB}, 10000));
+    // Above floor and bloated (140 / 80 = 1.75x > 1.5x) triggers.
+    EXPECT(policy.shouldNotify({140 * MiB, 80 * MiB, 130 * MiB}, 10000));
+    // Within 60s cooldown must not trigger again.
+    EXPECT(!policy.shouldNotify({180 * MiB, 80 * MiB, 180 * MiB}, 69999));
+    // Once cooldown elapses, bloated heap triggers again.
+    EXPECT(policy.shouldNotify({140 * MiB, 80 * MiB, 130 * MiB}, 70000));
+    // Tight heap with physical size > 160 MiB triggers after cooldown.
+    EXPECT(!policy.shouldNotify({170 * MiB, 165 * MiB, 170 * MiB}, 129999));
+    EXPECT(policy.shouldNotify({170 * MiB, 165 * MiB, 170 * MiB}, 130000));
+    // External compaction notification resets cooldown.
+    policy.recordNotification(200000);
+    EXPECT(!policy.shouldNotify({180 * MiB, 80 * MiB, 180 * MiB}, 259999));
+    EXPECT(policy.shouldNotify({180 * MiB, 80 * MiB, 180 * MiB}, 260000));
   }
   // MemoryPressureNotification compacts garbage and idle compaction dispatches
   // cleanly onto the caller's queue without racing teardown.
@@ -280,6 +307,45 @@ int main() {
     }
     drainQueue();
     EXPECT(dispatched.load(std::memory_order_relaxed) > beforeIdle);
+
+    // Active-session compaction: continuous JS activity keeps resetting the
+    // 250ms idle timer, yet the periodic active-session check still dispatches
+    // and compacts a bloated heap once per cooldown.
+    rngpui::v8engine::ActivePressureConfig activeConfig;
+    activeConfig.checkIntervalMs = 20;
+    activeConfig.cooldownMs = 150;
+    activeConfig.minCommittedBytes = 2ULL * 1024 * 1024;
+    activeConfig.physicalPressureBytes = 4ULL * 1024 * 1024;
+    rngpui::v8engine::enableIdleCompaction(
+        r,
+        [&](std::function<void()> task) {
+          dispatched.fetch_add(1, std::memory_order_relaxed);
+          std::lock_guard<std::mutex> lock(queueMutex);
+          queue.push_back(std::move(task));
+        },
+        250,
+        activeConfig);
+    eval(
+        r,
+        "globalThis._stream = []; for (let i = 0; i < 40000; i++) _stream.push('y'.repeat(256) + i); globalThis._stream = null;");
+    drainQueue();
+    const int beforeActiveDispatched =
+        dispatched.load(std::memory_order_relaxed);
+    // Keep JS continuously active every 10ms (never letting the 250ms idle
+    // timer expire) for 100ms; active checks must still dispatch.
+    for (int i = 0; i < 10; i++) {
+      eval(r, "1 + 1");
+      drainQueue();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const int afterActiveDispatched =
+        dispatched.load(std::memory_order_relaxed);
+    std::fprintf(
+        stderr,
+        "[v8-test] active streaming dispatches before=%d after=%d\n",
+        beforeActiveDispatched,
+        afterActiveDispatched);
+    EXPECT(afterActiveDispatched > beforeActiveDispatched);
   }
   std::printf("%s: %s\n", r.description().c_str(), failures ? "FAILED" : "ok");
   return failures ? 1 : 0;

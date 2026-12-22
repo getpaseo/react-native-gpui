@@ -64,6 +64,9 @@ fn apply(cx: &mut App) {
     if let Some(store) = crate::store::store_from(cx) {
         store.read(cx).host.set_app_state(state);
     }
+    if state == "background" {
+        let _ = super::memory_pressure::maybe_relieve_malloc_on_idle(cx.background_executor());
+    }
 }
 
 #[cfg(test)]
