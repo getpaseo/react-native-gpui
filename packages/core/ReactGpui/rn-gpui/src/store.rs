@@ -4610,6 +4610,7 @@ mod test_app_context_tests {
             crate::text::test_total_cached_bytes()
         );
 
+        let (trims_before, _) = crate::text::test_trim_stats();
         let mut mount_ops = vec![create(1, "View"), insert(1, -1)];
         for tag in 2..=81 {
             mount_ops.push(create(tag, "View"));
@@ -4624,10 +4625,14 @@ mod test_app_context_tests {
         }
         apply(cx, &store, delete_ops);
 
+        let (trims_after, post_trim_bytes) = crate::text::test_trim_stats();
         assert!(
-            crate::text::test_total_cached_bytes() <= (4 << 20),
-            "bulk unmount should trim TextService to <= 4 MiB, got {}",
-            crate::text::test_total_cached_bytes()
+            trims_after > trims_before,
+            "bulk unmount should invoke text::trim_caches() (before={trims_before}, after={trims_after})"
+        );
+        assert!(
+            post_trim_bytes <= (4 << 20),
+            "bulk unmount should trim TextService to <= 4 MiB, got {post_trim_bytes}"
         );
     }
 }

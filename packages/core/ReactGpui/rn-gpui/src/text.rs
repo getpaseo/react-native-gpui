@@ -984,10 +984,17 @@ fn hash_cut(text: &str, font_size: f32, runs: &[TextRun]) -> u64 {
     hasher.finish()
 }
 
+#[cfg(test)]
+static TRIM_CALLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static LAST_TRIM_POST_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// Trims cached shaped paragraphs and releases retained GPUI shaper arenas.
 pub(crate) fn trim_caches() {
     if let Some(service) = TEXT_SERVICE.get() {
         service.trim_to_budget(IDLE_TRIM_BUDGET_BYTES);
+        #[cfg(test)]
+        TRIM_CALLS.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -996,6 +1003,14 @@ pub(crate) fn test_total_cached_bytes() -> usize {
     TEXT_SERVICE
         .get()
         .map_or(0, |service| service.total_cached_bytes())
+}
+
+#[cfg(test)]
+pub(crate) fn test_trim_stats() -> (u64, usize) {
+    (
+        TRIM_CALLS.load(Ordering::Acquire),
+        LAST_TRIM_POST_BYTES.load(Ordering::Acquire) as usize,
+    )
 }
 
 #[cfg(test)]
@@ -1092,10 +1107,15 @@ impl TextService {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.paragraphs
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .trim_to_budget(max_paragraph_bytes);
+        {
+            let mut paragraphs = self
+                .paragraphs
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            paragraphs.trim_to_budget(max_paragraph_bytes);
+            #[cfg(test)]
+            LAST_TRIM_POST_BYTES.store(paragraphs.bytes() as u64, Ordering::Release);
+        }
         if max_paragraph_bytes <= IDLE_TRIM_BUDGET_BYTES {
             self.has_idle_work.store(false, Ordering::Release);
         }
