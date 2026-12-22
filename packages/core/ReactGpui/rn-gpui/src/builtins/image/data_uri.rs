@@ -393,4 +393,102 @@ mod tests {
         drop(dropped);
         assert!(weak.upgrade().is_none());
     }
+
+    #[cfg(feature = "visual-capture")]
+    #[gpui::test]
+    fn evicted_and_unmounted_data_uri_image_drops_atlas_entry(cx: &mut gpui::TestAppContext) {
+        use gpui::{prelude::*, px, Bounds, Corners};
+
+        struct PaintOnce(Option<Arc<RenderImage>>);
+        impl Render for PaintOnce {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let image = self.0.take();
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _cx| {
+                        if let Some(image) = &image {
+                            let rect = Bounds::new(bounds.origin, gpui::size(px(16.0), px(16.0)));
+                            let _ = window.paint_image(
+                                rect,
+                                rect,
+                                Corners::default(),
+                                image.clone(),
+                                0,
+                                false,
+                            );
+                        }
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let img = synthetic(16);
+        let img_id = img.id;
+        let weak = Arc::downgrade(&img);
+        let window = cx.add_window(|_, _| PaintOnce(Some(img.clone())));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.resize(gpui::size(px(64.0), px(64.0)));
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        let mut probe = RenderImage::new(vec![Frame::new(RgbaImage::new(1, 1))]);
+        probe.id = img_id;
+        let in_atlas_before = cx
+            .update_window(window.into(), |_, window, _| {
+                window.has_image_atlas_entry(&probe)
+            })
+            .unwrap();
+        assert!(
+            in_atlas_before,
+            "painted data: URI image should be in atlas"
+        );
+
+        let mut local = DataImageCache::default();
+        let key = DataImageKey::from_data("image/png;base64,atlas-test");
+        local.insert(key, img.clone());
+        local.remember_shown(1, img);
+
+        // Clearing cache entries while node 1 is still mounted keeps the atlas tile.
+        local.clear_entries();
+        let dropped = local.take_dropped();
+        assert!(dropped.is_empty());
+        cx.update_window(window.into(), |_, window, cx| {
+            super::super::drop_images(dropped, Some(window), cx);
+        })
+        .unwrap();
+        let in_atlas_while_mounted = cx
+            .update_window(window.into(), |_, window, _| {
+                window.has_image_atlas_entry(&probe)
+            })
+            .unwrap();
+        assert!(
+            in_atlas_while_mounted,
+            "data: URI image held by a mounted node must stay in atlas until unmounted"
+        );
+
+        // Unmounting node 1 releases the last strong ref and drops its atlas tile.
+        local.release_shown(1);
+        let dropped = local.take_dropped();
+        assert_eq!(dropped.len(), 1);
+        cx.update_window(window.into(), |_, window, cx| {
+            super::super::drop_images(dropped, Some(window), cx);
+        })
+        .unwrap();
+        let in_atlas_after_unmount = cx
+            .update_window(window.into(), |_, window, _| {
+                window.has_image_atlas_entry(&probe)
+            })
+            .unwrap();
+        assert!(weak.upgrade().is_none());
+        assert!(
+            !in_atlas_after_unmount,
+            "unmounting the last node holding an evicted data: URI image must drop its atlas entry"
+        );
+    }
 }

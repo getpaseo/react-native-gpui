@@ -4528,7 +4528,7 @@ mod test_app_context_tests {
         // Resize the node so GradientCache regenerates its RenderImage.
         let mut resize_op = op(MountKind::Update);
         resize_op.tag = 1;
-        resize_op.component = "View".into();
+        resize_op.component = "View";
         resize_op.frame = RectF {
             x: 0.0,
             y: 0.0,

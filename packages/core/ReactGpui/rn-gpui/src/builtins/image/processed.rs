@@ -140,14 +140,6 @@ impl ProcessedImageCache {
     }
 
     #[cfg(test)]
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.entries.shrink_to_fit();
-        self.dropped.clear();
-        self.total_bytes = 0;
-    }
-
-    #[cfg(test)]
     fn contains_key(&self, key: &str) -> bool {
         self.entries.contains_key(key)
     }
@@ -289,35 +281,31 @@ mod tests {
 
     #[test]
     fn processed_image_cache_evicts_oldest_entries_past_16mb_limit() {
-        let mut guard = cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.clear();
+        let mut local = ProcessedImageCache::default();
 
         // Six 1024x1024 RGBA images = 24 MiB total, exceeding the 16 MiB cap.
         for i in 0..6 {
             let key = format!("test-img-{i}");
-            guard.insert(key, Entry::Ready(synthetic_render_image(1024, 1024)));
+            local.insert(key, Entry::Ready(synthetic_render_image(1024, 1024)));
         }
 
         assert!(
-            guard.total_bytes() <= MAX_PROCESSED_IMAGE_BYTES,
+            local.total_bytes() <= MAX_PROCESSED_IMAGE_BYTES,
             "total bytes {} exceeded 16 MiB cap",
-            guard.total_bytes()
+            local.total_bytes()
         );
         assert!(
-            !guard.contains_key("test-img-0"),
+            !local.contains_key("test-img-0"),
             "oldest processed image should have been evicted once cache exceeded 16 MiB"
         );
         assert!(
-            !guard.contains_key("test-img-1"),
+            !local.contains_key("test-img-1"),
             "second oldest processed image should have been evicted once cache exceeded 16 MiB"
         );
         assert!(
-            guard.contains_key("test-img-5"),
+            local.contains_key("test-img-5"),
             "most recent processed image should remain cached"
         );
-        guard.clear();
     }
 
     #[test]
@@ -431,23 +419,23 @@ mod tests {
             "painted processed image should be in sprite atlas"
         );
 
-        {
-            let mut guard = cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.clear();
-            guard.insert("atlas-evict-0|0|0".to_owned(), Entry::Ready(first));
-            for i in 1..6 {
-                guard.insert(
-                    format!("atlas-evict-{i}|0|0"),
-                    Entry::Ready(synthetic_render_image(1024, 1024)),
-                );
-            }
+        let mut local = ProcessedImageCache::default();
+        local.insert("atlas-evict-0|0|0".to_owned(), Entry::Ready(first));
+        for i in 1..6 {
+            local.insert(
+                format!("atlas-evict-{i}|0|0"),
+                Entry::Ready(synthetic_render_image(1024, 1024)),
+            );
         }
 
-        // Next processed::image lookup flushes queued drops to the window atlas.
+        let dropped = local.take_dropped();
+        assert_eq!(
+            dropped.len(),
+            2,
+            "evicting two unreferenced processed images should queue both for atlas drop"
+        );
         cx.update_window(window.into(), |_, window, cx| {
-            let _ = image("atlas-evict-5", 0, 0.0, window, cx);
+            super::super::drop_images(dropped, Some(window), cx);
         })
         .unwrap();
 
@@ -456,12 +444,6 @@ mod tests {
                 window.has_image_atlas_entry(&probe)
             })
             .unwrap();
-        {
-            let mut guard = cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.clear();
-        }
         assert!(
             weak_first.upgrade().is_none(),
             "evicted processed image Arc should be dropped"

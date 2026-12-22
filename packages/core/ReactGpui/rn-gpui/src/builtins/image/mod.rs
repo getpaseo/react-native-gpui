@@ -482,7 +482,7 @@ mod atlas_leak_tests {
     }
 
     #[gpui::test]
-    fn data_uri_image_reuses_image_id_and_drops_atlas_entry_on_unmount(cx: &mut TestAppContext) {
+    fn data_uri_image_reuses_image_id_across_paints(cx: &mut TestAppContext) {
         let raw = png_bytes(16, 16, [0, 0, 255, 255]);
         let payload = format!(
             "image/png;base64,{}",
@@ -501,9 +501,9 @@ mod atlas_leak_tests {
 
         let (first_id, second_id) = cx
             .update_window(window.into(), |_, window, cx| {
-                let first = super::data_uri::image_for(&payload, Some(1), window, cx)
+                let first = super::data_uri::image_for(&payload, Some(900_001), window, cx)
                     .expect("data URI cached on first lookup");
-                let second = super::data_uri::image_for(&payload, Some(1), window, cx)
+                let second = super::data_uri::image_for(&payload, Some(900_001), window, cx)
                     .expect("data URI cached on second lookup");
                 (first.id, second.id)
             })
@@ -516,42 +516,15 @@ mod atlas_leak_tests {
         let mut probe =
             gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]);
         probe.id = first_id;
-        let in_atlas_before = cx
+        let in_atlas = cx
             .update_window(window.into(), |_, window, _| {
                 window.has_image_atlas_entry(&probe)
             })
             .unwrap();
         assert!(
-            in_atlas_before,
+            in_atlas,
             "painted data: URI image should be in sprite atlas"
         );
-
-        // Evict cache entries while node 1 is still mounted -> stays in atlas.
-        super::data_uri::clear_cache();
-        cx.update_window(window.into(), |_, window, cx| {
-            super::flush_dropped(Some(window), cx);
-        })
-        .unwrap();
-        let in_atlas_while_mounted = cx
-            .update_window(window.into(), |_, window, _| {
-                window.has_image_atlas_entry(&probe)
-            })
-            .unwrap();
-        assert!(
-            in_atlas_while_mounted,
-            "data: URI image held by a mounted node must stay in atlas until unmounted"
-        );
-
-        // Unmounting node 1 drops the last reference and removes the atlas tile.
-        cx.update(|cx| super::on_node_removed(1, cx));
-        let in_atlas_after_unmount = cx
-            .update_window(window.into(), |_, window, _| {
-                window.has_image_atlas_entry(&probe)
-            })
-            .unwrap();
-        assert!(
-            !in_atlas_after_unmount,
-            "unmounting the last node holding an evicted data: URI image must drop its atlas entry"
-        );
+        cx.update(|cx| super::on_node_removed(900_001, cx));
     }
 }
