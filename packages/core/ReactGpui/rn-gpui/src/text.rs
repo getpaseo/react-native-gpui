@@ -28,7 +28,11 @@ use std::{
     collections::{hash_map::DefaultHasher, HashMap},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
+    },
+    time::Duration,
 };
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -333,12 +337,25 @@ impl ParagraphCache {
     }
 }
 
+/// Target paragraph cache byte budget after idle trimming or bulk unmount.
+const IDLE_TRIM_BUDGET_BYTES: usize = 4 << 20;
+/// Idle duration without text shaping activity before trimming `TextService`.
+const IDLE_TRIM_DELAY: Duration = Duration::from_secs(15);
+/// Interval used by the app-owned idle watcher to observe quiet periods while
+/// caches hold trimmable state.
+const IDLE_TRIM_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+struct TextIdleTrimTask(#[allow(dead_code)] gpui::Task<()>);
+impl gpui::Global for TextIdleTrimTask {}
+
 struct TextService {
     text_system: Arc<gpui::TextSystem>,
     /// Shaped paragraphs, by content and layout width.
     paragraphs: RwLock<ParagraphCache>,
     /// Small shared pool of GPUI `WindowTextSystem`s for fast re-wrapping.
     shapers: Mutex<ShaperPool>,
+    activity_generation: AtomicU64,
+    has_idle_work: AtomicBool,
 }
 
 /// The box a text was measured into is rounded to the pixel grid, so it can be
@@ -970,8 +987,74 @@ fn hash_cut(text: &str, font_size: f32, runs: &[TextRun]) -> u64 {
 /// Trims cached shaped paragraphs and releases retained GPUI shaper arenas.
 pub(crate) fn trim_caches() {
     if let Some(service) = TEXT_SERVICE.get() {
-        service.trim_to_budget(4 << 20);
+        service.trim_to_budget(IDLE_TRIM_BUDGET_BYTES);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_total_cached_bytes() -> usize {
+    TEXT_SERVICE
+        .get()
+        .map_or(0, |service| service.total_cached_bytes())
+}
+
+#[cfg(test)]
+pub(crate) fn test_shape_for_store(paragraph: &ParagraphFlat, width: f32) {
+    if let Some(service) = TEXT_SERVICE.get() {
+        let _ = service.shape(paragraph, width);
+    }
+}
+
+/// Spawns an app-owned background task that trims `service` to
+/// `IDLE_TRIM_BUDGET_BYTES` once `IDLE_TRIM_DELAY` elapses with no shaping
+/// activity. Dropping the returned `Task` cancels the watcher cleanly.
+fn spawn_idle_trim_task(
+    service: Arc<TextService>,
+    executor: gpui::BackgroundExecutor,
+) -> gpui::Task<()> {
+    let weak = Arc::downgrade(&service);
+    let timer_executor = executor.clone();
+    executor.spawn(async move {
+        let mut last_seen = weak.upgrade().map_or(0, |service| {
+            service.activity_generation.load(Ordering::Acquire)
+        });
+        let mut quiet = Duration::ZERO;
+        loop {
+            let sleep = {
+                let Some(service) = weak.upgrade() else {
+                    return;
+                };
+                if service.has_idle_work.load(Ordering::Acquire) {
+                    IDLE_TRIM_CHECK_INTERVAL
+                } else {
+                    quiet = Duration::ZERO;
+                    last_seen = service.activity_generation.load(Ordering::Acquire);
+                    IDLE_TRIM_DELAY
+                }
+            };
+            timer_executor.timer(sleep).await;
+            let Some(service) = weak.upgrade() else {
+                return;
+            };
+            if !service.has_idle_work.load(Ordering::Acquire) {
+                quiet = Duration::ZERO;
+                last_seen = service.activity_generation.load(Ordering::Acquire);
+                continue;
+            }
+            let current = service.activity_generation.load(Ordering::Acquire);
+            if current != last_seen {
+                last_seen = current;
+                quiet = Duration::ZERO;
+                continue;
+            }
+            quiet = quiet.saturating_add(sleep);
+            if quiet >= IDLE_TRIM_DELAY {
+                service.trim_to_budget(IDLE_TRIM_BUDGET_BYTES);
+                quiet = Duration::ZERO;
+                last_seen = service.activity_generation.load(Ordering::Acquire);
+            }
+        }
+    })
 }
 
 impl TextService {
@@ -981,7 +1064,13 @@ impl TextService {
             text_system,
             paragraphs: RwLock::default(),
             shapers: Mutex::new(shapers),
+            activity_generation: AtomicU64::new(0),
+            has_idle_work: AtomicBool::new(false),
         }
+    }
+
+    fn note_activity(&self) {
+        self.activity_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Drops everything shaped, for when the fonts change.
@@ -994,6 +1083,7 @@ impl TextService {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.has_idle_work.store(false, Ordering::Release);
     }
 
     /// Drops retained shaper arenas and trims the paragraph cache to `max_paragraph_bytes`.
@@ -1006,6 +1096,9 @@ impl TextService {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .trim_to_budget(max_paragraph_bytes);
+        if max_paragraph_bytes <= IDLE_TRIM_BUDGET_BYTES {
+            self.has_idle_work.store(false, Ordering::Release);
+        }
     }
 
     #[cfg(test)]
@@ -1071,6 +1164,7 @@ impl TextService {
     }
 
     fn shape(&self, paragraph: &ParagraphFlat, width: f32) -> Arc<ShapedParagraph> {
+        self.note_activity();
         let width = if width.is_finite() && width > 0.0 {
             width
         } else {
@@ -1085,6 +1179,7 @@ impl TextService {
         {
             return shaped;
         }
+        self.has_idle_work.store(true, Ordering::Release);
 
         if paragraph.adjusts_to_fit && paragraph.max_lines > 0 && width < f32::MAX {
             let fitted = self.fit_paragraph(paragraph, width);
@@ -1270,8 +1365,11 @@ impl TextService {
 }
 
 pub fn install_measure_handler(cx: &mut App) {
-    let service = Arc::new(TextService::new(cx.text_system().clone()));
-    let _ = TEXT_SERVICE.set(service.clone());
+    let service = TEXT_SERVICE
+        .get_or_init(|| Arc::new(TextService::new(cx.text_system().clone())))
+        .clone();
+    let idle_task = spawn_idle_trim_task(service.clone(), cx.background_executor().clone());
+    cx.set_global(TextIdleTrimTask(idle_task));
     let lines_service = service.clone();
     let _ = rn_gpui_sys::LINES_HANDLER.set(Box::new(move |paragraph, width| {
         measure_lines(&lines_service, paragraph, width)

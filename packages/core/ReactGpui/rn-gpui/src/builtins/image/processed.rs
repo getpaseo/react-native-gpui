@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use gpui::{App, ImageCacheError, RenderImage, Window};
 use image::{imageops, Frame, RgbaImage};
 
+use super::render_image_bytes;
+
 const MAX_PROCESSED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROCESSED_IMAGE_ENTRIES: usize = 256;
 
@@ -25,6 +27,7 @@ struct CacheEntry {
 
 struct ProcessedImageCache {
     entries: HashMap<String, CacheEntry>,
+    dropped: Vec<Arc<RenderImage>>,
     total_bytes: usize,
     max_bytes: usize,
     max_entries: usize,
@@ -41,6 +44,7 @@ impl ProcessedImageCache {
     fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            dropped: Vec::new(),
             total_bytes: 0,
             max_bytes,
             max_entries,
@@ -53,6 +57,18 @@ impl ProcessedImageCache {
         self.clock
     }
 
+    fn queue_if_unreferenced(&mut self, entry: Entry, keep_ptr: Option<*const RenderImage>) {
+        let Entry::Ready(image) = entry else {
+            return;
+        };
+        if keep_ptr.is_some_and(|ptr| Arc::as_ptr(&image) == ptr) {
+            return;
+        }
+        if Arc::strong_count(&image) == 1 {
+            self.dropped.push(image);
+        }
+    }
+
     fn get(&mut self, key: &str) -> Option<&Entry> {
         let stamp = self.tick();
         let item = self.entries.get_mut(key)?;
@@ -63,8 +79,13 @@ impl ProcessedImageCache {
     fn insert(&mut self, key: String, entry: Entry) {
         let bytes = entry_bytes(&entry);
         let stamp = self.tick();
+        let keep_ptr = match &entry {
+            Entry::Ready(image) => Some(Arc::as_ptr(image)),
+            Entry::Loading | Entry::Failed(_) => None,
+        };
         if let Some(previous) = self.entries.remove(&key) {
             self.total_bytes -= previous.bytes;
+            self.queue_if_unreferenced(previous.entry, keep_ptr);
         }
         self.entries.insert(
             key.clone(),
@@ -93,21 +114,36 @@ impl ProcessedImageCache {
             };
             if let Some(removed) = self.entries.remove(&victim) {
                 self.total_bytes -= removed.bytes;
+                self.queue_if_unreferenced(removed.entry, None);
             }
         }
     }
 
     fn clear_settled(&mut self) {
-        self.entries
-            .retain(|_, item| matches!(item.entry, Entry::Loading));
-        self.total_bytes = 0;
+        let keys: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, item)| !matches!(item.entry, Entry::Loading))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                self.queue_if_unreferenced(removed.entry, None);
+            }
+        }
         self.entries.shrink_to_fit();
+    }
+
+    fn take_dropped(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.dropped)
     }
 
     #[cfg(test)]
     fn clear(&mut self) {
         self.entries.clear();
         self.entries.shrink_to_fit();
+        self.dropped.clear();
         self.total_bytes = 0;
     }
 
@@ -120,17 +156,6 @@ impl ProcessedImageCache {
     fn total_bytes(&self) -> usize {
         self.total_bytes
     }
-}
-
-fn render_image_bytes(image: &RenderImage) -> usize {
-    let mut total = 0usize;
-    for frame in 0..image.frame_count() {
-        let size = image.size(frame);
-        let width = usize::try_from(size.width.0).unwrap_or(0);
-        let height = usize::try_from(size.height.0).unwrap_or(0);
-        total = total.saturating_add(width.saturating_mul(height).saturating_mul(4));
-    }
-    total
 }
 
 fn entry_bytes(entry: &Entry) -> usize {
@@ -153,6 +178,16 @@ pub(crate) fn clear_cache() {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear_settled();
     }
+}
+
+pub(crate) fn take_dropped() -> Vec<Arc<RenderImage>> {
+    let Some(cache) = CACHE.get() else {
+        return Vec::new();
+    };
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_dropped()
 }
 
 /// Replaces the colour of every pixel with `tint`, keeping its alpha.
@@ -188,22 +223,28 @@ pub(crate) fn image(
     uri: &str,
     tint: u32,
     blur: f32,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
     let key = format!("{uri}|{tint}|{}", blur.to_bits());
-    {
+    let (result, dropped) = {
         let mut entries = cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match entries.get(&key) {
-            Some(Entry::Ready(image)) => return Some(Ok(image.clone())),
-            Some(Entry::Failed(error)) => return Some(Err(ImageCacheError::Other(error.clone()))),
-            Some(Entry::Loading) => return None,
+        let result = match entries.get(&key) {
+            Some(Entry::Ready(image)) => Some(Some(Ok(image.clone()))),
+            Some(Entry::Failed(error)) => Some(Some(Err(ImageCacheError::Other(error.clone())))),
+            Some(Entry::Loading) => Some(None),
             None => {
                 entries.insert(key.clone(), Entry::Loading);
+                None
             }
-        }
+        };
+        (result, entries.take_dropped())
+    };
+    super::drop_images(dropped, Some(window), cx);
+    if let Some(result) = result {
+        return result;
     }
     let client = cx.http_client();
     let executor = cx.background_executor().clone();
@@ -221,11 +262,17 @@ pub(crate) fn image(
             Ok(image) => Entry::Ready(image),
             Err(error) => Entry::Failed(Arc::new(error)),
         };
-        cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, entry);
-        cx.update(|cx| cx.refresh_windows());
+        let dropped = {
+            let mut entries = cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entries.insert(key, entry);
+            entries.take_dropped()
+        };
+        cx.update(|cx| {
+            super::drop_images(dropped, None, cx);
+            cx.refresh_windows();
+        });
     })
     .detach();
     None
@@ -291,5 +338,137 @@ mod tests {
         assert!(local.contains_key("img-0"));
         assert!(!local.contains_key("img-1"));
         assert_eq!(local.total_bytes(), MAX_PROCESSED_IMAGE_BYTES);
+    }
+
+    #[test]
+    fn processed_image_replacement_and_eviction_skip_shared_images() {
+        let mut local = ProcessedImageCache::new(8 * 1024 * 1024, 16);
+        let shared = synthetic_render_image(1024, 1024);
+        local.insert("shared".to_owned(), Entry::Ready(shared.clone()));
+
+        let unshared = synthetic_render_image(1024, 1024);
+        let weak_unshared = Arc::downgrade(&unshared);
+        local.insert("unshared".to_owned(), Entry::Ready(unshared));
+
+        // Replacing "shared" while external Arc exists must skip atlas drop.
+        let replacement = synthetic_render_image(1024, 1024);
+        let weak_replacement = Arc::downgrade(&replacement);
+        local.insert("shared".to_owned(), Entry::Ready(replacement));
+        assert!(local.take_dropped().is_empty());
+
+        // Inserting a third 4 MiB image evicts "unshared" (LRU, unreferenced) -> queued!
+        local.insert(
+            "third".to_owned(),
+            Entry::Ready(synthetic_render_image(1024, 1024)),
+        );
+        let dropped = local.take_dropped();
+        assert_eq!(dropped.len(), 1);
+        drop(dropped);
+        assert!(weak_unshared.upgrade().is_none());
+
+        // Clearing settled entries queues remaining unreferenced images.
+        local.clear_settled();
+        let dropped = local.take_dropped();
+        assert_eq!(dropped.len(), 2);
+        drop(dropped);
+        assert!(weak_replacement.upgrade().is_none());
+        drop(shared);
+    }
+
+    #[cfg(feature = "visual-capture")]
+    #[gpui::test]
+    fn processed_image_eviction_drops_unreferenced_atlas_entry(cx: &mut gpui::TestAppContext) {
+        use gpui::{prelude::*, px, Bounds, Corners};
+
+        struct PaintOnce(Option<Arc<RenderImage>>);
+        impl Render for PaintOnce {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let image = self.0.take();
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _cx| {
+                        if let Some(image) = &image {
+                            let rect = Bounds::new(bounds.origin, gpui::size(px(16.0), px(16.0)));
+                            let _ = window.paint_image(
+                                rect,
+                                rect,
+                                Corners::default(),
+                                image.clone(),
+                                0,
+                                false,
+                            );
+                        }
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let first = synthetic_render_image(1024, 1024);
+        let first_id = first.id;
+        let weak_first = Arc::downgrade(&first);
+
+        let window = cx.add_window(|_, _| PaintOnce(Some(first.clone())));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.resize(gpui::size(px(64.0), px(64.0)));
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        let mut probe = RenderImage::new(vec![Frame::new(RgbaImage::new(1, 1))]);
+        probe.id = first_id;
+        let in_atlas_before = cx
+            .update_window(window.into(), |_, window, _| {
+                window.has_image_atlas_entry(&probe)
+            })
+            .unwrap();
+        assert!(
+            in_atlas_before,
+            "painted processed image should be in sprite atlas"
+        );
+
+        {
+            let mut guard = cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear();
+            guard.insert("atlas-evict-0|0|0".to_owned(), Entry::Ready(first));
+            for i in 1..6 {
+                guard.insert(
+                    format!("atlas-evict-{i}|0|0"),
+                    Entry::Ready(synthetic_render_image(1024, 1024)),
+                );
+            }
+        }
+
+        // Next processed::image lookup flushes queued drops to the window atlas.
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = image("atlas-evict-5", 0, 0.0, window, cx);
+        })
+        .unwrap();
+
+        let in_atlas_after = cx
+            .update_window(window.into(), |_, window, _| {
+                window.has_image_atlas_entry(&probe)
+            })
+            .unwrap();
+        {
+            let mut guard = cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear();
+        }
+        assert!(
+            weak_first.upgrade().is_none(),
+            "evicted processed image Arc should be dropped"
+        );
+        assert!(
+            !in_atlas_after,
+            "evicted processed image must be removed from sprite atlas via drop_image"
+        );
     }
 }

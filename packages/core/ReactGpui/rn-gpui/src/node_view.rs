@@ -1568,15 +1568,34 @@ impl RNNode {
         view
     }
 
+    pub(crate) fn take_gradient_image(&mut self) -> Option<std::sync::Arc<gpui::RenderImage>> {
+        self.gradient_cache.take().and_then(|cache| cache.image)
+    }
+
+    pub(crate) fn take_stale_gradient_image(
+        &mut self,
+    ) -> Option<std::sync::Arc<gpui::RenderImage>> {
+        let is_stale = self.gradient_cache.as_ref().is_some_and(|cache| {
+            self.view.background_json.is_empty() || cache.json != self.view.background_json
+        });
+        if is_stale {
+            self.take_gradient_image()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn gradient_element(
         &mut self,
         frame: RectF,
         scale: (f32, f32),
-    ) -> Option<AnyElement> {
+    ) -> (
+        Option<AnyElement>,
+        Option<std::sync::Arc<gpui::RenderImage>>,
+    ) {
         let json = &self.view.background_json;
         if json.is_empty() {
-            self.gradient_cache = None;
-            return None;
+            return (None, self.take_gradient_image());
         }
         let size = (
             (frame.w * 10.0).round() as u32,
@@ -1586,7 +1605,8 @@ impl RNNode {
             .gradient_cache
             .as_ref()
             .is_none_or(|cache| cache.json != *json || cache.size != size);
-        if stale {
+        let dropped = if stale {
+            let old = self.gradient_cache.take().and_then(|cache| cache.image);
             let image = crate::gradient::Background::parse(json).map(|background| {
                 let (width, height, mut bytes) =
                     background.render(frame.w, frame.h, GRADIENT_RASTER_LIMIT);
@@ -1603,8 +1623,17 @@ impl RNNode {
                 size,
                 image: image.flatten(),
             }));
-        }
-        let image = self.gradient_cache.as_ref()?.image.clone()?;
+            old
+        } else {
+            None
+        };
+        let Some(image) = self
+            .gradient_cache
+            .as_ref()
+            .and_then(|cache| cache.image.clone())
+        else {
+            return (None, dropped);
+        };
         let radii = self.view.border_radii;
         let corners = gpui::Corners {
             top_left: px(radii.tl * scale.0),
@@ -1612,19 +1641,31 @@ impl RNNode {
             bottom_right: px(radii.br * scale.0),
             bottom_left: px(radii.bl * scale.0),
         };
-        Some(
-            gpui::canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _cx| {
-                    let _ = window.paint_image(bounds, bounds, corners, image.clone(), 0, false);
-                },
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .into_any_element(),
+        (
+            Some(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _cx| {
+                        let _ =
+                            window.paint_image(bounds, bounds, corners, image.clone(), 0, false);
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .into_any_element(),
+            ),
+            dropped,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gradient_image_id(&self) -> Option<gpui::ImageId> {
+        self.gradient_cache
+            .as_ref()
+            .and_then(|cache| cache.image.as_ref())
+            .map(|image| image.id)
     }
 
     fn apply_switch_state(&mut self) {
