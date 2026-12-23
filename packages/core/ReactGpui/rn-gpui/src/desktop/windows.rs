@@ -1582,6 +1582,7 @@ fn report_activation(
     last.set(active);
     if !active {
         crate::events::cancel_presses(window, cx);
+        crate::file_drop::cancel(window, cx);
     }
     super::window_mirror::patch(key, &[("isFocused", json!(active))]);
     super::app_state::schedule(cx);

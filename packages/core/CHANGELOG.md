@@ -4,6 +4,7 @@ All notable changes to `@react-native-gpui/core` are listed here. Each version's
 
 ## Unreleased
 
+- Fixed file drops leaving drag overlays visible or reusing files from a previous drag after the pointer leaves the window.
 - Fixed `<Image>` flickering and refetching when the images on screen exceed the 32 MiB image cache: what a mounted `<Image>` shows is no longer evicted, and it is reclaimed once the node unmounts or changes source. Large images that GPUI keeps encoded are now charged their encoded bytes rather than their pixel size. Pinned `gpui-fast` to `0a41a7a6957cd677cf19b3c62a3bce3b77dbdc1f` (`gpui-fast#7`: `RenderImage::memory_bytes`).
 - Pinned `gpui-fast` to `ce2e17b218100dfa9b1b923852aacf05f24963a9` (`gpui-fast#6`: keep definite-size `Img` elements within their requested width and height so `ObjectFit::Contain`/`Cover` do not overflow or clip inside fixed or percentage boxes).
 - Added `ClipboardEntry::ExternalPaths` (macOS Finder, Linux, and Windows file-manager copy/paste) support to `TextInput` `onPaste` (`topPaste`) and `Clipboard` (`hasImage`/`getImage`). Inputs with `onPaste` now attach pasted files with percent-encoded `file://` URIs, preserved filenames, MIME detection, and PNG transcoding for non-web raster formats instead of inserting Finder's companion filename text, while plain `TextInput`s without `onPaste` continue to paste the filename text. Added `setClipboardFiles` to the test driver.

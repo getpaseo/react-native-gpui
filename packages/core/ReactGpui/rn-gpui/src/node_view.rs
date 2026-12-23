@@ -2686,7 +2686,7 @@ impl RNNode {
                         cx.stop_propagation();
                         return;
                     }
-                    if crate::file_drop::active() {
+                    if crate::file_drop::live(window, cx) {
                         crate::file_drop::over(window, cx, hit_target.as_ref(), event.position);
                         cx.stop_propagation();
                         return;
@@ -2752,7 +2752,7 @@ impl RNNode {
                             return;
                         }
                     }
-                    if crate::file_drop::active() {
+                    if crate::file_drop::live(window, cx) {
                         crate::file_drop::landing(target, event.position);
                         return;
                     }

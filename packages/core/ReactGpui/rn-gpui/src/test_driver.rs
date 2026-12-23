@@ -1698,6 +1698,9 @@ async fn serve_commands(
                         }
                         "dropFiles" => {
                             send(gpui::FileDropEvent::Submit { position });
+                            #[cfg(target_os = "macos")]
+                            send(gpui::FileDropEvent::Exited);
+                            #[cfg(not(target_os = "macos"))]
                             send(gpui::FileDropEvent::Ended);
                         }
                         _ => {
