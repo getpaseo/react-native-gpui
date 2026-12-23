@@ -97,8 +97,10 @@ pub(crate) fn mime_type(path: &Path) -> &'static str {
     }
 }
 
-#[derive(Default)]
 struct Drag {
+    window: gpui::WindowId,
+    submitted: bool,
+    paths: gpui::ExternalPaths,
     files: Vec<DroppedFile>,
     /// Whether the node under the pointer has reported for the move in progress.
     answered: bool,
@@ -114,23 +116,100 @@ thread_local! {
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
 }
 
-/// Whether files from outside are being dragged over the window.
-pub(crate) fn active() -> bool {
+#[cfg(test)]
+fn active() -> bool {
     DRAG.with_borrow(Option::is_some)
 }
 
-/// The window's root saw a move of the drag, ahead of every node.
-pub(crate) fn moved(paths: &[std::path::PathBuf]) {
-    DRAG.with_borrow_mut(|drag| {
-        let drag = drag.get_or_insert_with(|| Drag {
-            files: paths
-                .iter()
-                .map(|path| DroppedFile::from_path(path))
-                .collect(),
-            ..Drag::default()
-        });
+fn owns(window: &Window) -> bool {
+    DRAG.with_borrow(|slot| {
+        slot.as_ref()
+            .is_some_and(|d| d.window == window.window_handle().window_id())
+    })
+}
+
+pub(crate) fn live(window: &mut Window, cx: &mut App) -> bool {
+    if !owns(window) {
+        return false;
+    }
+    if !cx.has_active_drag() {
+        finish(window, cx);
+        return false;
+    }
+    true
+}
+
+// GPUI translates Entered and Pending to pressed moves before capture.
+// Only the typed drag listener can start a session.
+pub(crate) fn moved(
+    event: &gpui::DragMoveEvent<gpui::ExternalPaths>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if event.event.pressed_button.is_none() {
+        return;
+    }
+    let paths = event.drag(cx);
+    let id = window.window_handle().window_id();
+    let continuing = DRAG.with_borrow_mut(|slot| {
+        let Some(drag) = slot else { return false };
+        if drag.window != id || drag.submitted || &drag.paths != paths {
+            return false;
+        }
         drag.answered = false;
+        true
     });
+    if continuing {
+        return;
+    }
+    let files = paths
+        .paths()
+        .iter()
+        .map(|path| DroppedFile::from_path(path))
+        .collect();
+    let paths = paths.clone();
+    finish(window, cx);
+    DRAG.with_borrow_mut(|slot| {
+        *slot = Some(Drag {
+            window: id,
+            paths,
+            files,
+            answered: false,
+            target: None,
+            last_target: None,
+            landing: None,
+            submitted: false,
+        })
+    });
+}
+
+pub(crate) fn install(window: &mut Window) {
+    use gpui::{DispatchPhase::Capture, FileDropEvent, MouseUpEvent};
+    window.on_mouse_event(|event: &FileDropEvent, phase, window, cx| {
+        if phase == Capture && matches!(event, FileDropEvent::Exited | FileDropEvent::Ended) {
+            cancel(window, cx);
+        }
+    });
+    window.on_mouse_event(|_: &MouseUpEvent, phase, window, cx| {
+        if phase == Capture && live(window, cx) {
+            DRAG.with_borrow_mut(|slot| slot.as_mut().unwrap().submitted = true);
+            // Nodes report the landing during bubble, which may stop before the root.
+            window.defer(cx, |window, cx| {
+                if owns(window)
+                    && DRAG.with_borrow(|slot| slot.as_ref().is_some_and(|d| d.submitted))
+                {
+                    finish(window, cx);
+                }
+            });
+        }
+    });
+}
+
+pub(crate) fn cancel(window: &mut Window, cx: &mut App) {
+    if owns(window) {
+        cx.stop_active_drag(window);
+        finish(window, cx);
+    }
 }
 
 /// The node under the pointer, if any, says which views the pointer is over.
@@ -148,7 +227,6 @@ pub(crate) fn over(
     retarget(window, cx, target, position, true);
 }
 
-/// The press ended over `target`; the root delivers the drop once gpui does.
 /// The node under the pointer reports first, and the views around it after it,
 /// so the first report is the one that counts.
 pub(crate) fn landing(target: Option<Target>, position: Point<Pixels>) {
@@ -169,23 +247,7 @@ pub(crate) fn left_unanswered(window: &mut Window, cx: &mut App, position: Point
     }
 }
 
-/// The drag left the window or was cancelled.
-pub(crate) fn exited(window: &mut Window, cx: &mut App) {
-    if !active() {
-        return;
-    }
-    retarget(
-        window,
-        cx,
-        None,
-        gpui::point(gpui::px(0.0), gpui::px(0.0)),
-        false,
-    );
-    DRAG.with_borrow_mut(|drag| *drag = None);
-}
-
-/// The files were dropped: gpui delivered them to the root.
-pub(crate) fn dropped(window: &mut Window, cx: &mut App) {
+fn finish(window: &mut Window, cx: &mut App) {
     let Some(drag) = DRAG.with_borrow_mut(Option::take) else {
         return;
     };
@@ -195,6 +257,11 @@ pub(crate) fn dropped(window: &mut Window, cx: &mut App) {
     let accepting = target
         .as_ref()
         .and_then(|target| accepting_view(cx, target));
+    if drag.target != accepting {
+        if let (Some(tag), Some(last)) = (drag.target, drag.last_target.as_ref()) {
+            send(window, cx, "topDragLeave", tag, last, position, &drag.files);
+        }
+    }
     if let (Some(target), Some(tag)) = (&target, accepting) {
         send(window, cx, "topDrop", tag, target, position, &drag.files);
     }
@@ -301,5 +368,158 @@ mod tests {
         assert!(folder.is_directory);
         assert_eq!(folder.size, 0);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod external_file {
+    use crate::mount_harness::{apply_ops, op, store_with_root, Mouse};
+    use crate::store::ViewStore;
+    use gpui::{
+        point, px, AppContext, Entity, ExternalPaths, FileDropEvent::*, PlatformInput::FileDrop,
+        TestAppContext,
+    };
+    use rn_gpui_sys::ffi::MountKind;
+
+    fn zones(cx: &mut TestAppContext) -> (Mouse, Entity<ViewStore>) {
+        let store = store_with_root(cx);
+        let mut ops = Vec::new();
+        for (tag, parent, x) in [(1, -1, 0.), (2, 1, 0.), (3, 1, 100.)] {
+            let mut view = op(MountKind::Create, tag, -1, "View");
+            view.frame.x = x;
+            if tag == 1 {
+                view.frame.w = 200.;
+                view.frame.h = 100.;
+            } else {
+                view.view.accepts_files = true;
+            }
+            ops.push(view);
+            ops.push(op(MountKind::Insert, tag, parent, "View"));
+        }
+        apply_ops(cx, &store, ops);
+        (Mouse::new(cx, &store), store)
+    }
+
+    fn events(
+        cx: &mut TestAppContext,
+        store: &Entity<ViewStore>,
+    ) -> Vec<(i32, String, serde_json::Value)> {
+        cx.run_until_parked();
+        cx.read_entity(store, |s, _| s.host.take_dispatched_events())
+            .into_iter()
+            .filter(|(_, name, _)| name.starts_with("topDrag") || name == "topDrop")
+            .collect()
+    }
+
+    fn enter(path: &str, x: f32) -> gpui::PlatformInput {
+        FileDrop(Entered {
+            position: point(px(x), px(10.)),
+            paths: ExternalPaths([path.into()].into_iter().collect()),
+        })
+    }
+
+    fn miss(mouse: &Mouse, cx: &mut TestAppContext) {
+        let position = point(px(300.), px(10.));
+        mouse.send(cx, enter("a.txt", 300.));
+        mouse.send(cx, FileDrop(Pending { position }));
+        mouse.send(cx, FileDrop(Submit { position }));
+        mouse.send(cx, FileDrop(Exited));
+    }
+
+    #[gpui::test]
+    fn missed_root_does_not_turn_hover_into_drag(cx: &mut TestAppContext) {
+        let (mouse, store) = zones(cx);
+        mouse.send(cx, enter("first.txt", 10.));
+        mouse.send(
+            cx,
+            FileDrop(Submit {
+                position: point(px(10.), px(10.)),
+            }),
+        );
+        mouse.send(cx, FileDrop(Exited));
+        assert_eq!(
+            events(cx, &store)
+                .iter()
+                .filter(|(tag, n, _)| *tag == 2 && n == "topDrop")
+                .count(),
+            1
+        );
+        miss(&mouse, cx);
+        cx.update(|app| assert!(!app.has_active_drag()));
+        let active = super::active();
+        mouse.hover_to(cx, 10., 10.);
+        mouse.hover_to(cx, 110., 10.);
+        let sent = events(cx, &store);
+        assert!(
+            !active && sent.is_empty(),
+            "active={active}, events={sent:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn submit_over_non_accepting_view_leaves(cx: &mut TestAppContext) {
+        let (mouse, store) = zones(cx);
+        mouse.send(cx, enter("a.txt", 10.));
+        mouse.send(
+            cx,
+            FileDrop(Submit {
+                position: point(px(10.), px(80.)),
+            }),
+        );
+        mouse.send(cx, FileDrop(Exited));
+        let sent = events(cx, &store);
+        assert_eq!(
+            sent.iter()
+                .map(|(tag, n, _)| (*tag, n.as_str()))
+                .collect::<Vec<_>>(),
+            [(2, "topDragEnter"), (2, "topDragOver"), (2, "topDragLeave")]
+        );
+    }
+
+    #[gpui::test]
+    fn cancellation_outside_the_root_leaves_once(cx: &mut TestAppContext) {
+        let (mouse, store) = zones(cx);
+        for terminal in [Exited, Ended] {
+            mouse.send(cx, enter("a.txt", 10.));
+            mouse.send(
+                cx,
+                FileDrop(Pending {
+                    position: point(px(300.), px(10.)),
+                }),
+            );
+            mouse.send(cx, FileDrop(terminal));
+            assert!(!super::active());
+            cx.update(|app| assert!(!app.has_active_drag()));
+            let sent = events(cx, &store);
+            assert_eq!(
+                sent.iter()
+                    .filter(|(tag, n, _)| *tag == 2 && n == "topDragLeave")
+                    .count(),
+                1
+            );
+            assert!(!sent.iter().any(|(_, n, _)| n == "topDrop"));
+        }
+    }
+
+    #[gpui::test]
+    fn next_drop_has_only_its_own_files_and_target(cx: &mut TestAppContext) {
+        let (mouse, store) = zones(cx);
+        miss(&mouse, cx);
+        mouse.press(cx, 10., 10.);
+        mouse.release(cx, 10., 10.);
+        mouse.send(cx, enter("b.txt", 110.));
+        mouse.send(
+            cx,
+            FileDrop(Submit {
+                position: point(px(110.), px(10.)),
+            }),
+        );
+        mouse.send(cx, FileDrop(Ended));
+        let sent = events(cx, &store);
+        let drops: Vec<_> = sent.iter().filter(|(_, n, _)| n == "topDrop").collect();
+        assert_eq!(drops.len(), 1, "{sent:?}");
+        assert_eq!(drops[0].0, 3);
+        assert_eq!(drops[0].2["files"].as_array().unwrap().len(), 1);
+        assert_eq!(drops[0].2["files"][0]["path"], "b.txt");
     }
 }

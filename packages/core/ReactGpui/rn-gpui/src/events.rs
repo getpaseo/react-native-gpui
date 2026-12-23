@@ -785,6 +785,7 @@ pub fn outside_window_pointer() -> impl gpui::IntoElement {
             |_, _, _| (),
             |_, _, window, _| {
                 crate::wheel::install(window);
+                crate::file_drop::install(window);
                 crate::builtins::text_select::follow_drag(window);
                 crate::component_drag::follow(window);
                 window.on_mouse_event(|event: &gpui::MouseMoveEvent, phase, window, cx| {

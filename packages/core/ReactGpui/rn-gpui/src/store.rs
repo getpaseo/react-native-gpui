@@ -2449,11 +2449,7 @@ impl Render for SurfaceRootView {
                     cx.stop_propagation();
                 }
             })
-            .on_drag_move::<gpui::ExternalPaths>(|event, _window, cx| {
-                crate::file_drop::moved(event.drag(cx).paths());
-            })
-            .on_drop::<gpui::ExternalPaths>(|_, window, cx| crate::file_drop::dropped(window, cx))
-            .on_file_drop_exit(|_, window, cx| crate::file_drop::exited(window, cx))
+            .on_drag_move::<gpui::ExternalPaths>(crate::file_drop::moved)
             .on_mouse_move(|event, window, cx| {
                 if crate::drag_drop::tracking() {
                     crate::drag_drop::moved(
@@ -2465,7 +2461,7 @@ impl Render for SurfaceRootView {
                     );
                     return;
                 }
-                if crate::file_drop::active() {
+                if crate::file_drop::live(window, cx) {
                     crate::file_drop::left_unanswered(window, cx, event.position);
                     return;
                 }
