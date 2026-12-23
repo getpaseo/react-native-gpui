@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use gpui::{prelude::*, AnyElement, App, ObjectFit, RenderImage, StyledImage, Window};
+use gpui::{
+    prelude::*, AnyElement, App, ImageSource, ObjectFit, RenderImage, Resource, StyledImage, Window,
+};
 use serde_json::Value;
 
 use crate::extensions::{register_component_renderer, ComponentNode, ComponentRenderer};
@@ -9,15 +11,10 @@ mod cache;
 mod data_uri;
 mod processed;
 
+/// What an image costs a cache. A large still image is kept encoded, so this is
+/// not its pixel size.
 pub(crate) fn render_image_bytes(image: &RenderImage) -> usize {
-    let mut total = 0usize;
-    for frame in 0..image.frame_count() {
-        let size = image.size(frame);
-        let width = usize::try_from(size.width.0).unwrap_or(0);
-        let height = usize::try_from(size.height.0).unwrap_or(0);
-        total = total.saturating_add(width.saturating_mul(height).saturating_mul(4));
-    }
-    total
+    image.memory_bytes()
 }
 
 pub(crate) fn drop_images(
@@ -44,6 +41,7 @@ pub(crate) fn clear_processed_cache() {
 
 pub(crate) fn on_node_removed(tag: i32, cx: &mut App) {
     data_uri::release_node(tag, None, cx);
+    cache::release_node(tag, cx);
     flush_dropped(None, cx);
 }
 
@@ -91,6 +89,27 @@ fn fit_for(resize_mode: Option<&str>) -> ObjectFit {
     }
 }
 
+/// What GPUI loads for a URI that is not `data:`.
+fn uri_source(uri: &str) -> ImageSource {
+    match crate::image_loader::file_uri_path(uri) {
+        Some(path) => path.into(),
+        None => crate::image_loader::dev_server_asset_url(uri)
+            .into_owned()
+            .into(),
+    }
+}
+
+/// What the shared cache holds for `uri`; a `data:` URI has a cache of its own.
+fn shared_resource(uri: &str) -> Option<Resource> {
+    if uri.starts_with("data:") {
+        return None;
+    }
+    match uri_source(uri) {
+        ImageSource::Resource(resource) => Some(resource),
+        _ => None,
+    }
+}
+
 fn plain(
     uri: &str,
     tag: Option<i32>,
@@ -104,14 +123,7 @@ fn plain(
         if let Some(tag) = tag {
             data_uri::release_node(tag, Some(window), cx);
         }
-        if let Some(path) = crate::image_loader::file_uri_path(uri) {
-            Some(gpui::img(path).image_cache(image_cache))
-        } else {
-            Some(
-                gpui::img(crate::image_loader::dev_server_asset_url(uri).into_owned())
-                    .image_cache(image_cache),
-            )
-        }
+        Some(gpui::img(uri_source(uri)).image_cache(image_cache))
     }
 }
 
@@ -122,13 +134,8 @@ fn plain_placeholder(
 ) -> Option<gpui::Img> {
     if let Some(data) = uri.strip_prefix("data:") {
         data_uri::image_cached(data, renderer).map(gpui::img)
-    } else if let Some(path) = crate::image_loader::file_uri_path(uri) {
-        Some(gpui::img(path).image_cache(image_cache))
     } else {
-        Some(
-            gpui::img(crate::image_loader::dev_server_asset_url(uri).into_owned())
-                .image_cache(image_cache),
-        )
+        Some(gpui::img(uri_source(uri)).image_cache(image_cache))
     }
 }
 
@@ -185,6 +192,24 @@ fn paint(
     cx: &mut App,
 ) -> Option<AnyElement> {
     flush_dropped(Some(window), cx);
+    let mut shown = Vec::new();
+    let element = element(tag, props, size, &mut shown, window, cx);
+    if let Some(tag) = tag {
+        cache::BoundedImageCache::shared(cx)
+            .update(cx, |cache, cx| cache.show(tag, shown, Some(window), cx));
+    }
+    element
+}
+
+/// The element for `props`, adding to `shown` what it loads from the shared cache.
+fn element(
+    tag: Option<i32>,
+    props: &Value,
+    size: (f32, f32),
+    shown: &mut Vec<Resource>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
     let uri = props.get("uri")?.as_str()?;
     let resize_mode = props.get("resizeMode").and_then(Value::as_str);
     let tint = props.get("tintColor").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -209,6 +234,7 @@ fn paint(
             processed::image(&uri, tint, blur, window, cx)
         })
     } else {
+        shown.extend(shared_resource(uri));
         plain(uri, tag, &image_cache, window, cx)?
     };
     if let Some(default) = props
@@ -216,6 +242,7 @@ fn paint(
         .and_then(Value::as_str)
         .map(str::to_owned)
     {
+        shown.extend(shared_resource(&default));
         let mode = resize_mode.map(str::to_owned);
         let placeholder_cache = image_cache.clone();
         let renderer = cx.svg_renderer();
@@ -526,5 +553,115 @@ mod atlas_leak_tests {
             "painted data: URI image should be in sprite atlas"
         );
         cx.update(|cx| super::on_node_removed(900_001, cx));
+    }
+
+    /// One `<Image>` per `(tag, uri)` pair, as mounted nodes.
+    struct ImageNodes(Vec<(i32, String)>);
+
+    impl Render for ImageNodes {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let images: Vec<_> = self
+                .0
+                .iter()
+                .filter_map(|(tag, uri)| {
+                    paint(Some(*tag), &json!({ "uri": uri }), (32.0, 32.0), window, cx)
+                })
+                .collect();
+            div().size_full().children(images)
+        }
+    }
+
+    #[gpui::test]
+    fn mounted_images_stay_cached_past_the_budget_until_released(cx: &mut TestAppContext) {
+        // Each 64x64 RGBA image is 16,384 B; a 20,000 B budget holds one.
+        const BUDGET: usize = 20_000;
+        const IMAGE: usize = 64 * 64 * 4;
+        let cache = cx.update(|cx| super::cache::BoundedImageCache::install_shared(BUDGET, 16, cx));
+        let paths: Vec<std::path::PathBuf> = (0..4u8)
+            .map(|index| {
+                let path = std::env::temp_dir()
+                    .join(format!("rn-gpui-pinned-{}-{index}.png", std::process::id()));
+                std::fs::write(&path, png_bytes(64, 64, [index * 60, 0, 0, 255])).unwrap();
+                path
+            })
+            .collect();
+        let uri = |index: usize| {
+            gpui::http_client::Url::from_file_path(&paths[index])
+                .unwrap()
+                .to_string()
+        };
+        let window =
+            cx.add_window(|_, _| ImageNodes(vec![(11, uri(0)), (12, uri(1)), (13, uri(2))]));
+        let redraw = |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                window.update(cx, |_, _, cx| cx.notify()).unwrap();
+                cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+                super::cache::settle(cx);
+            }
+        };
+        let ids = |cx: &mut TestAppContext| {
+            cache.read_with(cx, |cache, _| {
+                paths
+                    .iter()
+                    .map(|path| cache.image_id(&Resource::Path(path.clone().into())))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let in_atlas = |cx: &mut TestAppContext, id: gpui::ImageId| {
+            let mut probe =
+                gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]);
+            probe.id = id;
+            cx.update_window(window.into(), |_, window, _| {
+                window.has_image_atlas_entry(&probe)
+            })
+            .unwrap()
+        };
+        let total = |cx: &mut TestAppContext| cache.read_with(cx, |cache, _| cache.total_bytes());
+
+        redraw(cx);
+        let mounted = ids(cx);
+        assert!(mounted[..3].iter().all(Option::is_some), "{mounted:?}");
+        redraw(cx);
+        assert_eq!(
+            ids(cx),
+            mounted,
+            "a mounted image was evicted and loaded again"
+        );
+        assert_eq!(total(cx), 3 * IMAGE);
+
+        // A node that changes source lets go of the old one.
+        window
+            .update(cx, |view, _, _| view.0[0].1 = uri(3))
+            .unwrap();
+        redraw(cx);
+        let changed = ids(cx);
+        assert_eq!(changed[0], None, "the replaced source is still cached");
+        assert_eq!(changed[1..3], mounted[1..3]);
+        assert!(changed[3].is_some());
+        assert!(!in_atlas(cx, mounted[0].unwrap()));
+        assert!(in_atlas(cx, changed[1].unwrap()));
+
+        // Unmounting reclaims without waiting for another image to load.
+        window.update(cx, |view, _, _| view.0.clear()).unwrap();
+        for tag in [11, 12, 13] {
+            cx.update(|cx| super::on_node_removed(tag, cx));
+        }
+        assert!(total(cx) <= BUDGET, "{} B still cached", total(cx));
+        let remaining = ids(cx);
+        for (before, after) in changed.iter().zip(&remaining) {
+            if let (Some(id), None) = (before, after) {
+                assert!(!in_atlas(cx, *id), "evicted image left in the atlas");
+            }
+        }
+        assert_eq!(remaining.iter().flatten().count(), 1);
+
+        for path in &paths {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

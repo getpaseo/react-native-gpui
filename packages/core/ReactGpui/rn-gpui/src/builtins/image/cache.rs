@@ -2,11 +2,14 @@
 //!
 //! Without an explicit `ImageCache`, `gpui::img` falls back to GPUI's global
 //! `Window::asset_cache`, which retains decoded `RenderImage`s and their sprite
-//! atlas tiles forever. This cache bounds retained images by decoded pixel
-//! bytes and entry count and calls `cx.drop_image(...)` on eviction, clear, and
-//! app release.
+//! atlas tiles forever. This cache bounds retained images by the image data they
+//! hold in memory and by entry count, and calls `cx.drop_image(...)` on
+//! eviction, clear, and app release.
+//!
+//! What a mounted `<Image>` shows is never evicted, even past the limits:
+//! evicting it would fetch it again on the next frame and evict another.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{
@@ -29,6 +32,8 @@ struct CacheEntry {
 pub(crate) struct BoundedImageCache {
     entries: HashMap<Resource, CacheEntry>,
     unaccounted: Vec<Resource>,
+    /// What each mounted node shows, by node tag.
+    mounted: HashMap<i32, Vec<Resource>>,
     total_bytes: usize,
     max_bytes: usize,
     max_entries: usize,
@@ -47,6 +52,7 @@ impl BoundedImageCache {
         let entity = cx.new(|_| Self {
             entries: HashMap::new(),
             unaccounted: Vec::new(),
+            mounted: HashMap::new(),
             total_bytes: 0,
             max_bytes,
             max_entries,
@@ -101,16 +107,54 @@ impl BoundedImageCache {
         self.unaccounted = remaining;
     }
 
-    fn evict_excess(&mut self, keep: &Resource, window: &mut Window, cx: &mut App) {
-        while (self.total_bytes > self.max_bytes || self.entries.len() > self.max_entries)
-            && self.entries.len() > 1
-        {
+    /// Records what the node `tag` now shows, replacing what it showed before.
+    /// An empty list releases the node.
+    pub(crate) fn show(
+        &mut self,
+        tag: i32,
+        resources: Vec<Resource>,
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        if self.mounted.get(&tag).map_or(&[][..], Vec::as_slice) == resources {
+            return;
+        }
+        let previous = if resources.is_empty() {
+            self.mounted.remove(&tag)
+        } else {
+            self.mounted.insert(tag, resources)
+        };
+        if previous.is_some() {
+            self.refresh_unaccounted();
+            self.evict_excess(None, window, cx);
+        }
+    }
+
+    fn over_limits(&self) -> bool {
+        self.total_bytes > self.max_bytes || self.entries.len() > self.max_entries
+    }
+
+    fn evict_excess(
+        &mut self,
+        keep: Option<&Resource>,
+        mut window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        if !self.over_limits() {
+            return;
+        }
+        let pinned: HashSet<Resource> = self.mounted.values().flatten().cloned().collect();
+        while self.over_limits() {
             // Prefer evicting settled entries so in-flight loads are not cancelled
             // while settled entries can free memory.
             let victim = self
                 .entries
                 .iter()
-                .filter(|(resource, entry)| *resource != keep && entry.item.get().is_some())
+                .filter(|(resource, entry)| {
+                    Some(*resource) != keep
+                        && !pinned.contains(*resource)
+                        && entry.item.get().is_some()
+                })
                 .min_by_key(|(_, entry)| entry.used)
                 .map(|(resource, _)| resource.clone());
             let Some(victim) = victim else {
@@ -121,7 +165,7 @@ impl BoundedImageCache {
                 let image = removed.item.get().and_then(Result::ok);
                 drop(removed);
                 if let Some(image) = image {
-                    cx.drop_image(image, Some(window));
+                    cx.drop_image(image, window.as_deref_mut());
                 }
             }
         }
@@ -130,6 +174,7 @@ impl BoundedImageCache {
     pub(crate) fn clear(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
         let drained: Vec<CacheEntry> = self.entries.drain().map(|(_, entry)| entry).collect();
         self.unaccounted.clear();
+        self.mounted.clear();
         self.total_bytes = 0;
         self.entries.shrink_to_fit();
         for entry in drained {
@@ -141,18 +186,30 @@ impl BoundedImageCache {
         }
     }
 
+    /// Replaces the shared cache with one that has its own limits.
+    #[cfg(test)]
+    pub(super) fn install_shared(
+        max_bytes: usize,
+        max_entries: usize,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let cache = Self::with_limits(max_bytes, max_entries, cx);
+        cx.set_global(SharedImageCacheGlobal(cache.clone()));
+        cache
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
     }
 
     #[cfg(test)]
-    fn total_bytes(&self) -> usize {
+    pub(super) fn total_bytes(&self) -> usize {
         self.total_bytes
     }
 
     #[cfg(test)]
-    fn image_id(&self, resource: &Resource) -> Option<gpui::ImageId> {
+    pub(super) fn image_id(&self, resource: &Resource) -> Option<gpui::ImageId> {
         self.entries
             .get(resource)
             .and_then(|entry| entry.item.get())
@@ -207,9 +264,20 @@ impl ImageCache for BoundedImageCache {
             }
             result
         };
-        self.evict_excess(resource, window, cx);
+        self.evict_excess(Some(resource), Some(window), cx);
         result
     }
+}
+
+/// Releases what a removed node showed from the shared cache.
+pub(crate) fn release_node(tag: i32, cx: &mut App) {
+    let Some(cache) = cx
+        .try_global::<SharedImageCacheGlobal>()
+        .map(|global| global.0.clone())
+    else {
+        return;
+    };
+    cache.update(cx, |cache, cx| cache.show(tag, Vec::new(), None, cx));
 }
 
 pub(crate) fn clear_shared(cx: &mut App) {
@@ -222,11 +290,24 @@ pub(crate) fn clear_shared(cx: &mut App) {
     cache.update(cx, |cache, cx| cache.clear(None, cx));
 }
 
+/// Runs a bounded number of tasks, so that images evicting and reloading each
+/// other fail a test instead of never parking.
+#[cfg(all(test, feature = "visual-capture"))]
+pub(super) fn settle(cx: &mut gpui::TestAppContext) {
+    for _ in 0..500 {
+        if !cx.executor().tick() {
+            break;
+        }
+    }
+}
+
 #[cfg(all(test, feature = "visual-capture"))]
 mod tests {
     use super::*;
+    use gpui::http_client::{FakeHttpClient, Response};
     use gpui::{div, prelude::*, px, TestAppContext};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CachedImgView {
         path: PathBuf,
@@ -335,6 +416,86 @@ mod tests {
         assert!(
             !in_atlas_after,
             "evicted image must be dropped from sprite atlas via cx.drop_image"
+        );
+    }
+
+    struct RemoteImagesView {
+        urls: Vec<String>,
+        cache: Entity<BoundedImageCache>,
+    }
+
+    impl Render for RemoteImagesView {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div().size_full().children(self.urls.iter().map(|url| {
+                gpui::img(url.clone())
+                    .image_cache(&self.cache)
+                    .w(px(32.0))
+                    .h(px(32.0))
+            }))
+        }
+    }
+
+    #[gpui::test]
+    fn large_images_are_charged_what_they_hold_and_are_not_refetched(cx: &mut TestAppContext) {
+        // Above the size GPUI keeps encoded: 4.8 MB each as pixels, so two of
+        // them only fit the budget when charged by their encoded bytes.
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1200, 1000, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let encoded = encoded.into_inner();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let client = FakeHttpClient::create({
+            let (encoded, fetches) = (encoded.clone(), fetches.clone());
+            move |_| {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                let body = encoded.clone();
+                async move { Ok(Response::builder().status(200).body(body.into()).unwrap()) }
+            }
+        });
+        cx.update(|cx| cx.set_http_client(client));
+        let cache = cx.update(|cx| BoundedImageCache::with_limits(8 * 1024 * 1024, 16, cx));
+        let urls = vec![
+            "https://images.test/first.png".to_owned(),
+            "https://images.test/second.png".to_owned(),
+        ];
+        let window = cx.add_window(|_, _| RemoteImagesView {
+            urls: urls.clone(),
+            cache: cache.clone(),
+        });
+
+        let mut ids = Vec::new();
+        for _ in 0..6 {
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            settle(cx);
+            ids.push(cache.read_with(cx, |cache, _| {
+                urls.iter()
+                    .map(|url| cache.image_id(&Resource::Uri(url.clone().into())))
+                    .collect::<Vec<_>>()
+            }));
+        }
+
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            2,
+            "images were fetched again"
+        );
+        let loaded = ids.last().unwrap();
+        assert!(loaded.iter().all(Option::is_some), "not cached: {loaded:?}");
+        assert_eq!(
+            &ids[ids.len() - 3],
+            loaded,
+            "image ids changed across redraws"
+        );
+        assert_eq!(
+            cache.read_with(cx, |cache, _| cache.total_bytes()),
+            encoded.len() * 2
         );
     }
 }
