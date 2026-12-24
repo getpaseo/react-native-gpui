@@ -67,8 +67,10 @@ function cmakeLibraryCandidates(targetTriple) {
     targetTriple,
   );
   // The Visual Studio generator adds a directory per configuration under the
-  // library's own, so Windows has `jsi/Debug/jsi.dll`.
-  const configurations = ['Debug', 'Release', 'RelWithDebInfo'];
+  // library's own, so Windows has `jsi/Debug/jsi.dll`. A tree only ever holds
+  // its own configuration. Name nothing else: `cmd.exe` stops finding programs
+  // once PATH passes 8191 characters, and OpenSSL's Configure then reports
+  // "NASM not found".
   return [
     'Debug',
     'Release',
@@ -78,7 +80,7 @@ function cmakeLibraryCandidates(targetTriple) {
     'Release-loom',
   ].flatMap(configuration => {
     const jsi = path.join(root, configuration, 'build', 'ReactCommon', 'jsi');
-    return [jsi, ...configurations.map(name => path.join(jsi, name))];
+    return [jsi, path.join(jsi, configuration.split('-')[0])];
   });
 }
 
