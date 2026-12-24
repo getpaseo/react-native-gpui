@@ -255,6 +255,11 @@ export const renderScreen: Record<
       require('./components/ScrollRemountFixture').default,
       props,
     ),
+  'scroll-state-race': props =>
+    React.createElement(
+      require('./components/ScrollStateRaceFixture').default,
+      props,
+    ),
   'scroll-indicator': props =>
     React.createElement(
       require('./components/ScrollIndicatorFixture').default,
