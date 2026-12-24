@@ -27,6 +27,7 @@ void SchedulerDelegateImpl::schedulerDidFinishTransaction(
 void SchedulerDelegateImpl::schedulerShouldRenderTransactions(
     const std::shared_ptr<const MountingCoordinator>& mountingCoordinator) {
   auto surfaceId = mountingCoordinator->getSurfaceId();
+  std::lock_guard<std::mutex> lock(mountMutex_);
   if (auto transaction = mountingCoordinator->pullTransaction();
       transaction.has_value()) {
     if (auto& transactionValue = transaction.value();

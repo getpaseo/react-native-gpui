@@ -4,6 +4,8 @@ All notable changes to `@react-native-gpui/core` are listed here. Each version's
 
 ## Unreleased
 
+- Fixed views being drawn outside their parent, such as a message's fade or "Show more" over the sidebar, when a window resize mounted while JavaScript was committing. The UI and JavaScript threads could submit their mount batches in the reverse of the order they were taken, so a view arrived before its parent and was attached to the window itself. Taking and submitting a batch is now one step. Mount observers and component prop serializers run inside it and must not commit synchronously.
+- Fixed a view attached to the window that way staying there after it was deleted, and coming back when its tag was reused. An insert under an unknown parent is now logged as an error.
 - Fixed a `ScrollView` shrinking its content back to an older height when its scroll offset report landed while React was still committing taller content, which left a list pinned to the end above its last rows. The report now changes only the offset in the latest Fabric `ScrollViewState`, and commits nothing when the offset is unchanged.
 - Fixed file drops leaving drag overlays visible or reusing files from a previous drag after the pointer leaves the window.
 - Fixed `<Image>` flickering and refetching when the images on screen exceed the 32 MiB image cache: what a mounted `<Image>` shows is no longer evicted, and it is reclaimed once the node unmounts or changes source. Large images that GPUI keeps encoded are now charged their encoded bytes rather than their pixel size. Pinned `gpui-fast` to `0a41a7a6957cd677cf19b3c62a3bce3b77dbdc1f` (`gpui-fast#7`: `RenderImage::memory_bytes`).

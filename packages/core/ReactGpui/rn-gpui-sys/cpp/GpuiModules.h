@@ -79,7 +79,8 @@ using ComponentPropsFn = std::function<std::string(
     const facebook::react::ShadowView& shadowView)>;
 
 // What an observer sees about a mounted view. Core fills only these fields;
-// the observer keeps any state of its own.
+// the observer keeps any state of its own. Calls arrive while a mount batch is
+// being built, so an observer must not commit synchronously.
 struct MountObserver {
   std::function<void(
       facebook::react::SurfaceId surfaceId,
