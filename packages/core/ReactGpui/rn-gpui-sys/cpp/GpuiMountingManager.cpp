@@ -797,9 +797,18 @@ void GpuiMountingManager::setScrollOffset(Tag tag, float x, float y) {
       return;
     state = it->second;
   }
-  const auto& data = state->getData();
-  state->updateState(ScrollViewState(
-      {x, y}, data.contentBoundingRect, data.scrollAwayPaddingTop));
+  // The stored state can be older than React's latest commit, so the offset has
+  // to be applied to whatever the state is when the update commits.
+  state->updateState(
+      [x, y](const ScrollViewState& oldData)
+          -> ConcreteState<ScrollViewState>::SharedData {
+        if (oldData.contentOffset == Point{x, y}) {
+          return nullptr;
+        }
+        auto newData = oldData;
+        newData.contentOffset = {x, y};
+        return std::make_shared<const ScrollViewState>(newData);
+      });
 }
 
 void GpuiMountingManager::setWindowSize(float width, float height) {

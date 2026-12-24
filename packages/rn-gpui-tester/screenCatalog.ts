@@ -156,6 +156,12 @@ export const screens = [
     fixture: 'ScrollRemountFixture',
   },
   {
+    id: 'scroll-state-race',
+    title: 'ScrollView offset reports during a commit',
+    group: 'Views',
+    fixture: 'ScrollStateRaceFixture',
+  },
+  {
     id: 'scroll-indicator',
     title: 'Scroll indicator visibility',
     group: 'Views',
