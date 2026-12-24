@@ -250,6 +250,11 @@ export const renderScreen: Record<
       require('./components/SortableDragFixture').default,
       props,
     ),
+  'mount-order-race': props =>
+    React.createElement(
+      require('./components/MountOrderRaceFixture').default,
+      props,
+    ),
   'scroll-remount': props =>
     React.createElement(
       require('./components/ScrollRemountFixture').default,

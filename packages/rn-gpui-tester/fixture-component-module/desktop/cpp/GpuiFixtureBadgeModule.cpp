@@ -6,8 +6,10 @@
 
 #include <folly/json.h>
 #include <atomic>
+#include <chrono>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "GpuiModules.h"
 
@@ -35,6 +37,10 @@ std::string badgePropsJson(
   const auto& props =
       *std::static_pointer_cast<const facebook::react::FixtureBadgeProps>(
           view.props);
+  // Holds up the mount batch being built, for tests of batch ordering.
+  if (props.label == "slow-to-mount") {
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  }
   folly::dynamic object = folly::dynamic::object;
   object["label"] = props.label;
   object["tickCount"] = props.tickCount;

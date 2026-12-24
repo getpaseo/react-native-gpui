@@ -150,6 +150,12 @@ export const screens = [
     fixture: 'SortableDragFixture',
   },
   {
+    id: 'mount-order-race',
+    title: 'Views expanded while the window resizes',
+    group: 'Views',
+    fixture: 'MountOrderRaceFixture',
+  },
+  {
     id: 'scroll-remount',
     title: 'ScrollView remounted with a new key',
     group: 'Views',

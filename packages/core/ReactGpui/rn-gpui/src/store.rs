@@ -729,6 +729,22 @@ impl ViewStore {
         );
     }
 
+    /// Takes `tag` out of its surface's root children, if it is one.
+    fn detach_root_child(&mut self, surface_id: i32, tag: i32, cx: &mut Context<Self>) {
+        if let Some(list) = self.tree.borrow_mut().root_tags.get_mut(&surface_id) {
+            list.retain(|child| *child != tag);
+        }
+        let Some(root) = self.roots.get(&surface_id) else {
+            return;
+        };
+        if root.read(cx).root_tags.contains(&tag) {
+            root.update(cx, |root, cx| {
+                root.remove_child(tag);
+                cx.notify();
+            });
+        }
+    }
+
     /// Syncs a `DesktopScrollBar` child's spec to its nearest ancestor `ScrollView`.
     fn sync_scrollbar_for_tag(tree: &mut NodeTree, bar_tag: i32, dirty: &mut DirtyBoundaries) {
         let (spec, mut cursor) = match tree.nodes.get(&bar_tag) {
@@ -1016,6 +1032,8 @@ impl ViewStore {
                             cx.drop_image(image, None);
                         }
                     }
+                    // A stale root entry would draw the next view given this tag.
+                    self.detach_root_child(surface_id, op.tag, cx);
                     crate::builtins::image::on_node_removed(op.tag, cx);
                     crate::live_scroll::remove(op.tag);
                     self.drop_snapshot(op.tag);
@@ -1129,6 +1147,14 @@ impl ViewStore {
                             }
                         }
                     } else {
+                        if op.parent_tag != surface_id {
+                            log::error!(
+                                "[store] surface {surface_id}: insert of tag={} ({}) under unknown parent {}; attached to the surface root",
+                                op.tag,
+                                op.component,
+                                op.parent_tag
+                            );
+                        }
                         let root = self.root_for(surface_id, cx);
                         let (root_surface, before) = {
                             let root_ref = root.read(cx);
@@ -1222,13 +1248,7 @@ impl ViewStore {
                             op.component,
                             root.read(cx).root_tags.len()
                         );
-                        if let Some(list) = self.tree.borrow_mut().root_tags.get_mut(&surface_id) {
-                            list.retain(|tag| *tag != op.tag);
-                        }
-                        root.update(cx, |root, cx| {
-                            root.remove_child(op.tag);
-                            cx.notify();
-                        });
+                        self.detach_root_child(surface_id, op.tag, cx);
                     }
                 }
                 MountKind::Update => {
@@ -4694,5 +4714,24 @@ mod test_app_context_tests {
             at_count,
             crate::desktop::memory_pressure::BULK_UNMOUNT_DELETE_THRESHOLD
         );
+    }
+
+    #[gpui::test]
+    fn a_deleted_tag_does_not_stay_a_surface_root_child(cx: &mut TestAppContext) {
+        let (store, root) = store_with_root(cx);
+        // The child arrives before its parent exists, so the surface root takes it.
+        apply(cx, &store, vec![create(2, "View"), insert(2, 77)]);
+        apply(
+            cx,
+            &store,
+            vec![create(77, "View"), insert(77, 1), remove(2, 77), delete(2)],
+        );
+        // The tag is reused, now under a parent the store knows.
+        apply(cx, &store, vec![create(2, "View"), insert(2, 77)]);
+
+        let drawn = root.read_with(cx, |root, _| root.root_tags.clone());
+        let hit_tested = store.read_with(cx, |store, _| store.tree.borrow().root_tags[&1].clone());
+        assert_eq!(drawn, vec![77]);
+        assert_eq!(hit_tested, vec![77]);
     }
 }

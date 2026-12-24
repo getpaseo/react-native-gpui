@@ -9,6 +9,7 @@
 
 #include <react/renderer/scheduler/SchedulerDelegate.h>
 #include <react/renderer/uimanager/IMountingManager.h>
+#include <mutex>
 
 namespace facebook::react {
 
@@ -20,8 +21,6 @@ class SchedulerDelegateImpl : public SchedulerDelegate {
 
   ~SchedulerDelegateImpl() noexcept override = default;
 
-  SchedulerDelegateImpl(SchedulerDelegateImpl &&) noexcept = default;
-  SchedulerDelegateImpl &operator=(SchedulerDelegateImpl &&) noexcept = default;
   SchedulerDelegateImpl(const SchedulerDelegateImpl &) = delete;
   SchedulerDelegateImpl &operator=(const SchedulerDelegateImpl &) = delete;
 
@@ -57,6 +56,10 @@ class SchedulerDelegateImpl : public SchedulerDelegate {
 
   void schedulerDidClearPendingSnapshots() override;
 
+  // Held from pulling a transaction until its mount batch is submitted. A batch
+  // only applies on top of the ones pulled before it, and both the UI and the
+  // JavaScript thread mount. Nothing run under it may commit synchronously.
+  std::mutex mountMutex_;
   std::shared_ptr<IMountingManager> mountingManager_;
   std::shared_ptr<UIManager> uiManager_;
 };
