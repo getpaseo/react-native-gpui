@@ -1,39 +1,34 @@
 {
-  "version": "0.0.15",
+  "version": "0.0.16",
   "reactNative": "0.87.1",
-  "inputHash": "b8a2aade17907c26908b3c6fb3ae833e25f9ea9a6d9a969d07cbacb45cabb544",
-  "repo": "streetwriters/react-native-gpui",
-  "tag": "@react-native-gpui/prebuilt-binaries@0.0.15",
+  "inputHash": "bd3097d007eadbeaee2505d26c4763ebf1e29f9e62b03cdb66a8d5091da6ecca",
+  "repo": "getpaseo/react-native-gpui",
+  "tag": "@react-native-gpui/prebuilt-binaries@0.0.16",
   "assets": {
     "darwin-arm64": {
       "file": "prebuilt-binaries-darwin-arm64.tar.gz",
-      "sha256": "2a17ffad6d3e5462c75a2c5c8938285eeca41c2a3d24cd8a9a652c37df82c45c",
-      "size": 45723173
-    },
-    "darwin-x64": {
-      "file": "prebuilt-binaries-darwin-x64.tar.gz",
-      "sha256": "78fedec1cfd5e0362d0586db0dc9928cdd9a117d64a7c2311dbe24160f39400a",
-      "size": 47100029
+      "sha256": "cfcc8fcecb9db4ab0c9877eb22e6b92b4591dfa697ece0544dceddec01093496",
+      "size": 45603349
     },
     "linux-arm64": {
       "file": "prebuilt-binaries-linux-arm64.tar.gz",
-      "sha256": "b1a33025f94a51a3a7d84a0d9758fbfc71b03189e40b22fbbadfdb55fb5bdba7",
-      "size": 69977456
+      "sha256": "a1eaafc6b47b6bcee79240921d806cbc41b54b4bb4b9b11df5a14b94dbb3a8a2",
+      "size": 70006057
     },
     "linux-x64": {
       "file": "prebuilt-binaries-linux-x64.tar.gz",
-      "sha256": "45bc82379ec12d68a8bcb139f9e304f5fd5d8d0c7bdda91e9d1e58b4f558b623",
-      "size": 71933235
+      "sha256": "9a3cf6708d12ab84b4ae9ef7cc01f7764d59e45eb8b95d8632128a3a662e994f",
+      "size": 71964756
     },
     "win32-arm64": {
       "file": "prebuilt-binaries-win32-arm64.tar.gz",
-      "sha256": "865617b84309f7338c7701fd0f6898387fa4ac471ae50ccfed7c45343c0d5176",
-      "size": 183358970
+      "sha256": "740e1c5cc24589067626a22c53cca3261673b09e30f6f99ba6bde5bc75535562",
+      "size": 183434813
     },
     "win32-x64": {
       "file": "prebuilt-binaries-win32-x64.tar.gz",
-      "sha256": "36eb3f172ee7d379b66b983654842c2c25d056f81541492647234949bf677e4d",
-      "size": 100094437
+      "sha256": "5cce06dc8dba9bdaf2a186ec146ea460b2fb10f74ea125276dc81acdcf3cf8de",
+      "size": 100125177
     }
   }
 }
