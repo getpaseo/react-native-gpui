@@ -3783,6 +3783,9 @@ pub(crate) struct ScrollGesture {
     after_drag: bool,
     momentum: bool,
     wheel: bool,
+    /// The drag reported for input without gesture phases is open. A wheel ends
+    /// it by going idle, the scroll bar on release.
+    phaseless_drag: bool,
     /// Advanced by whatever takes over the offset, which cancels the motion in
     /// progress.
     generation: u64,
@@ -4163,7 +4166,7 @@ impl DirectScroller {
         };
         if !axis_allowed {
             if closing_drag {
-                self.on_wheel(event, window, cx);
+                self.on_wheel(event, false, window, cx);
             }
             return;
         }
@@ -4196,13 +4199,13 @@ impl DirectScroller {
                 px(-next.x * self.scale.0),
                 px(-next.y * self.scale.1),
             ));
-            self.on_wheel(event, window, cx);
+            self.on_wheel(event, true, window, cx);
             self.sample_flick(event, now, true);
             self.sync_direct(next, window, cx);
             cx.stop_propagation();
         } else {
             if event.touch_phase != gpui::TouchPhase::Moved || is_gesture_active {
-                self.on_wheel(event, window, cx);
+                self.on_wheel(event, false, window, cx);
             }
             self.sample_flick(event, now, false);
             if self.gesture.borrow().dragging {
@@ -4212,6 +4215,7 @@ impl DirectScroller {
     }
 
     /// Applies an offset chosen by `ScrollIndicator` thumb drag or track page.
+    /// Opens a drag, which the indicator closes with `end_phaseless_drag`.
     pub(crate) fn apply_handle_offset(
         &self,
         offset: Point<Pixels>,
@@ -4235,7 +4239,42 @@ impl DirectScroller {
             px(-next.x * self.scale.0),
             px(-next.y * self.scale.1),
         ));
+        self.take_over_by_scroll_bar(cx);
         self.sync_direct(next, window, cx);
+    }
+
+    /// Stops the motion in progress, and the idle wait of a wheel that would
+    /// end the drag while the thumb is held.
+    fn take_over_by_scroll_bar(&self, cx: &App) {
+        let momentum = {
+            let mut gesture = self.gesture.borrow_mut();
+            gesture.turn += 1;
+            gesture.generation += 1;
+            if gesture.dragging {
+                return;
+            }
+            gesture.after_drag = false;
+            gesture.wheel = false;
+            std::mem::take(&mut gesture.momentum)
+        };
+        if momentum {
+            self.emit("topMomentumScrollEnd", cx);
+        }
+        self.begin_phaseless_drag(cx);
+    }
+
+    fn begin_phaseless_drag(&self, cx: &App) {
+        let open = std::mem::replace(&mut self.gesture.borrow_mut().phaseless_drag, true);
+        if !open {
+            self.emit("topScrollBeginDrag", cx);
+        }
+    }
+
+    pub(crate) fn end_phaseless_drag(&self, cx: &App) {
+        let open = std::mem::take(&mut self.gesture.borrow_mut().phaseless_drag);
+        if open {
+            self.emit("topScrollEndDrag", cx);
+        }
     }
 
     fn sample_flick(&self, event: &gpui::ScrollEvent, at: std::time::Instant, moved: bool) {
@@ -4256,8 +4295,17 @@ impl DirectScroller {
         }
     }
 
-    fn on_wheel(self: &Rc<Self>, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut App) {
-        let (turn, generation) = {
+    fn on_wheel(
+        self: &Rc<Self>,
+        event: &gpui::ScrollEvent,
+        moved: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if event.touch_phase == gpui::TouchPhase::Started {
+            self.end_phaseless_drag(cx);
+        }
+        let (turn, generation, phaseless) = {
             let mut gesture = self.gesture.borrow_mut();
             gesture.turn += 1;
             gesture.generation += 1;
@@ -4293,8 +4341,12 @@ impl DirectScroller {
                     }
                 }
             }
-            (gesture.turn, gesture.generation)
+            let phaseless = gesture.wheel && !gesture.axis_lock.saw_started;
+            (gesture.turn, gesture.generation, phaseless)
         };
+        if moved && phaseless {
+            self.begin_phaseless_drag(cx);
+        }
         let handle = window.window_handle();
         #[cfg(not(target_os = "macos"))]
         {
@@ -4335,6 +4387,7 @@ impl DirectScroller {
             gesture.momentum = true;
             (speed, gesture.turn)
         };
+        self.end_phaseless_drag(cx);
         self.emit("topMomentumScrollBegin", cx);
         let handle = window.window_handle();
         let scroller = self.clone();
@@ -4424,6 +4477,7 @@ impl DirectScroller {
             gesture.axis_lock = AxisLock::default();
             gesture.drag_start.take()
         };
+        self.end_phaseless_drag(cx);
         if self.gesture.borrow().generation != generation {
             return;
         }

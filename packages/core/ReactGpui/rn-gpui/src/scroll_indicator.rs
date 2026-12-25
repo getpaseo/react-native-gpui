@@ -2,6 +2,7 @@
 //! offset while rendering, and gpui-fast rebuilds whatever view did that on
 //! every scroll.
 
+use crate::node_view::DirectScroller;
 use gpui::{
     canvas, div, prelude::*, px, App, Context, DragMoveEvent, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, Point, ScrollHandle, Task, Window,
@@ -10,9 +11,6 @@ use serde_json::Value;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-
-/// Moves the scroll view to an offset, in the handle's own units, and reports it.
-pub(crate) type ApplyOffset = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 
 /// Sends a scrollbar event to React with the scroll view's current offset.
 pub(crate) type EmitEvent = Rc<dyn Fn(&str, &App)>;
@@ -143,7 +141,7 @@ pub(crate) struct ScrollIndicator {
     visible_until: Option<Instant>,
     hovered: bool,
     drag: Option<DragStart>,
-    apply: Option<ApplyOffset>,
+    scroller: Option<Rc<DirectScroller>>,
     emit: Option<EmitEvent>,
     /// The overlay's window position, recorded while painting.
     origin: Rc<Cell<Point<Pixels>>>,
@@ -173,7 +171,7 @@ impl ScrollIndicator {
             visible_until: None,
             hovered: false,
             drag: None,
-            apply: None,
+            scroller: None,
             emit: None,
             origin: Rc::default(),
             hide_task: Task::ready(()),
@@ -181,9 +179,14 @@ impl ScrollIndicator {
         }
     }
 
-    pub(crate) fn configure(&mut self, spec: ScrollbarSpec, apply: ApplyOffset, emit: EmitEvent) {
+    pub(crate) fn configure(
+        &mut self,
+        spec: ScrollbarSpec,
+        scroller: Rc<DirectScroller>,
+        emit: EmitEvent,
+    ) {
         self.spec = spec;
-        self.apply = Some(apply);
+        self.scroller = Some(scroller);
         self.emit = Some(emit);
     }
 
@@ -205,6 +208,7 @@ impl ScrollIndicator {
             Visibility::Always => true,
             Visibility::Auto | Visibility::Hover => {
                 self.hovered
+                    || self.drag.is_some()
                     || self
                         .visible_until
                         .is_some_and(|until| Instant::now() < until)
@@ -318,9 +322,15 @@ impl ScrollIndicator {
         } else {
             Point::new(current.x, px(-next))
         };
-        match &self.apply {
-            Some(apply) => apply(offset, window, cx),
+        match &self.scroller {
+            Some(scroller) => scroller.apply_handle_offset(offset, window, cx),
             None => self.handle.set_offset(offset),
+        }
+    }
+
+    fn end_scroll(&self, cx: &App) {
+        if let Some(scroller) = &self.scroller {
+            scroller.end_phaseless_drag(cx);
         }
     }
 
@@ -343,6 +353,7 @@ impl ScrollIndicator {
         };
         cx.stop_propagation();
         self.scroll_to(next, window, cx);
+        self.end_scroll(cx);
         self.reveal(cx);
         cx.notify();
     }
@@ -350,6 +361,7 @@ impl ScrollIndicator {
     fn release(&mut self, cx: &mut Context<Self>) {
         if let Some(start) = self.drag.take() {
             if start.moved {
+                self.end_scroll(cx);
                 self.emit("topScrollBarDragEnd", cx);
             }
             self.reveal(cx);
@@ -396,12 +408,14 @@ impl Render for ScrollIndicator {
         let (viewport, max_offset) = self.main_extents();
         let spec = self.spec();
         let Some((start, length)) = thumb(&spec, viewport, max_offset, self.main_offset()) else {
+            // The thumb goes with the overflow, and its release would not be heard.
+            self.release(cx);
             return overlay;
         };
         let recent = self.visible_until.is_some_and(|until| now < until);
         let shown = match spec.visibility {
             Visibility::Always => true,
-            Visibility::Auto | Visibility::Hover => self.hovered || recent,
+            Visibility::Auto | Visibility::Hover => self.hovered || self.drag.is_some() || recent,
         };
         let overlay = if spec.interactive {
             let strip = div()

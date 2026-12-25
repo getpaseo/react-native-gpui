@@ -1857,3 +1857,362 @@ fn a_scroll_by_the_app_leaves_the_momentum_of_the_system_to_end(cx: &mut TestApp
     pass(cx, &store, 500);
     assert_eq!(momentum_events(cx, &store), ["end"]);
 }
+
+/// A mouse wheel notch: two lines, 40 points down.
+fn notch(cx: &mut TestAppContext, store: &Entity<ViewStore>) {
+    scroll_phase(
+        cx,
+        store,
+        ScrollDelta::Lines(point(0.0, -2.0)),
+        gpui::TouchPhase::Moved,
+    );
+}
+
+/// The scroll events sent to JS since the last call, with a run of `onScroll`
+/// counted once. Any other event sent twice is listed twice.
+fn scroll_sequence(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> Vec<(i32, &'static str)> {
+    let mut sequence: Vec<_> = events(cx, store)
+        .into_iter()
+        .filter_map(|(tag, name)| {
+            let step = match name.as_str() {
+                "topScrollBeginDrag" => "begin",
+                "topScroll" => "scroll",
+                "topScrollEndDrag" => "end",
+                "topMomentumScrollBegin" => "momentum begin",
+                "topMomentumScrollEnd" => "momentum end",
+                _ => return None,
+            };
+            Some((tag, step))
+        })
+        .collect();
+    sequence.dedup_by(|a, b| a == b && a.1 == "scroll");
+    sequence
+}
+
+/// `scroll_sequence` without the `onScroll` reports.
+fn scroll_edges(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> Vec<(i32, &'static str)> {
+    let mut sequence = scroll_sequence(cx, store);
+    sequence.retain(|(_, step)| *step != "scroll");
+    sequence
+}
+
+/// Lets a scroll view notice that the wheel stopped.
+fn go_idle(cx: &mut TestAppContext, store: &Entity<ViewStore>) {
+    cx.executor()
+        .advance_clock(SCROLL_IDLE + Duration::from_millis(1));
+    frame(cx, store);
+}
+
+fn assert_a_burst_is_one_drag(
+    cx: &mut TestAppContext,
+    scroll: fn(&mut TestAppContext, &Entity<ViewStore>),
+) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    scroll(cx, &store);
+    frame(cx, &store);
+    assert_eq!(scroll_sequence(cx, &store), [(2, "begin"), (2, "scroll")]);
+    for _ in 0..3 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        scroll(cx, &store);
+        frame(cx, &store);
+    }
+    assert_eq!(scroll_edges(cx, &store), []);
+
+    go_idle(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
+    pass(cx, &store, 1000);
+    assert_eq!(scroll_edges(cx, &store), []);
+}
+
+#[gpui::test]
+fn a_mouse_wheel_burst_is_one_drag(cx: &mut TestAppContext) {
+    assert_a_burst_is_one_drag(cx, notch);
+}
+
+#[gpui::test]
+fn a_touchpad_burst_without_phases_is_one_drag(cx: &mut TestAppContext) {
+    assert_a_burst_is_one_drag(cx, |cx, store| wheel(cx, store, 20.0, 20.0, 40.0));
+}
+
+#[gpui::test]
+fn a_wheel_that_moves_nothing_is_not_a_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    wheel(cx, &store, 20.0, 20.0, -40.0);
+    go_idle(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), []);
+}
+
+#[gpui::test]
+fn a_scroll_by_the_app_is_not_a_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, pinned_scroll_view(2000.0, Some(true)));
+    let tree = store.read_with(cx, |store, _| store.tree.clone());
+    events(cx, &store);
+
+    scroll_to(cx, &store, 300.0);
+    go_idle(cx, &store);
+    cx.update(|cx| {
+        let to = serde_json::json!([0, 600, true]);
+        crate::node_view::scroll_command_by_tag(&tree, 2, "scrollTo", &to, cx);
+    });
+    pass(cx, &store, 400);
+    assert_eq!(offset_y(cx, &store), 600.0);
+    update_scroll_view(cx, &store, 2000.0, Some(false));
+    update_scroll_view(cx, &store, 2000.0, Some(true));
+    update_scroll_view(cx, &store, 2400.0, Some(true));
+    go_idle(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), []);
+}
+
+#[gpui::test]
+fn a_scroll_by_the_app_inside_a_wheel_scroll_leaves_the_drag_to_end(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    for _ in 0..2 {
+        notch(cx, &store);
+        frame(cx, &store);
+        scroll_to(cx, &store, 300.0);
+        go_idle(cx, &store);
+        assert_eq!(scroll_edges(cx, &store), [(2, "begin"), (2, "end")]);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn a_flick_ends_its_drag_before_its_momentum(cx: &mut TestAppContext) {
+    let store = mount(cx, flickable_scroll_view(""));
+    events(cx, &store);
+
+    flick_wheel(cx, &store, 40.0);
+    pass(cx, &store, 200);
+    assert_eq!(
+        scroll_edges(cx, &store),
+        [(2, "begin"), (2, "end"), (2, "momentum begin")]
+    );
+    let ended_at = (0..200).find_map(|_| {
+        pass(cx, &store, 16);
+        let edges = scroll_edges(cx, &store);
+        (!edges.is_empty()).then(|| (edges, offset_y(cx, &store)))
+    });
+    pass(cx, &store, 500);
+    let rest = offset_y(cx, &store);
+    assert_eq!(ended_at, Some((vec![(2, "momentum end")], rest)));
+    assert_eq!(scroll_edges(cx, &store), []);
+}
+
+#[gpui::test]
+fn only_the_scroll_view_the_wheel_moves_reports_a_drag(cx: &mut TestAppContext) {
+    // A list inside the fourth row, at its own start.
+    let store = mount(
+        cx,
+        scroll_view(16.0, |row| {
+            if row != 130 {
+                return Vec::new();
+            }
+            let list = [0.0, 0.0, 200.0, ROW_HEIGHT];
+            vec![
+                node(500, row, 0, "ScrollView", list, |op| {
+                    op.extension_props_json =
+                        r#"{"contentWidth":200,"contentHeight":2000,"scrollEventThrottle":16}"#
+                            .into();
+                }),
+                node(501, 500, 0, "View", [0.0, 0.0, 200.0, 2000.0], |_| {}),
+            ]
+        }),
+    );
+    scroll_to(cx, &store, 150.0);
+    events(cx, &store);
+
+    // Up over the list, which has nowhere to go: the view around it moves.
+    wheel(cx, &store, 20.0, 20.0, -20.0);
+    go_idle(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin"), (2, "end")]);
+
+    // Down over it, now 20 points lower: the list moves.
+    wheel(cx, &store, 20.0, 40.0, 20.0);
+    go_idle(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), [(500, "begin"), (500, "end")]);
+}
+
+/// The default bar of `scroll_view` over 2000 points of content: a 24 point
+/// thumb at the top of the right edge.
+const BAR_X: f32 = 195.0;
+
+fn point_at_the_bar(cx: &mut TestAppContext, store: &Entity<ViewStore>, y: f32) -> Mouse {
+    let mouse = Mouse::new(cx, store);
+    mouse.hover_to(cx, BAR_X, y);
+    events(cx, store);
+    mouse
+}
+
+/// Presses the thumb and drags it down by `by`. The first move of a press is
+/// what makes it a drag; the next one moves the thumb.
+fn drag_thumb(cx: &mut TestAppContext, mouse: &Mouse, y: f32, by: f32) {
+    mouse.press(cx, BAR_X, y);
+    mouse.drag_to(cx, BAR_X, y + by / 2.0);
+    mouse.drag_to(cx, BAR_X, y + by);
+}
+
+#[gpui::test]
+fn a_thumb_drag_is_one_drag_until_the_release(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    drag_thumb(cx, &mouse, 10.0, 20.0);
+    assert_eq!(scroll_sequence(cx, &store), [(2, "begin"), (2, "scroll")]);
+
+    pass(cx, &store, 500);
+    mouse.drag_to(cx, BAR_X, 40.0);
+    pass(cx, &store, 500);
+    assert_eq!(scroll_edges(cx, &store), [], "ended while held");
+
+    mouse.release(cx, BAR_X, 40.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
+    go_idle(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), []);
+}
+
+#[gpui::test]
+fn a_thumb_held_past_the_auto_hide_delay_can_still_be_dragged_and_released(
+    cx: &mut TestAppContext,
+) {
+    let mut nodes = scroll_view(16.0, |_| Vec::new());
+    nodes.push(node(
+        3,
+        2,
+        40,
+        crate::builtins::desktop_scroll_bar::COMPONENT,
+        [0.0; 4],
+        |op| {
+            op.extension_props_json = r#"{"autoHideDelay":0}"#.into();
+        },
+    ));
+    let store = mount(cx, nodes);
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    drag_thumb(cx, &mouse, 10.0, 10.0);
+    pass(cx, &store, 200);
+    let held_at = offset_y(cx, &store);
+    mouse.drag_to(cx, 100.0, 40.0);
+    assert!(offset_y(cx, &store) > held_at, "the thumb was let go");
+    pass(cx, &store, 200);
+    mouse.release(cx, 100.0, 40.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin"), (2, "end")]);
+}
+
+#[gpui::test]
+fn a_thumb_drag_ends_when_the_content_no_longer_scrolls(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    drag_thumb(cx, &mouse, 10.0, 10.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+    update_scroll_view(cx, &store, 50.0, None);
+    frame(cx, &store);
+    mouse.release(cx, BAR_X, 20.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
+}
+
+#[gpui::test]
+fn a_track_press_is_one_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mouse = point_at_the_bar(cx, &store, 80.0);
+
+    mouse.press(cx, BAR_X, 80.0);
+    assert_eq!(
+        scroll_sequence(cx, &store),
+        [(2, "begin"), (2, "scroll"), (2, "end")]
+    );
+    mouse.release(cx, BAR_X, 80.0);
+    go_idle(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), []);
+}
+
+#[gpui::test]
+fn a_thumb_drag_right_after_a_wheel_scroll_carries_its_drag_on(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    notch(cx, &store);
+    frame(cx, &store);
+    drag_thumb(cx, &mouse, 10.0, 10.0);
+    pass(cx, &store, 500);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+    mouse.release(cx, BAR_X, 20.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn a_thumb_drag_stops_a_flick(cx: &mut TestAppContext) {
+    let store = mount(cx, flickable_scroll_view(""));
+    let mouse = point_at_the_bar(cx, &store, 80.0);
+    flick(cx, &store);
+    events(cx, &store);
+
+    // The flick has brought the thumb to about 20 points down.
+    drag_thumb(cx, &mouse, 20.0, 20.0);
+    let held_at = offset_y(cx, &store);
+    pass(cx, &store, 200);
+    assert_eq!(offset_y(cx, &store), held_at, "the flick went on");
+    mouse.release(cx, BAR_X, 40.0);
+    assert_eq!(
+        scroll_edges(cx, &store),
+        [(2, "momentum end"), (2, "begin"), (2, "end")]
+    );
+}
+
+/// Sends the events of a trackpad that has gesture phases, a frame apart.
+fn gesture(cx: &mut TestAppContext, store: &Entity<ViewStore>, events: &[(f32, gpui::TouchPhase)]) {
+    for &(by, phase) in events {
+        let delta = ScrollDelta::Pixels(point(px(0.0), px(-by)));
+        scroll_phase(cx, store, delta, phase);
+        frame(cx, store);
+    }
+}
+
+#[gpui::test]
+fn a_gesture_with_phases_ends_the_drag_of_a_wheel_and_reports_its_own(cx: &mut TestAppContext) {
+    use gpui::TouchPhase::{Ended, Moved, Started};
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    notch(cx, &store);
+    let flick = [
+        (30.0, Started),
+        (40.0, Moved),
+        (0.0, Ended),
+        (3.0, Moved),
+        (2.0, Moved),
+    ];
+    gesture(cx, &store, &flick);
+    go_idle(cx, &store);
+    assert_eq!(
+        scroll_edges(cx, &store),
+        [
+            (2, "begin"),
+            (2, "end"),
+            (2, "begin"),
+            (2, "end"),
+            (2, "momentum begin"),
+            (2, "momentum end")
+        ]
+    );
+}
+
+#[gpui::test]
+fn a_gesture_with_phases_is_never_taken_for_a_wheel(cx: &mut TestAppContext) {
+    use gpui::TouchPhase::{Ended, Moved, Started};
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    // The axis lock drops a first event this small, and the drag with it.
+    gesture(cx, &store, &[(0.0, Started), (40.0, Moved), (0.0, Ended)]);
+    go_idle(cx, &store);
+    assert_eq!(offset_y(cx, &store), 40.0);
+    assert_eq!(scroll_edges(cx, &store), []);
+}

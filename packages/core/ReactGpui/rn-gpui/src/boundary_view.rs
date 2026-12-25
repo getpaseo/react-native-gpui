@@ -1394,11 +1394,7 @@ fn finish_node_render(
                 )
             };
 
-            let dragged = scroller.clone();
-            let thumb_apply: crate::scroll_indicator::ApplyOffset =
-                Rc::new(move |offset, window, cx| {
-                    dragged.apply_handle_offset(offset, window, cx);
-                });
+            let bar_scroller = scroller.clone();
 
             let mut wheel_handlers = PointerHandlers::<Rc<DirectScroller>>::default();
             wheel_handlers.wheel.push(Rc::new(
@@ -1479,7 +1475,7 @@ fn finish_node_render(
                         )
                     };
                     indicator.update(cx, |indicator, _| {
-                        indicator.configure(bar_spec, thumb_apply, emit);
+                        indicator.configure(bar_spec, bar_scroller, emit);
                         indicator.set_extents(viewport_main, max_offset_main);
                     });
                     if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
