@@ -142,3 +142,91 @@ impl HttpClient for RnHttpClient {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    use futures::io::AsyncReadExt;
+
+    use super::*;
+
+    const COOKIE_NAMES: [&str; 3] = ["first", "second", "third"];
+
+    /// Sets three cookies on every response and echoes back the `Cookie` header
+    /// the request carried.
+    fn answer_with_cookies(mut stream: TcpStream) {
+        let mut request = BufReader::new(&stream);
+        let mut cookie = String::new();
+        let mut line = String::new();
+        while request.read_line(&mut line).expect("read the request") > 2 {
+            if let Some(value) = line.strip_prefix("Cookie: ") {
+                cookie = value.trim_end().to_string();
+            }
+            line.clear();
+        }
+
+        let set_cookies: String = COOKIE_NAMES
+            .iter()
+            .map(|name| format!("Set-Cookie: {name}={}; Path=/\r\n", "v".repeat(32)))
+            .collect();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\n{set_cookies}Content-Length: {}\r\nConnection: close\r\n\r\n{cookie}",
+            cookie.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write the response");
+    }
+
+    fn cookie_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let url = format!("http://{}/", listener.local_addr().expect("local address"));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.expect("accept a connection");
+                std::thread::spawn(move || answer_with_cookies(stream));
+            }
+        });
+        url
+    }
+
+    fn get(client: &RnHttpClient, url: &str) -> String {
+        futures::executor::block_on(async {
+            let request = http::Request::get(url)
+                .body(AsyncBody::empty())
+                .expect("build the request");
+            let response = client.send(request).await.expect("send the request");
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = String::new();
+            response
+                .into_body()
+                .read_to_string(&mut body)
+                .await
+                .expect("read the response");
+            body
+        })
+    }
+
+    #[test]
+    fn concurrent_requests_share_the_cookie_jar() {
+        install();
+        let url = cookie_server();
+        let client = RnHttpClient::new();
+        get(&client, &url);
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        let sent = get(&client, &url);
+                        for name in COOKIE_NAMES {
+                            assert!(sent.contains(name), "{name} is missing from {sent:?}");
+                        }
+                    }
+                });
+            }
+        });
+    }
+}

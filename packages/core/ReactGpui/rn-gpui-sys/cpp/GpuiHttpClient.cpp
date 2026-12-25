@@ -8,6 +8,7 @@
 #include <folly/Uri.h>
 #include <folly/io/IOBuf.h>
 #include <glog/logging.h>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -35,7 +36,8 @@ void ensureCurlInitialized() {
 
 struct SharedCookies {
   CURLSH* handle{curl_share_init()};
-  std::mutex mutex;
+  // libcurl asks for a different lock for each kind of shared data.
+  std::array<std::mutex, CURL_LOCK_DATA_LAST> mutexes;
 
   SharedCookies() {
     curl_share_setopt(handle, CURLSHOPT_LOCKFUNC, lock);
@@ -47,11 +49,11 @@ struct SharedCookies {
     curl_share_cleanup(handle);
   }
 
-  static void lock(CURL*, curl_lock_data, curl_lock_access, void* data) {
-    static_cast<SharedCookies*>(data)->mutex.lock();
+  static void lock(CURL*, curl_lock_data kind, curl_lock_access, void* data) {
+    static_cast<SharedCookies*>(data)->mutexes[kind].lock();
   }
-  static void unlock(CURL*, curl_lock_data, void* data) {
-    static_cast<SharedCookies*>(data)->mutex.unlock();
+  static void unlock(CURL*, curl_lock_data kind, void* data) {
+    static_cast<SharedCookies*>(data)->mutexes[kind].unlock();
   }
 };
 
