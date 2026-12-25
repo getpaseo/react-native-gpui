@@ -60,6 +60,18 @@ pub(crate) fn apply_ops(
     });
 }
 
+pub(crate) fn drag_events(
+    cx: &mut TestAppContext,
+    store: &gpui::Entity<ViewStore>,
+) -> Vec<(i32, String)> {
+    cx.run_until_parked();
+    cx.read_entity(store, |s, _| s.host.take_dispatched_events())
+        .into_iter()
+        .filter(|(_, name, _)| name == "topScrollBeginDrag" || name == "topScrollEndDrag")
+        .map(|(tag, name, _)| (tag, name))
+        .collect()
+}
+
 pub(crate) fn store_with_root(cx: &mut TestAppContext) -> gpui::Entity<ViewStore> {
     crate::builtins::scrollview::register();
     let overlay_host = cx.new(|_| OverlayHost::new());

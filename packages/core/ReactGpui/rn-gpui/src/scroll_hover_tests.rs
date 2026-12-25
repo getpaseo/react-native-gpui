@@ -6,7 +6,8 @@ use crate::extensions::{
     register_component_renderer, register_store_observer, store_handle, ComponentNode,
     ComponentRenderer, Decoration, StoreHandle, StoreObserver, TreeView,
 };
-use crate::mount_harness::{apply_ops, op, store_with_root, Mouse};
+use crate::mount_harness::{apply_ops, drag_events, op, store_with_root, Mouse};
+use crate::node_view::SCROLL_IDLE;
 use crate::store::{apply_animated_props, ViewStore, APP_SURFACE_ID};
 use gpui::{
     point, px, AnyElement, App, AppContext as _, Entity, LayoutStats, PlatformInput, ScrollDelta,
@@ -1507,13 +1508,6 @@ fn scroll_phase(
     .unwrap();
 }
 
-fn drag_events(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> Vec<(i32, String)> {
-    events(cx, store)
-        .into_iter()
-        .filter(|(_, name)| name == "topScrollBeginDrag" || name == "topScrollEndDrag")
-        .collect()
-}
-
 #[gpui::test]
 fn resting_over_120ms_before_lifting_ends_drag(cx: &mut TestAppContext) {
     let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
@@ -1525,13 +1519,45 @@ fn resting_over_120ms_before_lifting_ends_drag(cx: &mut TestAppContext) {
         ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
         gpui::TouchPhase::Started,
     );
-    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.executor()
+        .advance_clock(SCROLL_IDLE + Duration::from_millis(80));
     frame(cx, &store);
     scroll_phase(
         cx,
         &store,
         ScrollDelta::Pixels(point(px(0.0), px(0.0))),
         gpui::TouchPhase::Ended,
+    );
+    frame(cx, &store);
+
+    assert_eq!(
+        drag_events(cx, &store),
+        vec![
+            (2, "topScrollBeginDrag".into()),
+            (2, "topScrollEndDrag".into()),
+        ]
+    );
+}
+
+#[gpui::test]
+fn cancelled_after_rest_ends_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    scroll_phase(
+        cx,
+        &store,
+        ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
+        gpui::TouchPhase::Started,
+    );
+    cx.executor()
+        .advance_clock(SCROLL_IDLE + Duration::from_millis(80));
+    frame(cx, &store);
+    scroll_phase(
+        cx,
+        &store,
+        ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        gpui::TouchPhase::Cancelled,
     );
     frame(cx, &store);
 
@@ -1556,7 +1582,8 @@ fn edge_clamped_rest_over_120ms_before_lifting_ends_drag(cx: &mut TestAppContext
         ScrollDelta::Pixels(point(px(0.0), px(20.0))),
         gpui::TouchPhase::Started,
     );
-    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.executor()
+        .advance_clock(SCROLL_IDLE + Duration::from_millis(80));
     frame(cx, &store);
     scroll_phase(
         cx,
