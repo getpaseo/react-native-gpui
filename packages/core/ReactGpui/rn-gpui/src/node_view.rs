@@ -3782,7 +3782,13 @@ pub(crate) struct ScrollGesture {
     after_drag: bool,
     momentum: bool,
     wheel: bool,
+    /// Advanced by whatever takes over the offset, which cancels the motion in
+    /// progress.
     generation: u64,
+    /// Advanced by the user's input and by the start of a flick, which make
+    /// earlier waits for the scroll to end stale. A scroll by code does not
+    /// advance it, so the end that is due still arrives.
+    turn: u64,
     drag_start: Option<f32>,
     samples: Vec<(std::time::Instant, f32)>,
     axis_lock: AxisLock,
@@ -4244,16 +4250,24 @@ impl DirectScroller {
         }
     }
 
+    fn end_momentum(&self, gesture: &mut ScrollGesture, cx: &App) {
+        if std::mem::take(&mut gesture.momentum) {
+            self.emit("topMomentumScrollEnd", cx);
+        }
+    }
+
     fn on_wheel(self: &Rc<Self>, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut App) {
-        let generation = {
+        let (turn, generation) = {
             let mut gesture = self.gesture.borrow_mut();
+            gesture.turn += 1;
             gesture.generation += 1;
+            // Input stops a flick. The system's momentum, which follows a drag,
+            // arrives as input and goes on until the next gesture starts.
+            if !gesture.after_drag || event.touch_phase == gpui::TouchPhase::Started {
+                self.end_momentum(&mut gesture, cx);
+            }
             match event.touch_phase {
                 gpui::TouchPhase::Started => {
-                    if gesture.momentum {
-                        gesture.momentum = false;
-                        self.emit("topMomentumScrollEnd", cx);
-                    }
                     gesture.dragging = true;
                     gesture.after_drag = false;
                     gesture.wheel = false;
@@ -4279,7 +4293,7 @@ impl DirectScroller {
                     }
                 }
             }
-            gesture.generation
+            (gesture.turn, gesture.generation)
         };
         let handle = window.window_handle();
         #[cfg(not(target_os = "macos"))]
@@ -4297,7 +4311,7 @@ impl DirectScroller {
         cx.spawn(async move |cx| {
             cx.background_executor().timer(SCROLL_IDLE).await;
             let _ = cx.update_window(handle, |_, window, cx| {
-                scroller.settle(generation, window, cx)
+                scroller.settle(turn, generation, window, cx)
             });
         })
         .detach();
@@ -4308,7 +4322,7 @@ impl DirectScroller {
         if self.max_scroll().is_none() {
             return;
         }
-        let speed = {
+        let (speed, turn) = {
             let mut gesture = self.gesture.borrow_mut();
             if gesture.generation != generation || gesture.dragging || !gesture.wheel {
                 return;
@@ -4317,8 +4331,9 @@ impl DirectScroller {
             let Some(speed) = crate::scroll_momentum::flick_speed(&samples) else {
                 return;
             };
+            gesture.turn += 1;
             gesture.momentum = true;
-            speed
+            (speed, gesture.turn)
         };
         self.emit("topMomentumScrollBegin", cx);
         let handle = window.window_handle();
@@ -4351,7 +4366,7 @@ impl DirectScroller {
                 }
             }
             let _ = cx.update_window(handle, |_, window, cx| {
-                scroller.settle(generation, window, cx)
+                scroller.settle(turn, generation, window, cx)
             });
         })
         .detach();
@@ -4383,26 +4398,28 @@ impl DirectScroller {
         Some(next)
     }
 
-    fn settle(self: &Rc<Self>, generation: u64, window: &mut Window, cx: &mut App) {
-        let (moved_by_wheel, drag_start) = {
+    /// Ends the scroll that `turn` waited out, and snaps it unless code has
+    /// taken over the offset since `generation`.
+    fn settle(self: &Rc<Self>, turn: u64, generation: u64, window: &mut Window, cx: &mut App) {
+        let drag_start = {
             let mut gesture = self.gesture.borrow_mut();
-            if gesture.generation != generation || gesture.dragging {
+            if gesture.turn != turn || gesture.dragging {
                 return;
             }
             if gesture.momentum {
-                gesture.momentum = false;
-                self.emit("topMomentumScrollEnd", cx);
+                self.end_momentum(&mut gesture, cx);
                 if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
                     store.0.read(cx).frame_hook.arm(window);
                 }
             }
-            let result = (gesture.wheel, gesture.drag_start.take());
             gesture.after_drag = false;
             gesture.wheel = false;
             gesture.axis_lock = AxisLock::default();
-            result
+            gesture.drag_start.take()
         };
-        let _ = moved_by_wheel;
+        if self.gesture.borrow().generation != generation {
+            return;
+        }
         let Some(snap) = self.snap.as_ref() else {
             return;
         };

@@ -1639,3 +1639,164 @@ fn wheel_notch_mid_drag_then_lift_ends_drag(cx: &mut TestAppContext) {
         ]
     );
 }
+
+/// The momentum events sent to JS since the last call.
+fn momentum_events(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> Vec<&'static str> {
+    events(cx, store)
+        .into_iter()
+        .filter_map(|(_, name)| match name.as_str() {
+            "topMomentumScrollBegin" => Some("begin"),
+            "topMomentumScrollEnd" => Some("end"),
+            _ => None,
+        })
+        .collect()
+}
+
+fn offset_y(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> f32 {
+    store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y)
+}
+
+/// Lets `ms` pass a display frame at a time.
+fn pass(cx: &mut TestAppContext, store: &Entity<ViewStore>, ms: u64) {
+    for _ in 0..ms.div_ceil(16) {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        frame(cx, store);
+    }
+}
+
+fn scroll_to(cx: &mut TestAppContext, store: &Entity<ViewStore>, y: f32) {
+    let tree = store.read_with(cx, |store, _| store.tree.clone());
+    cx.update(|cx| {
+        crate::node_view::scroll_command_by_tag(
+            &tree,
+            2,
+            "scrollTo",
+            &serde_json::json!([0, y, false]),
+            cx,
+        );
+    });
+    frame(cx, store);
+}
+
+/// A scroll view whose flicks are over in about half a second, with `props`
+/// added to its own.
+#[cfg(not(target_os = "macos"))]
+fn flickable_scroll_view(props: &str) -> Vec<[MountOp; 2]> {
+    let mut nodes = scroll_view(16.0, |_| Vec::new());
+    nodes[1][0].extension_props_json = format!(
+        r#"{{"contentWidth":200,"contentHeight":2000,"scrollEventThrottle":16,"decelerationRate":"fast"{props}}}"#
+    );
+    nodes
+}
+
+/// A touchpad flick without gesture phases, as Linux sends it, up to where the
+/// scroll view carries it on.
+#[cfg(not(target_os = "macos"))]
+fn flick(cx: &mut TestAppContext, store: &Entity<ViewStore>) {
+    events(cx, store);
+    for _ in 0..4 {
+        // The flick speed is read off the real clock.
+        std::thread::sleep(Duration::from_millis(15));
+        wheel(cx, store, 20.0, 20.0, 40.0);
+        frame(cx, store);
+    }
+    pass(cx, store, 64);
+    assert_eq!(momentum_events(cx, store), ["begin"]);
+}
+
+/// Passes frames until momentum end is sent, and returns the offset then.
+#[cfg(not(target_os = "macos"))]
+fn run_to_momentum_end(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> f32 {
+    for _ in 0..600 {
+        pass(cx, store, 16);
+        if momentum_events(cx, store) == ["end"] {
+            return offset_y(cx, store);
+        }
+    }
+    panic!("no momentum end");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn a_flick_reports_momentum_end_once_it_stops(cx: &mut TestAppContext) {
+    let store = mount(cx, flickable_scroll_view(""));
+    flick(cx, &store);
+
+    let ended_at = run_to_momentum_end(cx, &store);
+    pass(cx, &store, 200);
+    assert_eq!(offset_y(cx, &store), ended_at, "moved after momentum end");
+    assert!(momentum_events(cx, &store).is_empty());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn a_paging_flick_snaps_only_after_its_momentum_ends(cx: &mut TestAppContext) {
+    let store = mount(cx, flickable_scroll_view(r#","pagingEnabled":true"#));
+    flick(cx, &store);
+
+    let ended_at = run_to_momentum_end(cx, &store);
+    pass(cx, &store, 200);
+    let rest = offset_y(cx, &store);
+    let page = (rest / 100.0).round() * 100.0;
+    assert!((rest - page).abs() < 0.5, "not on a page: {rest}");
+    assert!(
+        (rest - ended_at).abs() <= 50.0,
+        "momentum ended at {ended_at}, the view went on to {rest}"
+    );
+    assert!(momentum_events(cx, &store).is_empty());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn a_scroll_by_the_app_ends_the_momentum_of_a_flick(cx: &mut TestAppContext) {
+    let store = mount(cx, flickable_scroll_view(""));
+    flick(cx, &store);
+
+    scroll_to(cx, &store, 1000.0);
+    pass(cx, &store, 32);
+    assert_eq!(momentum_events(cx, &store), ["end"]);
+    pass(cx, &store, 200);
+    assert_eq!(offset_y(cx, &store), 1000.0);
+    assert!(momentum_events(cx, &store).is_empty());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn scrolling_again_ends_the_momentum_of_a_flick_at_once(cx: &mut TestAppContext) {
+    let store = mount(cx, flickable_scroll_view(""));
+    flick(cx, &store);
+    pass(cx, &store, 96);
+    assert!(momentum_events(cx, &store).is_empty(), "still carried on");
+
+    wheel(cx, &store, 20.0, 20.0, 40.0);
+    assert_eq!(momentum_events(cx, &store), ["end"]);
+    pass(cx, &store, 200);
+    assert!(momentum_events(cx, &store).is_empty());
+}
+
+#[gpui::test]
+fn a_scroll_by_the_app_leaves_the_momentum_of_the_system_to_end(cx: &mut TestAppContext) {
+    use gpui::TouchPhase::{Ended, Moved, Started};
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+    for (by, phase) in [
+        (30.0, Started),
+        (40.0, Moved),
+        (0.0, Ended),
+        (9.0, Moved),
+        (8.0, Moved),
+    ] {
+        scroll_phase(
+            cx,
+            &store,
+            ScrollDelta::Pixels(point(px(0.0), px(-by))),
+            phase,
+        );
+        frame(cx, &store);
+    }
+    assert_eq!(momentum_events(cx, &store), ["begin"]);
+
+    scroll_to(cx, &store, 1000.0);
+    pass(cx, &store, 500);
+    assert_eq!(momentum_events(cx, &store), ["end"]);
+}
