@@ -19,9 +19,11 @@ beforeAll(async () => {
       RN_GPUI_TEST_FAKE_NATIVE_UI: '1',
     },
     disableAnimations: true,
+    // Lets a test move the pointer while a hover delay is still pending.
+    idleOptions: { ignore: ['timers'] },
     offscreen: true,
   });
-  await app.setWindowSize(800, 600);
+  await app.setWindowSize(800, 1000);
   await desktopExpect(app.getByTestId('pressable-hover-fixture')).toBeVisible();
 });
 
@@ -92,4 +94,60 @@ test('parent row stays hovered when pointer moves onto a nested Pressable', asyn
     'row idle',
   );
   expect(await backgroundOf('pressable-parent-row')).toBe(0xff3b82f6);
+});
+
+test('Pressable delivers its pointer enter and leave handlers', async () => {
+  const log = app.getByTestId('pressable-pointer-only-log');
+
+  await app.getByTestId('pressable-pointer-only').hover();
+  await desktopExpect(log).toHaveText('enter:mouse,');
+
+  await app.getByTestId('pressable-outside').hover();
+  await desktopExpect(log).toHaveText('enter:mouse,leave:mouse,');
+});
+
+test('pointer handlers fire once alongside render props that read hovered', async () => {
+  const label = app.getByTestId('pressable-pointer-state-label');
+  const log = app.getByTestId('pressable-pointer-state-log');
+
+  await app.getByTestId('pressable-pointer-state').hover();
+  await desktopExpect(label).toHaveText('state hovered');
+  await desktopExpect(log).toHaveText('enter:mouse,');
+
+  await app.getByTestId('pressable-outside').hover();
+  await desktopExpect(label).toHaveText('state idle');
+  await desktopExpect(log).toHaveText('enter:mouse,leave:mouse,');
+});
+
+test('pointer handlers fire once alongside hover callbacks, without the hover delay', async () => {
+  const log = app.getByTestId('pressable-pointer-hover-log');
+
+  await app.getByTestId('pressable-pointer-hover').hover();
+  await desktopExpect(log).toHaveText('enter:mouse,hover-in,');
+
+  await app.getByTestId('pressable-outside').hover();
+  await desktopExpect(log).toHaveText(
+    'enter:mouse,hover-in,leave:mouse,hover-out,',
+  );
+});
+
+test('delayHoverIn and delayHoverOut are cancelled by leaving or returning early', async () => {
+  const target = app.getByTestId('pressable-hover-delays');
+  const outside = app.getByTestId('pressable-outside');
+  const log = app.getByTestId('pressable-hover-delays-log');
+
+  await target.hover();
+  await outside.hover();
+  await desktopExpect(log).toHaveText('out:number,');
+
+  await target.hover();
+  await desktopExpect(log).toHaveText('out:number,in:number,');
+  await outside.hover();
+  await target.hover();
+  await desktopExpect(log).toHaveText('out:number,in:number,in:number,');
+
+  await outside.hover();
+  await desktopExpect(log).toHaveText(
+    'out:number,in:number,in:number,out:number,',
+  );
 });
