@@ -1797,6 +1797,7 @@ fn a_scroll_by_the_app_leaves_the_momentum_of_the_system_to_end(cx: &mut TestApp
     assert_eq!(momentum_events(cx, &store), ["begin"]);
 
     scroll_to(cx, &store, 1000.0);
+    assert!(momentum_events(cx, &store).is_empty());
     pass(cx, &store, 500);
     assert_eq!(momentum_events(cx, &store), ["end"]);
 }
