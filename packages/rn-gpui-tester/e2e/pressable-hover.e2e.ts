@@ -176,9 +176,13 @@ test('delayHoverIn and delayHoverOut are cancelled by leaving or returning early
 
 test('hover callbacks still run when the pointer handlers throw', async () => {
   // Kept last because allowErrors persists for the rest of the file.
-  app.allowErrors(
-    /ERROR rn_gpui_sys\] (\[?Error: )?pointer (enter|leave) handler failed|ERROR rn_gpui_sys\]\s+at .+ \(.*test-e2e\.bundle(:\d+){0,2}\)/u,
-  );
+  // On macOS, RuntimeScheduler catches the JSError via std::exception and
+  // prefixes the message with "Non-js exception: ".
+  const thrownHandlerError =
+    process.platform === 'darwin'
+      ? /ERROR rn_gpui_sys\] \[?Error: (?:Non-js exception: )?pointer (enter|leave) handler failed\]?\s*$|ERROR rn_gpui_sys\]\s+at .+ \(.*test-e2e\.bundle(:\d+){0,2}\)/u
+      : /ERROR rn_gpui_sys\] (\[?Error: )?pointer (enter|leave) handler failed\]?\s*$|ERROR rn_gpui_sys\]\s+at .+ \(.*test-e2e\.bundle(:\d+){0,2}\)/u;
+  app.allowErrors(thrownHandlerError);
   const log = app.getByTestId('pressable-throwing-handlers-log');
 
   await app.getByTestId('pressable-throwing-handlers').hover();
