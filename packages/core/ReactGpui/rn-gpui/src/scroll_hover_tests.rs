@@ -1392,9 +1392,22 @@ fn input_before_the_repaint_keeps_the_place_when_content_grows_above(cx: &mut Te
     });
 
     let offset = store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y);
-    assert_eq!(offset, 200.0 + 60.0 * ROW_HEIGHT - 40.0);
-    let (_, reported) = scroll_events(cx, &store).pop().expect("onScroll");
+    let kept = 200.0 + 60.0 * ROW_HEIGHT - 40.0;
+    assert_eq!(offset, kept);
+    // Keeping the place reports an offset of its own; the wheel's is the last.
+    let (tag, reported) = scroll_events(cx, &store).pop().expect("onScroll");
+    assert_eq!(tag, 2);
+    assert_eq!(reported["contentOffset"]["y"], kept);
     assert_eq!(reported["contentSize"]["height"], 80.0 * ROW_HEIGHT);
+}
+
+/// Wheel events close enough together to be a flick. Its speed is read off the
+/// real clock, so nothing else runs between them.
+fn flick_wheel(cx: &mut TestAppContext, store: &Entity<ViewStore>, by: f32) {
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(13));
+        wheel(cx, store, 20.0, 20.0, by);
+    }
 }
 
 /// On macOS the system sends the momentum of a flick.
@@ -1402,24 +1415,24 @@ fn input_before_the_repaint_keeps_the_place_when_content_grows_above(cx: &mut Te
 #[gpui::test]
 fn momentum_keeps_the_place_when_content_grows_above(cx: &mut TestAppContext) {
     let store = mount(cx, list(800.0));
-    for _ in 0..4 {
-        // The flick speed is read off the real clock.
-        std::thread::sleep(Duration::from_millis(15));
-        wheel(cx, &store, 20.0, 20.0, -40.0);
-        frame(cx, &store);
-    }
     let carry = |cx: &mut TestAppContext| {
         cx.executor().advance_clock(Duration::from_millis(16));
         frame(cx, &store);
     };
-    for _ in 0..5 {
-        carry(cx);
-    }
     let offset = |cx: &mut TestAppContext| {
         store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y)
     };
+    // A stall between the wheel events makes them no flick: flick again.
+    let carried = (0..5).any(|_| {
+        flick_wheel(cx, &store, -40.0);
+        let lifted = offset(cx);
+        for _ in 0..5 {
+            carry(cx);
+        }
+        offset(cx) < lifted
+    });
+    assert!(carried, "no flick was carried on");
     let before = offset(cx);
-    assert!(before < 640.0, "not carried on: {before}");
 
     cx.update(|cx| {
         store.update(cx, |store, cx| store.apply_batch(older_rows(60), cx));
@@ -1430,8 +1443,44 @@ fn momentum_keeps_the_place_when_content_grows_above(cx: &mut TestAppContext) {
 
     let after = offset(cx);
     let kept = before + 60.0 * ROW_HEIGHT;
+    // Two ticks of the fastest flick the sleeps allow go less than 100.
     assert!(
         after < kept && after > kept - 100.0,
         "carried on from {before} should be just above {kept}, got {after}"
     );
+}
+
+/// What JS hears of a scroll once `ops` have taken away the scroll view while a
+/// flick, a throttled report and a resting report are pending.
+fn heard_after_unmounting(cx: &mut TestAppContext, ops: Vec<MountOp>) -> Vec<(i32, String)> {
+    let store = mount(cx, list(200.0));
+    flick_wheel(cx, &store, 40.0);
+    events(cx, &store);
+    apply_ops(cx, &store, ops);
+    for _ in 0..20 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        frame(cx, &store);
+    }
+    let mut heard = events(cx, &store);
+    heard.retain(|(_, name)| name.contains("Scroll"));
+    heard
+}
+
+fn unmount_list() -> Vec<MountOp> {
+    vec![
+        op(MountKind::Remove, 2, 1, "ScrollView"),
+        op(MountKind::Delete, 2, 1, "ScrollView"),
+    ]
+}
+
+#[gpui::test]
+fn an_unmounted_scroll_view_sends_nothing_still_pending(cx: &mut TestAppContext) {
+    assert_eq!(heard_after_unmounting(cx, unmount_list()), []);
+}
+
+#[gpui::test]
+fn a_scroll_view_reusing_a_tag_is_not_scrolled_by_the_one_before(cx: &mut TestAppContext) {
+    let mut ops = unmount_list();
+    ops.extend(list_scroll_view(LOADED_ROWS, 0.0));
+    assert_eq!(heard_after_unmounting(cx, ops), []);
 }
