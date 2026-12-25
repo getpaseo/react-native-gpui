@@ -23,11 +23,17 @@ beforeAll(async () => {
     idleOptions: { ignore: ['timers'] },
     offscreen: true,
   });
-  await app.setWindowSize(800, 1000);
+  await app.setWindowSize(800, 1200);
   await desktopExpect(app.getByTestId('pressable-hover-fixture')).toBeVisible();
 });
 
 afterAll(() => app?.close());
+
+async function centerOf(testID: string) {
+  const [{ frame }] = await app.query('testID', testID, true);
+  const point = `${frame.x + frame.width / 2}x${frame.y + frame.height / 2}`;
+  return `${point} ${point}`;
+}
 
 async function backgroundOf(testID: string) {
   const [node] = await app.query('testID', testID, true);
@@ -119,15 +125,44 @@ test('pointer handlers fire once alongside render props that read hovered', asyn
   await desktopExpect(log).toHaveText('enter:mouse,leave:mouse,');
 });
 
-test('pointer handlers fire once alongside hover callbacks, without the hover delay', async () => {
+test('pointer handlers are called on enter and leave without waiting for the hover delays', async () => {
   const log = app.getByTestId('pressable-pointer-hover-log');
 
   await app.getByTestId('pressable-pointer-hover').hover();
-  await desktopExpect(log).toHaveText('enter:mouse,hover-in,');
+  await desktopExpect(log).toHaveText('enter:mouse,');
 
   await app.getByTestId('pressable-outside').hover();
-  await desktopExpect(log).toHaveText(
-    'enter:mouse,hover-in,leave:mouse,hover-out,',
+  await desktopExpect(log).toHaveText('enter:mouse,leave:mouse,');
+});
+
+test('delayed onHoverIn and onHoverOut call the functions from the latest render', async () => {
+  const log = app.getByTestId('pressable-latest-callback-log');
+
+  await app.getByTestId('pressable-latest-callback').hover();
+  await desktopExpect(log).toHaveText('in:2,');
+
+  await app.getByTestId('pressable-outside').hover();
+  await desktopExpect(log).toHaveText('in:2,out:3,');
+});
+
+test('hover callbacks still run when the pointer handlers throw', async () => {
+  // The thrown errors are logged with a stack line per frame.
+  app.allowErrors(/pointer (enter|leave) handler failed|\]\s+at /u);
+  const log = app.getByTestId('pressable-throwing-handlers-log');
+
+  await app.getByTestId('pressable-throwing-handlers').hover();
+  await desktopExpect(log).toHaveText('hover-in,');
+
+  await app.getByTestId('pressable-outside').hover();
+  await desktopExpect(log).toHaveText('hover-in,hover-out,');
+  expect(app.readLogs()).toContain('pointer enter handler failed');
+  expect(app.readLogs()).toContain('pointer leave handler failed');
+});
+
+test('unmounting before delayHoverIn ends cancels onHoverIn', async () => {
+  await app.getByTestId('pressable-unmounting').hover();
+  await desktopExpect(app.getByTestId('pressable-unmounting-log')).toHaveText(
+    'unmounted,delay over,',
   );
 });
 
@@ -136,18 +171,19 @@ test('delayHoverIn and delayHoverOut are cancelled by leaving or returning early
   const outside = app.getByTestId('pressable-outside');
   const log = app.getByTestId('pressable-hover-delays-log');
 
-  await target.hover();
-  await outside.hover();
-  await desktopExpect(log).toHaveText('out:number,');
+  const entered = `in:${await centerOf('pressable-hover-delays')},`;
+  const left = `out:${await centerOf('pressable-outside')},`;
 
   await target.hover();
-  await desktopExpect(log).toHaveText('out:number,in:number,');
+  await outside.hover();
+  await desktopExpect(log).toHaveText(left);
+
+  await target.hover();
+  await desktopExpect(log).toHaveText(left + entered);
   await outside.hover();
   await target.hover();
-  await desktopExpect(log).toHaveText('out:number,in:number,in:number,');
+  await desktopExpect(log).toHaveText(left + entered + entered);
 
   await outside.hover();
-  await desktopExpect(log).toHaveText(
-    'out:number,in:number,in:number,out:number,',
-  );
+  await desktopExpect(log).toHaveText(left + entered + entered + left);
 });

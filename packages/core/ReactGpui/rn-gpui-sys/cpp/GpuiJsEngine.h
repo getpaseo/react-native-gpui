@@ -39,8 +39,9 @@ class GpuiFeatureFlagsOverrides
     return true;
   }
 
-  // Pressability's onHoverIn/onHoverOut ride on pointer enter and leave, which
-  // GPUI delivers. The mouse-event path it otherwise takes is for web.
+  // Direct users of Pressability get hover from pointer enter and leave, which
+  // GPUI delivers; its mouse-event path is for web. Pressable tracks hover in
+  // Pressable.desktop.js instead.
   bool shouldPressibilityUseW3CPointerEventsForHover() override {
     return true;
   }

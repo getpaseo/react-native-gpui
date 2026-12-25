@@ -2,7 +2,7 @@ import React, {
   forwardRef,
   memo,
   useCallback,
-  useEffect,
+  useInsertionEffect,
   useRef,
   useState,
 } from 'react';
@@ -11,9 +11,11 @@ import NativePressable from './Pressable';
 // Keep RN's press, focus and accessibility handling. Desktop also exposes hover
 // state to style/children render props, as RN Web does.
 //
-// Hover is tracked here rather than by passing onHoverIn/onHoverOut down:
-// Pressability would answer those with its own onPointerEnter/onPointerLeave,
-// replacing the component's handlers.
+// Hover is tracked here, from the pointer events. React Native spreads
+// Pressability's handlers over the props, so the onPointerEnter/onPointerLeave
+// passed below survive only while Pressability returns no key for them: pass it
+// no onHoverIn/onHoverOut, and keep Pressability.desktop.js dropping the keys it
+// leaves undefined.
 const Pressable = forwardRef(function DesktopPressable(
   {
     style,
@@ -31,34 +33,45 @@ const Pressable = forwardRef(function DesktopPressable(
 ) {
   const [pointerInside, setPointerInside] = useState(false);
   const hovered = pointerInside && !disabled;
+  // Follows the pointer at once; pointerInside waits for the hover delays.
   const entered = useRef(false);
+  // Read when a delay ends, so the latest render's callbacks are called.
+  const hoverCallbacks = useRef(null);
+  useInsertionEffect(() => {
+    hoverCallbacks.current = { onHoverIn, onHoverOut };
+  });
   const afterHoverDelay = useHoverDelay();
   const handlePointerEnter = useCallback(
     event => {
-      onPointerEnter?.(event);
-      entered.current = true;
-      const mouseEvent = toMouseEvent(event);
-      afterHoverDelay(delayHoverIn, () => {
-        setPointerInside(true);
-        onHoverIn?.(mouseEvent);
-      });
+      try {
+        onPointerEnter?.(event);
+      } finally {
+        entered.current = true;
+        const mouseEvent = toMouseEvent(event);
+        afterHoverDelay(delayHoverIn, () => {
+          setPointerInside(true);
+          hoverCallbacks.current.onHoverIn?.(mouseEvent);
+        });
+      }
     },
-    [onPointerEnter, onHoverIn, delayHoverIn, afterHoverDelay],
+    [onPointerEnter, delayHoverIn, afterHoverDelay],
   );
   const handlePointerLeave = useCallback(
     event => {
-      onPointerLeave?.(event);
-      if (!entered.current) {
-        return;
+      try {
+        onPointerLeave?.(event);
+      } finally {
+        if (entered.current) {
+          entered.current = false;
+          const mouseEvent = toMouseEvent(event);
+          afterHoverDelay(delayHoverOut, () => {
+            setPointerInside(false);
+            hoverCallbacks.current.onHoverOut?.(mouseEvent);
+          });
+        }
       }
-      entered.current = false;
-      const mouseEvent = toMouseEvent(event);
-      afterHoverDelay(delayHoverOut, () => {
-        setPointerInside(false);
-        onHoverOut?.(mouseEvent);
-      });
     },
-    [onPointerLeave, onHoverOut, delayHoverOut, afterHoverDelay],
+    [onPointerLeave, delayHoverOut, afterHoverDelay],
   );
   const renderStyle = useCallback(
     state => style({ ...state, hovered }),
@@ -86,7 +99,9 @@ const Pressable = forwardRef(function DesktopPressable(
 // leaving cancels a delayed hover in.
 function useHoverDelay() {
   const timer = useRef(null);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  // As usePressability does, clear during the unmounting commit: a passive
+  // effect would leave time for a due timer to run.
+  useInsertionEffect(() => () => clearTimeout(timer.current), []);
   return useCallback((delay, change) => {
     clearTimeout(timer.current);
     if (delay > 0) {

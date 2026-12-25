@@ -14,4 +14,5 @@ None. This page has no props of its own on desktop.
 - Hovering is reported by the pointer events of the mouse, so `onHoverIn` and `onHoverOut` work. See [Mouse and keyboard input](desktop-input).
 - A `style` or `children` function also receives `hovered`.
 - `onPointerEnter` and `onPointerLeave` are called as the pointer enters and leaves, without the `delayHoverIn` and `delayHoverOut` delays.
+- A delayed `onHoverIn` or `onHoverOut` calls the function from the latest render.
 - `hitSlop` and `pressRetentionOffset` are applied to the pointer.
