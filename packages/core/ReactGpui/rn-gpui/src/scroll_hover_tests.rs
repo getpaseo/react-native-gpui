@@ -61,19 +61,20 @@ fn frame(cx: &mut TestAppContext, store: &Entity<ViewStore>) {
     cx.run_until_parked();
 }
 
+fn wheel_input(x: f32, y: f32, by: f32) -> PlatformInput {
+    PlatformInput::Scroll(ScrollEvent {
+        position: point(px(x), px(y)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-by))),
+        modifiers: Default::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    })
+}
+
 fn wheel(cx: &mut TestAppContext, store: &Entity<ViewStore>, x: f32, y: f32, by: f32) {
     let window = store.read_with(cx, |store, _| store.window);
     cx.update_window(window, |_, window, cx| {
-        window.dispatch_event(
-            PlatformInput::Scroll(ScrollEvent {
-                position: point(px(x), px(y)),
-                delta: ScrollDelta::Pixels(point(px(0.0), px(-by))),
-                modifiers: Default::default(),
-                touch_phase: gpui::TouchPhase::Moved,
-                source: gpui::ScrollSource::Pointer,
-            }),
-            cx,
-        );
+        window.dispatch_event(wheel_input(x, y, by), cx);
     })
     .unwrap();
 }
@@ -1318,5 +1319,119 @@ fn pin_to_end_follows_viewport_resize_and_defers_while_trackpad_dragging(cx: &mu
     assert!(
         (store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y) - 2200.0).abs() < 0.5,
         "ending a non-moving drag at the end must keep pin active"
+    );
+}
+
+/// Rows a list holds before older ones arrive above them.
+const LOADED_ROWS: i32 = 20;
+
+fn list_scroll_view(rows: i32, offset: f32) -> [MountOp; 2] {
+    let content_height = rows as f32 * ROW_HEIGHT;
+    node(2, 1, 0, "ScrollView", [0.0, 0.0, 200.0, 100.0], |op| {
+        op.extension_props_json = format!(
+            r#"{{"contentWidth":200,"contentHeight":{content_height},"offsetY":{offset},"scrollEventThrottle":16,"maintainMinIndex":0}}"#
+        );
+    })
+}
+
+fn list_content(rows: i32) -> [MountOp; 2] {
+    let size = [0.0, 0.0, 200.0, rows as f32 * ROW_HEIGHT];
+    node(3, 2, 0, "View", size, |_| {})
+}
+
+fn list_row(tag: i32, index: i32) -> [MountOp; 2] {
+    let top = index as f32 * ROW_HEIGHT;
+    node(tag, 3, index, "View", [0.0, top, 200.0, ROW_HEIGHT], |_| {})
+}
+
+/// A list that keeps the reader's place, as `maintainVisibleContentPosition`
+/// has it, scrolled to `offset`.
+fn list(offset: f32) -> Vec<[MountOp; 2]> {
+    let mut nodes = vec![
+        node(1, -1, 0, "View", [0.0, 0.0, 200.0, 100.0], |_| {}),
+        list_scroll_view(LOADED_ROWS, offset),
+        list_content(LOADED_ROWS),
+    ];
+    nodes.extend((0..LOADED_ROWS).map(|row| list_row(100 + row, row)));
+    nodes
+}
+
+/// The commit that puts `older` rows above the ones `list` mounted.
+fn older_rows(older: i32) -> MountBatch {
+    let update = |[mut op, _]: [MountOp; 2]| {
+        op.kind = MountKind::Update;
+        op
+    };
+    let rows = LOADED_ROWS + older;
+    let mut ops = vec![
+        update(list_scroll_view(rows, 0.0)),
+        update(list_content(rows)),
+    ];
+    ops.extend((0..older).flat_map(|row| list_row(1000 + row, row)));
+    ops.extend((0..LOADED_ROWS).map(|row| update(list_row(100 + row, older + row))));
+    MountBatch {
+        surface_id: APP_SURFACE_ID,
+        ops,
+        ..Default::default()
+    }
+}
+
+#[gpui::test]
+fn input_before_the_repaint_keeps_the_place_when_content_grows_above(cx: &mut TestAppContext) {
+    let store = mount(cx, list(200.0));
+    let window = store.read_with(cx, |store, _| store.window);
+    scroll_events(cx, &store);
+
+    // One update, so the wheel reaches the scroll view as it was last painted.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.apply_batch(older_rows(60), cx));
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(wheel_input(20.0, 20.0, -40.0), cx);
+        })
+        .unwrap();
+    });
+
+    let offset = store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y);
+    assert_eq!(offset, 200.0 + 60.0 * ROW_HEIGHT - 40.0);
+    let (_, reported) = scroll_events(cx, &store).pop().expect("onScroll");
+    assert_eq!(reported["contentSize"]["height"], 80.0 * ROW_HEIGHT);
+}
+
+/// On macOS the system sends the momentum of a flick.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn momentum_keeps_the_place_when_content_grows_above(cx: &mut TestAppContext) {
+    let store = mount(cx, list(800.0));
+    for _ in 0..4 {
+        // The flick speed is read off the real clock.
+        std::thread::sleep(Duration::from_millis(15));
+        wheel(cx, &store, 20.0, 20.0, -40.0);
+        frame(cx, &store);
+    }
+    let carry = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        frame(cx, &store);
+    };
+    for _ in 0..5 {
+        carry(cx);
+    }
+    let offset = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y)
+    };
+    let before = offset(cx);
+    assert!(before < 640.0, "not carried on: {before}");
+
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.apply_batch(older_rows(60), cx));
+    });
+    frame(cx, &store);
+    carry(cx);
+    carry(cx);
+
+    let after = offset(cx);
+    let kept = before + 60.0 * ROW_HEIGHT;
+    assert!(
+        after < kept && after > kept - 100.0,
+        "carried on from {before} should be just above {kept}, got {after}"
     );
 }

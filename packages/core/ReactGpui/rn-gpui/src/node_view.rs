@@ -3937,6 +3937,19 @@ fn scroll_payload(
     })
 }
 
+/// The content and viewport sizes of the scroll view `tag`, zero once it has
+/// left the tree. Input reads them when it is applied: a commit can change them
+/// before the scroll view is painted again.
+fn scroll_sizes(tree: &Rc<RefCell<NodeTree>>, tag: i32) -> ((f32, f32), (f32, f32)) {
+    tree.borrow()
+        .nodes
+        .get(&tag)
+        .map_or_else(Default::default, |node| {
+            let content = node.scroll.as_ref().map_or((0.0, 0.0), |s| s.content_size);
+            (content, (node.frame.w, node.frame.h))
+        })
+}
+
 fn report_rest(
     cx: &App,
     generation: Rc<Cell<u64>>,
@@ -4002,8 +4015,6 @@ pub(crate) struct DirectScroller {
     sync_pending: Rc<Cell<bool>>,
     emit: Rc<ScrollEmit>,
     event_throttle: std::time::Duration,
-    content_size: (f32, f32),
-    viewport: (f32, f32),
     scale: (f32, f32),
     event: Option<String>,
     horizontal: bool,
@@ -4026,8 +4037,6 @@ impl DirectScroller {
         sync_pending: Rc<Cell<bool>>,
         emit: Rc<ScrollEmit>,
         event_throttle: std::time::Duration,
-        content_size: (f32, f32),
-        viewport: (f32, f32),
         scale: (f32, f32),
         event: Option<String>,
         horizontal: bool,
@@ -4046,8 +4055,6 @@ impl DirectScroller {
             sync_pending,
             emit,
             event_throttle,
-            content_size,
-            viewport,
             scale,
             event,
             horizontal,
@@ -4060,22 +4067,20 @@ impl DirectScroller {
         }
     }
 
-    fn max_scroll(&self) -> (f32, f32) {
-        (
-            (self.content_size.0 - self.viewport.0).max(0.0),
-            (self.content_size.1 - self.viewport.1).max(0.0),
-        )
+    /// `None` once the node has left the tree.
+    fn max_scroll(&self) -> Option<(f32, f32)> {
+        self.tree
+            .borrow()
+            .nodes
+            .get(&self.tag)
+            .map(RNNode::max_scroll)
     }
 
     fn payload(&self) -> serde_json::Value {
-        let offset = self.position.get();
-        serde_json::json!({
-            "contentOffset": {"x": offset.x, "y": offset.y},
-            "contentSize": {"width": self.content_size.0, "height": self.content_size.1},
-            "layoutMeasurement": {"width": self.viewport.0, "height": self.viewport.1},
-            "velocity": {"x": 0, "y": 0},
-            "zoomScale": 1
-        })
+        let (content, viewport) = scroll_sizes(&self.tree, self.tag);
+        let mut payload = scroll_payload(self.position.get(), content, viewport);
+        payload["velocity"] = serde_json::json!({"x": 0, "y": 0});
+        payload
     }
 
     fn emit(&self, event: &str, cx: &App) {
@@ -4134,7 +4139,9 @@ impl DirectScroller {
         }
         let at = std::time::Instant::now();
         let along_px = self.wheel_along(event);
-        let max = self.max_scroll();
+        let Some(max) = self.max_scroll() else {
+            return;
+        };
         let old = self.position.get();
         let next = if self.horizontal {
             point(
@@ -4182,7 +4189,9 @@ impl DirectScroller {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let max = self.max_scroll();
+        let Some(max) = self.max_scroll() else {
+            return;
+        };
         let next = point(
             (-f32::from(offset.x) / self.scale.0.max(f32::EPSILON)).clamp(0.0, max.0),
             (-f32::from(offset.y) / self.scale.1.max(f32::EPSILON)).clamp(0.0, max.1),
@@ -4325,7 +4334,7 @@ impl DirectScroller {
     #[cfg(not(target_os = "macos"))]
     fn shift_by(&self, distance: f32) -> Option<Point<f32>> {
         let old = self.position.get();
-        let max = self.max_scroll();
+        let max = self.max_scroll()?;
         let next = if self.horizontal {
             point(
                 (old.x - distance / self.scale.0.max(f32::EPSILON)).clamp(0.0, max.0),
@@ -4371,10 +4380,11 @@ impl DirectScroller {
         let Some(snap) = self.snap.as_ref() else {
             return;
         };
-        let (viewport, content) = if self.horizontal {
-            (self.viewport.0, self.content_size.0)
+        let (content, viewport) = scroll_sizes(&self.tree, self.tag);
+        let (content, viewport) = if self.horizontal {
+            (content.0, viewport.0)
         } else {
-            (self.viewport.1, self.content_size.1)
+            (content.1, viewport.1)
         };
         let from = self.main_offset();
         let target = snap.target(from, drag_start, viewport, content);
@@ -4402,7 +4412,9 @@ impl DirectScroller {
                 let value = from + (to - from) * eased;
                 let _ = cx.update_window(handle, |_, window, cx| {
                     let old = scroller.position.get();
-                    let max = scroller.max_scroll();
+                    let Some(max) = scroller.max_scroll() else {
+                        return;
+                    };
                     let next = if scroller.horizontal {
                         point(value.clamp(0.0, max.0), old.y)
                     } else {
@@ -4439,8 +4451,9 @@ impl DirectScroller {
             let send: Rc<dyn Fn()> = {
                 let (position, host, event, tag) =
                     (self.position.clone(), host.clone(), event.clone(), self.tag);
-                let (content, viewport) = (self.content_size, self.viewport);
+                let tree = self.tree.clone();
                 Rc::new(move || {
+                    let (content, viewport) = scroll_sizes(&tree, tag);
                     let payload = scroll_payload(position.get(), content, viewport);
                     host.dispatch_event(tag, &event, &payload);
                 })
@@ -4480,13 +4493,13 @@ impl DirectScroller {
         self.sync_generation.set(generation);
         self.sync_pending.set(true);
         if let Some(event) = self.event.clone() {
-            let (host, tag) = (host.clone(), self.tag);
-            let (content, viewport) = (self.content_size, self.viewport);
+            let (host, tree, tag) = (host.clone(), self.tree.clone(), self.tag);
             report_rest(
                 cx,
                 self.sync_generation.clone(),
                 self.position.clone(),
                 move |offset| {
+                    let (content, viewport) = scroll_sizes(&tree, tag);
                     host.dispatch_event(tag, &event, &scroll_payload(offset, content, viewport))
                 },
             );

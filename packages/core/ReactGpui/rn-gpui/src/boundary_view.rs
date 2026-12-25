@@ -1363,8 +1363,6 @@ fn finish_node_render(
                     parts.sync_pending.clone(),
                     parts.emit.clone(),
                     Duration::from_secs_f32(scroll.event_throttle_ms.max(0.0) / 1000.0),
-                    scroll.content_size,
-                    (frame.w, frame.h),
                     (scale_x, scale_y),
                     scroll.event.clone(),
                     scroll.horizontal,
