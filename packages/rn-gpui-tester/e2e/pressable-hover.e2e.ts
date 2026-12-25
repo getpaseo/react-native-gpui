@@ -145,20 +145,6 @@ test('delayed onHoverIn and onHoverOut call the functions from the latest render
   await desktopExpect(log).toHaveText('in:2,out:3,');
 });
 
-test('hover callbacks still run when the pointer handlers throw', async () => {
-  // The thrown errors are logged with a stack line per frame.
-  app.allowErrors(/pointer (enter|leave) handler failed|\]\s+at /u);
-  const log = app.getByTestId('pressable-throwing-handlers-log');
-
-  await app.getByTestId('pressable-throwing-handlers').hover();
-  await desktopExpect(log).toHaveText('hover-in,');
-
-  await app.getByTestId('pressable-outside').hover();
-  await desktopExpect(log).toHaveText('hover-in,hover-out,');
-  expect(app.readLogs()).toContain('pointer enter handler failed');
-  expect(app.readLogs()).toContain('pointer leave handler failed');
-});
-
 test('unmounting before delayHoverIn ends cancels onHoverIn', async () => {
   await app.getByTestId('pressable-unmounting').hover();
   await desktopExpect(app.getByTestId('pressable-unmounting-log')).toHaveText(
@@ -186,4 +172,20 @@ test('delayHoverIn and delayHoverOut are cancelled by leaving or returning early
 
   await outside.hover();
   await desktopExpect(log).toHaveText(left + entered + entered + left);
+});
+
+test('hover callbacks still run when the pointer handlers throw', async () => {
+  // Kept last because allowErrors persists for the rest of the file.
+  app.allowErrors(
+    /ERROR rn_gpui_sys\] (\[?Error: )?pointer (enter|leave) handler failed|ERROR rn_gpui_sys\]\s+at .+ \(.*test-e2e\.bundle(:\d+){0,2}\)/u,
+  );
+  const log = app.getByTestId('pressable-throwing-handlers-log');
+
+  await app.getByTestId('pressable-throwing-handlers').hover();
+  await desktopExpect(log).toHaveText('hover-in,');
+
+  await app.getByTestId('pressable-outside').hover();
+  await desktopExpect(log).toHaveText('hover-in,hover-out,');
+  expect(app.readLogs()).toContain('pointer enter handler failed');
+  expect(app.readLogs()).toContain('pointer leave handler failed');
 });
