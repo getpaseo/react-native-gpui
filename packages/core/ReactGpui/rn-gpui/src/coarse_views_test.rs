@@ -1903,6 +1903,82 @@ fn pure_single_axis_pixel_scroll_responds_without_lag(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_gesture_that_rests_keeps_its_axis(cx: &mut TestAppContext) {
+    let store = mount_nested_horizontal_in_vertical(cx);
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-12.0))),
+        gpui::TouchPhase::Started,
+        Default::default(),
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(-20.0), px(-2.0))),
+        gpui::TouchPhase::Moved,
+        Default::default(),
+    );
+    draw_frame(cx, &store);
+
+    let outer = cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx));
+    let inner = cx.read_entity(&store, |s, cx| s.node_scroll_offset(4, cx));
+    assert_eq!(inner.x, 0.0, "inner={inner:?}");
+    assert!((outer.y - 14.0).abs() < 0.1, "outer={outer:?}");
+}
+
+#[gpui::test]
+fn a_shift_scroll_that_rests_before_lifting_ends_its_drag(cx: &mut TestAppContext) {
+    let store = mount_nested_horizontal_in_vertical(cx);
+    let shift = gpui::Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let _ = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(-12.0))),
+        gpui::TouchPhase::Started,
+        shift,
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    dispatch_scroll(
+        cx,
+        &store,
+        100.0,
+        100.0,
+        ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        gpui::TouchPhase::Ended,
+        shift,
+    );
+    draw_frame(cx, &store);
+
+    let drags: Vec<(i32, String)> = cx
+        .read_entity(&store, |s, _| s.host.take_dispatched_events())
+        .into_iter()
+        .map(|(tag, name, _)| (tag, name))
+        .filter(|(_, name)| name.ends_with("Drag"))
+        .collect();
+    assert_eq!(
+        drags,
+        [
+            (4, "topScrollBeginDrag".to_string()),
+            (4, "topScrollEndDrag".to_string())
+        ]
+    );
+}
+
+#[gpui::test]
 fn new_gesture_after_ended_resets_axis_lock(cx: &mut TestAppContext) {
     let store = mount_nested_horizontal_in_vertical(cx);
     // First gesture latches vertical.

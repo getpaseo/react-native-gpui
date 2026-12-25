@@ -3810,6 +3810,12 @@ struct AxisLock {
 }
 
 impl AxisLock {
+    /// A touchpad gesture that has started and not lifted. It keeps its lock
+    /// however long the fingers rest.
+    fn gesture_open(&self) -> bool {
+        self.saw_started && !self.ended
+    }
+
     fn allows(
         &mut self,
         event: &gpui::ScrollEvent,
@@ -3823,10 +3829,13 @@ impl AxisLock {
         // Shift + vertical wheel maps vertical delta to horizontal scroll.
         if horizontal && event.modifiers.shift && dx == 0.0 && dy != 0.0 {
             if !matches!(event.delta, gpui::ScrollDelta::Pixels(_)) {
-                *self = Self::default();
+                if !self.gesture_open() {
+                    *self = Self::default();
+                }
             } else {
                 if event.touch_phase == gpui::TouchPhase::Started {
                     *self = Self::default();
+                    self.saw_started = true;
                 }
                 self.axis = GestureAxis::Horizontal;
                 self.last_at = Some(at);
@@ -3841,13 +3850,16 @@ impl AxisLock {
         };
 
         if !matches!(event.delta, gpui::ScrollDelta::Pixels(_)) {
-            *self = Self::default();
+            if !self.gesture_open() {
+                *self = Self::default();
+            }
             return classify_axis(dx, dy) == Some(target);
         }
 
-        let idle_expired = self
-            .last_at
-            .is_some_and(|last| at.saturating_duration_since(last) >= SCROLL_IDLE);
+        let idle_expired = !self.gesture_open()
+            && self
+                .last_at
+                .is_some_and(|last| at.saturating_duration_since(last) >= SCROLL_IDLE);
         let restart = event.touch_phase == gpui::TouchPhase::Started
             || idle_expired
             || (self.ended

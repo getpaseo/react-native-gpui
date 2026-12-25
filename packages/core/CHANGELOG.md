@@ -4,6 +4,7 @@ All notable changes to `@react-native-gpui/core` are listed here. Each version's
 
 ## Unreleased
 
+- Fixed a `ScrollView` never sending `onScrollEndDrag` when the fingers rested on the touchpad before lifting. A rest, or a mouse wheel notch during the gesture, also no longer releases its axis lock. Needs a prebuilt runtime built with the change.
 - Fixed views being drawn outside their parent, such as a message's fade or "Show more" over the sidebar, when a window resize mounted while JavaScript was committing. The UI and JavaScript threads could submit their mount batches in the reverse of the order they were taken, so a view arrived before its parent and was attached to the window itself. Taking and submitting a batch is now one step. Mount observers and component prop serializers run inside it and must not commit synchronously.
 - Fixed a view attached to the window that way staying there after it was deleted, and coming back when its tag was reused. An insert under an unknown parent is now logged as an error.
 - Fixed a `ScrollView` shrinking its content back to an older height when its scroll offset report landed while React was still committing taller content, which left a list pinned to the end above its last rows. The report now changes only the offset in the latest Fabric `ScrollViewState`, and commits nothing when the offset is unchanged.

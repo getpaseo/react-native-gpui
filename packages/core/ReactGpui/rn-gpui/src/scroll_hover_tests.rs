@@ -344,6 +344,81 @@ fn a_scroll_is_reported_to_its_end_in_a_window_that_gets_no_frames(cx: &mut Test
 
 /// A faded row with content, which only an offset the node applies itself can
 /// scroll.
+/// One event of a touchpad gesture over the scroll view.
+fn touchpad(cx: &mut TestAppContext, store: &Entity<ViewStore>, by: f32, phase: gpui::TouchPhase) {
+    let window = store.read_with(cx, |store, _| store.window);
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: point(px(20.0), px(20.0)),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-by))),
+                modifiers: Default::default(),
+                touch_phase: phase,
+                source: gpui::ScrollSource::Pointer,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    frame(cx, store);
+}
+
+/// The drag events sent to JS since the last call.
+fn drag_events(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> Vec<String> {
+    events(cx, store)
+        .into_iter()
+        .map(|(_, name)| name)
+        .filter(|name| name.ends_with("Drag"))
+        .collect()
+}
+
+#[gpui::test]
+fn a_phased_gesture_that_rests_before_lifting_ends_its_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    touchpad(cx, &store, 30.0, gpui::TouchPhase::Started);
+    touchpad(cx, &store, 40.0, gpui::TouchPhase::Moved);
+    cx.executor().advance_clock(Duration::from_millis(500));
+    frame(cx, &store);
+    touchpad(cx, &store, 0.0, gpui::TouchPhase::Ended);
+    cx.executor().advance_clock(Duration::from_millis(500));
+    frame(cx, &store);
+
+    assert_eq!(
+        drag_events(cx, &store),
+        ["topScrollBeginDrag", "topScrollEndDrag"]
+    );
+}
+
+#[gpui::test]
+fn a_wheel_notch_inside_a_phased_gesture_leaves_it_to_end_its_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    touchpad(cx, &store, 30.0, gpui::TouchPhase::Started);
+    let window = store.read_with(cx, |store, _| store.window);
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: point(px(20.0), px(20.0)),
+                delta: ScrollDelta::Lines(point(0.0, -1.0)),
+                modifiers: Default::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    touchpad(cx, &store, 0.0, gpui::TouchPhase::Ended);
+
+    assert_eq!(
+        drag_events(cx, &store),
+        ["topScrollBeginDrag", "topScrollEndDrag"]
+    );
+}
+
 fn faded_content(row: i32) -> Vec<[MountOp; 2]> {
     vec![
         node(row + 1, row, 0, "View", [0.0, 0.0, 40.0, 30.0], |op| {
