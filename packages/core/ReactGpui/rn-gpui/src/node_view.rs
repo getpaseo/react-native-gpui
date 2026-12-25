@@ -4166,7 +4166,6 @@ impl DirectScroller {
             }
             return;
         }
-        let at = std::time::Instant::now();
         let along_px = self.wheel_along(event);
         let Some(max) = self.max_scroll() else {
             return;
@@ -4197,14 +4196,14 @@ impl DirectScroller {
                 px(-next.y * self.scale.1),
             ));
             self.on_wheel(event, window, cx);
-            self.sample_flick(event, at, true);
+            self.sample_flick(event, now, true);
             self.sync_direct(next, window, cx);
             cx.stop_propagation();
         } else {
             if event.touch_phase != gpui::TouchPhase::Moved || is_gesture_active {
                 self.on_wheel(event, window, cx);
             }
-            self.sample_flick(event, at, false);
+            self.sample_flick(event, now, false);
             if self.gesture.borrow().dragging {
                 cx.stop_propagation();
             }

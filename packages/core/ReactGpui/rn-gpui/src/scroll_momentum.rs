@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 /// React Native's `decelerationRate` for `normal` and `fast`.
-const NORMAL: f32 = 0.998;
+pub(crate) const NORMAL: f32 = 0.998;
 const FAST: f32 = 0.99;
 
 /// The wheel samples this far back make up the speed of the flick.
@@ -19,7 +19,7 @@ const MIN_SPAN: Duration = Duration::from_millis(24);
 /// Slower than this, in points per millisecond, there is no momentum.
 const MIN_SPEED: f32 = 0.3;
 /// Where the flick has slowed enough to stop.
-const STOP_SPEED: f32 = 0.02;
+pub(crate) const STOP_SPEED: f32 = 0.02;
 
 /// The deceleration a `decelerationRate` prop asks for: a number, or `normal`
 /// or `fast`. It is the fraction of its speed the scroll keeps each

@@ -278,9 +278,10 @@ fn hover_follows_a_scroll_only_once_it_settles(cx: &mut TestAppContext) {
         })
     });
 
-    // Past the first row and on, a frame apart, without settling in between.
-    for _ in 0..6 {
-        wheel(cx, &store, 20.0, 20.0, 20.0);
+    // Past the first row and on, a frame apart, without settling in between,
+    // staying below flick speed so the scroll stops where it ended.
+    for _ in 0..30 {
+        wheel(cx, &store, 20.0, 20.0, 4.0);
         cx.executor().advance_clock(Duration::from_millis(16));
         frame(cx, &store);
     }
@@ -394,8 +395,7 @@ fn flick_a_nested_list(cx: &mut TestAppContext, inside_row: fn(i32) -> Vec<[Moun
     events(cx, &store);
 
     for _ in 0..4 {
-        // The flick speed is read off the real clock.
-        std::thread::sleep(Duration::from_millis(15));
+        cx.executor().advance_clock(Duration::from_millis(15));
         wheel(cx, &store, 20.0, 20.0, 40.0);
         frame(cx, &store);
     }
@@ -440,9 +440,11 @@ fn a_flick_delivered_in_one_update_is_still_carried_on(cx: &mut TestAppContext) 
     let window = store.read_with(cx, |store, _| store.window);
     events(cx, &store);
 
-    cx.update_window(window, |_, window, cx| {
-        for _ in 0..4 {
-            std::thread::sleep(Duration::from_millis(15));
+    for i in 0..4 {
+        if i > 0 {
+            cx.executor().advance_clock(Duration::from_millis(15));
+        }
+        cx.update_window(window, |_, window, cx| {
             window.dispatch_event(
                 PlatformInput::Scroll(ScrollEvent {
                     position: point(px(20.0), px(20.0)),
@@ -451,9 +453,9 @@ fn a_flick_delivered_in_one_update_is_still_carried_on(cx: &mut TestAppContext) 
                 }),
                 cx,
             );
-        }
-    })
-    .unwrap();
+        })
+        .unwrap();
+    }
     cx.executor().advance_clock(Duration::from_millis(200));
 
     let sent = events(cx, &store);
@@ -469,47 +471,26 @@ fn a_flick_delivered_in_one_update_is_still_carried_on(cx: &mut TestAppContext) 
 #[gpui::test]
 fn a_flick_woken_late_still_ends_on_time(cx: &mut TestAppContext) {
     let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
-    let window = store.read_with(cx, |store, _| store.window);
     let offset = |cx: &mut TestAppContext| {
         store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y)
     };
     events(cx, &store);
 
-    // The flick speed is read off the real clock, at some point within each
-    // wheel event, so each is timed on both sides. Nothing draws in between:
-    // the four have to stay close enough together to count as one flick.
-    let sent: Vec<_> = cx
-        .update_window(window, |_, window, cx| {
-            (0..4)
-                .map(|_| {
-                    std::thread::sleep(Duration::from_millis(10));
-                    let before = std::time::Instant::now();
-                    window.dispatch_event(
-                        PlatformInput::Scroll(ScrollEvent {
-                            position: point(px(20.0), px(20.0)),
-                            delta: ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
-                            ..Default::default()
-                        }),
-                        cx,
-                    );
-                    (before, std::time::Instant::now())
-                })
-                .collect()
-        })
-        .unwrap();
-    // The runtime reads the last 100 ms only.
-    let span = sent[3].1 - sent[0].0;
-    assert!(
-        span <= Duration::from_millis(100),
-        "the flick took {span:?}"
-    );
-    let speed = |span: Duration| 60.0 / span.as_secs_f32() / 1000.0;
-    let slowest = speed(sent[3].1 - sent[0].0);
-    let fastest = speed(sent[3].0 - sent[0].1);
-    // Where a speed that keeps 0.998 of itself each millisecond falls to 0.02.
-    let decay = -0.998f32.ln();
-    let travel_of = |speed: f32| (speed - 0.02) / decay;
-    let ms_of = |speed: f32| (speed / 0.02).ln() / decay;
+    // Four 20-point wheel events 10 ms apart: the last three cover 60 points in 30 ms.
+    const SAMPLE_GAP_MS: u64 = 10;
+    const SAMPLE_DELTA: f32 = 20.0;
+    for i in 0..4 {
+        if i > 0 {
+            cx.executor()
+                .advance_clock(Duration::from_millis(SAMPLE_GAP_MS));
+        }
+        wheel(cx, &store, 20.0, 20.0, SAMPLE_DELTA);
+    }
+    let speed = (3.0 * SAMPLE_DELTA) / (3.0 * SAMPLE_GAP_MS as f32);
+    let decay = -crate::scroll_momentum::NORMAL.ln();
+    let stop_speed = crate::scroll_momentum::STOP_SPEED;
+    let expected_travel = (speed - stop_speed) / decay;
+    let expected_ms = (speed / stop_speed).ln() / decay;
 
     let began = (0..100).any(|_| {
         cx.executor().advance_clock(Duration::from_millis(1));
@@ -539,17 +520,13 @@ fn a_flick_woken_late_still_ends_on_time(cx: &mut TestAppContext) {
 
     let took = moved_at as f32;
     assert!(
-        (ms_of(slowest) - 200.0..=ms_of(fastest) + 200.0).contains(&took),
-        "moved for {took} ms, not {} to {}",
-        ms_of(slowest),
-        ms_of(fastest)
+        (expected_ms - 200.0..=expected_ms + 200.0).contains(&took),
+        "moved for {took} ms, not {expected_ms}"
     );
     let went = at - from;
     assert!(
-        (travel_of(slowest) - 1.0..=travel_of(fastest) + 1.0).contains(&went),
-        "went {went} points, not {} to {}",
-        travel_of(slowest),
-        travel_of(fastest)
+        (expected_travel - 1.0..=expected_travel + 1.0).contains(&went),
+        "went {went} points, not {expected_travel}"
     );
 }
 
@@ -575,8 +552,7 @@ fn scrolls_parted_by_a_wheel_tick_are_not_carried_on_as_a_flick(cx: &mut TestApp
     events(cx, &store);
 
     for _ in 0..4 {
-        // The flick speed is read off the real clock.
-        std::thread::sleep(Duration::from_millis(15));
+        cx.executor().advance_clock(Duration::from_millis(15));
         tick(cx);
         wheel(cx, &store, 20.0, 20.0, 40.0);
     }
