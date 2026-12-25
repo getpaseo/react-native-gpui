@@ -4146,7 +4146,13 @@ impl DirectScroller {
             if !matches!(event.delta, gpui::ScrollDelta::Pixels(_)) {
                 gesture.samples.clear();
             }
-            gesture.axis_lock.allows(event, self.horizontal, now)
+            let closing_drag = gesture.dragging
+                && matches!(
+                    event.touch_phase,
+                    gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled
+                );
+            let axis_allowed = gesture.axis_lock.allows(event, self.horizontal, now);
+            closing_drag || axis_allowed
         };
         if !allowed {
             return;
