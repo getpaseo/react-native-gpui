@@ -68,21 +68,19 @@ pub(crate) fn flick_speed(samples: &[(Instant, f32)]) -> Option<f32> {
     (speed.abs() >= MIN_SPEED).then_some(speed)
 }
 
-/// One step of `elapsed_ms`: how far the scroll goes, and its speed after.
+/// One step of `elapsed_ms`: how far the scroll goes, and its speed after. A
+/// step that outlasts the flick goes no farther than where it stops.
 pub(crate) fn step(speed: f32, rate: f32, elapsed_ms: f32) -> (f32, f32) {
-    let next = speed * rate.powf(elapsed_ms);
+    let next = (speed.abs() * rate.powf(elapsed_ms))
+        .max(STOP_SPEED)
+        .copysign(speed);
     // The distance of a speed that decays exponentially over the step.
-    let distance = if (1.0 - rate).abs() < f32::EPSILON {
-        speed * elapsed_ms
-    } else {
-        (speed - next) / -rate.ln()
-    };
-    (distance, next)
+    ((speed - next) / -rate.ln(), next)
 }
 
 /// Whether a speed is too slow to go on.
 pub(crate) fn stopped(speed: f32) -> bool {
-    speed.abs() < STOP_SPEED
+    speed.abs() <= STOP_SPEED
 }
 
 #[cfg(test)]
@@ -176,6 +174,23 @@ mod tests {
             travelled < total && travelled > total * 0.6,
             "{travelled} of {total}"
         );
+    }
+
+    #[test]
+    fn late_steps_go_no_farther() {
+        let total = (-2.0 + STOP_SPEED) / -NORMAL.ln();
+        for late in [16.0, 31.25, 188.0, 1113.0, 10_000.0] {
+            let (mut speed, mut travelled) = (-2.0f32, 0.0f32);
+            while !stopped(speed) {
+                let (distance, next) = step(speed, NORMAL, late);
+                travelled += distance;
+                speed = next;
+            }
+            assert!(
+                (travelled - total).abs() < 0.5,
+                "{travelled} in steps of {late} ms, not {total}"
+            );
+        }
     }
 
     #[test]

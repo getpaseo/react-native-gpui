@@ -4338,15 +4338,22 @@ impl DirectScroller {
         self.emit("topMomentumScrollBegin", cx);
         let handle = window.window_handle();
         let scroller = self.clone();
+        let mut stepped_at = cx.background_executor().now();
         cx.spawn(async move |cx| {
-            const TICK: u64 = 16;
+            const TICK: std::time::Duration = std::time::Duration::from_millis(16);
             let mut speed = speed;
             loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(TICK))
-                    .await;
-                let (distance, next) =
-                    crate::scroll_momentum::step(speed, scroller.deceleration, TICK as f32);
+                cx.background_executor().timer(TICK).await;
+                // A timer can wake late, so the flick decays by the time that
+                // passed, not by the time asked for.
+                let now = cx.background_executor().now();
+                let elapsed = now.duration_since(stepped_at);
+                stepped_at = now;
+                let (distance, next) = crate::scroll_momentum::step(
+                    speed,
+                    scroller.deceleration,
+                    elapsed.as_secs_f32() * 1000.0,
+                );
                 speed = next;
                 let carried = cx
                     .update_window(handle, |_, window, cx| {

@@ -463,6 +463,96 @@ fn a_flick_delivered_in_one_update_is_still_carried_on(cx: &mut TestAppContext) 
     );
 }
 
+/// What carries a flick on can be woken late, by a coarse system timer or a
+/// busy machine. The flick still takes as long and goes as far.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn a_flick_woken_late_still_ends_on_time(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let window = store.read_with(cx, |store, _| store.window);
+    let offset = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y)
+    };
+    events(cx, &store);
+
+    // The flick speed is read off the real clock, at some point within each
+    // wheel event, so each is timed on both sides. Nothing draws in between:
+    // the four have to stay close enough together to count as one flick.
+    let sent: Vec<_> = cx
+        .update_window(window, |_, window, cx| {
+            (0..4)
+                .map(|_| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    let before = std::time::Instant::now();
+                    window.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position: point(px(20.0), px(20.0)),
+                            delta: ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    (before, std::time::Instant::now())
+                })
+                .collect()
+        })
+        .unwrap();
+    // The runtime reads the last 100 ms only.
+    let span = sent[3].1 - sent[0].0;
+    assert!(
+        span <= Duration::from_millis(100),
+        "the flick took {span:?}"
+    );
+    let speed = |span: Duration| 60.0 / span.as_secs_f32() / 1000.0;
+    let slowest = speed(sent[3].1 - sent[0].0);
+    let fastest = speed(sent[3].0 - sent[0].1);
+    // Where a speed that keeps 0.998 of itself each millisecond falls to 0.02.
+    let decay = -0.998f32.ln();
+    let travel_of = |speed: f32| (speed - 0.02) / decay;
+    let ms_of = |speed: f32| (speed / 0.02).ln() / decay;
+
+    let began = (0..100).any(|_| {
+        cx.executor().advance_clock(Duration::from_millis(1));
+        frame(cx, &store);
+        events(cx, &store).contains(&(2, "topMomentumScrollBegin".into()))
+    });
+    assert!(began, "the flick was not carried on");
+    let from = offset(cx);
+
+    // Windows wakes a 16 ms timer after 31, and a loaded machine later still.
+    let (mut at, mut waited, mut moved_at) = (from, 0, 0);
+    for late in [31, 31, 31, 200].into_iter().cycle() {
+        // Moves the clock past the timer before anything can run it.
+        cx.dispatcher
+            .scheduler()
+            .clock()
+            .advance(Duration::from_millis(late));
+        frame(cx, &store);
+        waited += late;
+        let now = offset(cx);
+        if now != at {
+            (at, moved_at) = (now, waited);
+        } else if waited - moved_at > 1000 {
+            break;
+        }
+    }
+
+    let took = moved_at as f32;
+    assert!(
+        (ms_of(slowest) - 200.0..=ms_of(fastest) + 200.0).contains(&took),
+        "moved for {took} ms, not {} to {}",
+        ms_of(slowest),
+        ms_of(fastest)
+    );
+    let went = at - from;
+    assert!(
+        (travel_of(slowest) - 1.0..=travel_of(fastest) + 1.0).contains(&went),
+        "went {went} points, not {} to {}",
+        travel_of(slowest),
+        travel_of(fastest)
+    );
+}
+
 /// A mouse-wheel tick is no part of a touchpad flick: what the touchpad moved
 /// before and after it does not add up to one.
 #[gpui::test]
