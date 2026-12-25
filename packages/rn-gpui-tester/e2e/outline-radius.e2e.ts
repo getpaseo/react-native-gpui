@@ -82,8 +82,8 @@ test('a dashed outline keeps its square dashes', async () => {
 
 async function focusWithKeyboard(id: string) {
   const [node] = await app.query('testID', id, true);
-  await app.focus(node.tag);
   await app.press('ArrowRight');
+  await app.focus(node.tag);
   await app.waitForIdle();
 }
 

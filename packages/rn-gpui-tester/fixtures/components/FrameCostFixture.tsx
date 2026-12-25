@@ -19,6 +19,9 @@ function Spinner({ spinning }: { spinning: boolean }) {
   const turn = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     if (!spinning) return;
+    // Native loops do not reset the value on start, so restarting from 1 would
+    // interpolate 1 -> 1 and stop applying updates.
+    turn.setValue(0);
     const loop = Animated.loop(
       Animated.timing(turn, {
         toValue: 1,
