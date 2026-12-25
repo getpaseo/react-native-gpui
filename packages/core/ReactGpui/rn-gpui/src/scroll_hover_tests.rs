@@ -342,8 +342,6 @@ fn a_scroll_is_reported_to_its_end_in_a_window_that_gets_no_frames(cx: &mut Test
     assert_eq!(offsets, vec![5.0, 20.0]);
 }
 
-/// A faded row with content, which only an offset the node applies itself can
-/// scroll.
 /// One event of a touchpad gesture over the scroll view.
 fn touchpad(cx: &mut TestAppContext, store: &Entity<ViewStore>, by: f32, phase: gpui::TouchPhase) {
     let window = store.read_with(cx, |store, _| store.window);
@@ -419,6 +417,8 @@ fn a_wheel_notch_inside_a_phased_gesture_leaves_it_to_end_its_drag(cx: &mut Test
     );
 }
 
+/// A faded row with content, which only an offset the node applies itself can
+/// scroll.
 fn faded_content(row: i32) -> Vec<[MountOp; 2]> {
     vec![
         node(row + 1, row, 0, "View", [0.0, 0.0, 40.0, 30.0], |op| {

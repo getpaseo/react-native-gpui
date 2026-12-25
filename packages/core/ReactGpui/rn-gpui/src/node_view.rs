@@ -3775,6 +3775,8 @@ impl ScrollParts {
 #[derive(Default)]
 pub(crate) struct ScrollGesture {
     dragging: bool,
+    /// Counts the drags that have begun, to tell one from the next.
+    drags: u64,
     after_drag: bool,
     momentum: bool,
     wheel: bool,
@@ -3810,10 +3812,10 @@ struct AxisLock {
 }
 
 impl AxisLock {
-    /// A touchpad gesture that has started and not lifted. It keeps its lock
-    /// however long the fingers rest.
+    /// A touchpad gesture that has latched an axis and not lifted. It keeps its
+    /// lock however long the fingers rest.
     fn gesture_open(&self) -> bool {
-        self.saw_started && !self.ended
+        self.saw_started && !self.ended && self.axis != GestureAxis::Undecided
     }
 
     fn allows(
@@ -4187,6 +4189,55 @@ impl DirectScroller {
         }
     }
 
+    /// The lift goes to whatever is under the pointer by then, and the gesture
+    /// itself can have scrolled this view away from there. So each scroll view
+    /// listens to the whole window, and closes what the lift did not reach.
+    pub(crate) fn lift_listener(self: Rc<Self>) -> impl gpui::IntoElement {
+        gpui::canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+                    let lift = matches!(
+                        event.touch_phase,
+                        gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled
+                    );
+                    if phase != gpui::DispatchPhase::Capture || !lift {
+                        return;
+                    }
+                    let (scroller, event) = (self.clone(), event.clone());
+                    let drags = scroller.gesture.borrow().drags;
+                    window.defer(cx, move |window, cx| {
+                        scroller.close_gesture(drags, &event, window, cx)
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// Runs after the views under the pointer have had the lift. A drag that
+    /// began since then belongs to the next gesture and stays open.
+    fn close_gesture(
+        self: &Rc<Self>,
+        drags: u64,
+        lift: &gpui::ScrollEvent,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let dragging = {
+            let mut gesture = self.gesture.borrow_mut();
+            if gesture.drags != drags {
+                return;
+            }
+            gesture.axis_lock.ended = true;
+            gesture.dragging
+        };
+        if dragging {
+            self.on_wheel(lift, window, cx);
+        }
+    }
+
     /// Applies an offset chosen by `ScrollIndicator` thumb drag or track page.
     pub(crate) fn apply_handle_offset(
         &self,
@@ -4235,6 +4286,7 @@ impl DirectScroller {
                         self.emit("topMomentumScrollEnd", cx);
                     }
                     gesture.dragging = true;
+                    gesture.drags += 1;
                     gesture.after_drag = false;
                     gesture.wheel = false;
                     gesture.drag_start = Some(self.main_offset());

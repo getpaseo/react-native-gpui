@@ -1408,6 +1408,7 @@ fn finish_node_render(
                 .size_full()
                 .overflow_hidden()
                 .child(content);
+            element = element.child(scroller.clone().lift_listener());
             element = element.child(PointerArea::new(
                 viewport_box,
                 scroller,

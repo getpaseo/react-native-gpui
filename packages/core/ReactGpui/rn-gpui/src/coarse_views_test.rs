@@ -1565,6 +1565,40 @@ fn dispatch_scroll(
     .unwrap();
 }
 
+fn swipe(
+    cx: &mut TestAppContext,
+    store: &Entity<ViewStore>,
+    at: (f32, f32),
+    by: (f32, f32),
+    touch_phase: gpui::TouchPhase,
+) {
+    let delta = ScrollDelta::Pixels(point(px(by.0), px(by.1)));
+    dispatch_scroll(
+        cx,
+        store,
+        at.0,
+        at.1,
+        delta,
+        touch_phase,
+        Default::default(),
+    );
+}
+
+fn drag_events(cx: &mut TestAppContext, store: &Entity<ViewStore>) -> Vec<(i32, String)> {
+    cx.read_entity(store, |s, _| s.host.take_dispatched_events())
+        .into_iter()
+        .map(|(tag, name, _)| (tag, name))
+        .filter(|(_, name)| name.ends_with("Drag"))
+        .collect()
+}
+
+fn one_drag(tag: i32) -> [(i32, String); 2] {
+    [
+        (tag, "topScrollBeginDrag".to_string()),
+        (tag, "topScrollEndDrag".to_string()),
+    ]
+}
+
 fn mount_nested_horizontal_in_vertical(cx: &mut TestAppContext) -> Entity<ViewStore> {
     let ops = vec![
         make_node(1, -1, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
@@ -1903,6 +1937,178 @@ fn pure_single_axis_pixel_scroll_responds_without_lag(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_drag_whose_lift_reaches_no_scroll_view_ends_and_frees_the_view(cx: &mut TestAppContext) {
+    let store = mount_nested_horizontal_in_vertical(cx);
+    let _ = drag_events(cx, &store);
+    swipe(
+        cx,
+        &store,
+        (100.0, 100.0),
+        (-12.0, 0.0),
+        gpui::TouchPhase::Started,
+    );
+    swipe(
+        cx,
+        &store,
+        (500.0, 500.0),
+        (0.0, 0.0),
+        gpui::TouchPhase::Ended,
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    swipe(
+        cx,
+        &store,
+        (100.0, 100.0),
+        (0.0, -30.0),
+        gpui::TouchPhase::Moved,
+    );
+    draw_frame(cx, &store);
+
+    assert_eq!(drag_events(cx, &store), one_drag(4));
+    let outer = cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx));
+    assert!((outer.y - 30.0).abs() < 0.1, "outer={outer:?}");
+}
+
+#[gpui::test]
+fn a_lift_elsewhere_frees_the_nested_view_the_gesture_started_over(cx: &mut TestAppContext) {
+    let store = mount_nested_horizontal_in_vertical(cx);
+    let _ = drag_events(cx, &store);
+    swipe(
+        cx,
+        &store,
+        (100.0, 100.0),
+        (0.0, -12.0),
+        gpui::TouchPhase::Started,
+    );
+    swipe(
+        cx,
+        &store,
+        (100.0, 250.0),
+        (0.0, 0.0),
+        gpui::TouchPhase::Ended,
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    swipe(
+        cx,
+        &store,
+        (100.0, 100.0),
+        (-20.0, 0.0),
+        gpui::TouchPhase::Moved,
+    );
+    draw_frame(cx, &store);
+
+    assert_eq!(drag_events(cx, &store), one_drag(2));
+    let inner = cx.read_entity(&store, |s, cx| s.node_scroll_offset(4, cx));
+    assert!((inner.x - 20.0).abs() < 0.1, "inner={inner:?}");
+}
+
+/// Events held for `onWheel` handlers are replayed back to back.
+#[gpui::test]
+fn a_lift_delivered_with_the_next_start_leaves_the_new_drag_open(cx: &mut TestAppContext) {
+    let store = mount_nested_horizontal_in_vertical(cx);
+    let _ = drag_events(cx, &store);
+    swipe(
+        cx,
+        &store,
+        (100.0, 100.0),
+        (-12.0, 0.0),
+        gpui::TouchPhase::Started,
+    );
+    let window = store.read_with(cx, |store, _| store.window);
+    cx.update_window(window, |_, window, cx| {
+        for (by, touch_phase) in [
+            (0.0, gpui::TouchPhase::Ended),
+            (-12.0, gpui::TouchPhase::Started),
+        ] {
+            let event = ScrollEvent {
+                position: point(px(100.0), px(100.0)),
+                delta: ScrollDelta::Pixels(point(px(by), px(0.0))),
+                modifiers: Default::default(),
+                touch_phase,
+                source: gpui::ScrollSource::Pointer,
+            };
+            window.dispatch_event(PlatformInput::Scroll(event), cx);
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut expected = one_drag(4).to_vec();
+    expected.push((4, "topScrollBeginDrag".to_string()));
+    assert_eq!(drag_events(cx, &store), expected);
+}
+
+/// macOS reports fingers that rest and leave without moving as a start and then
+/// a cancel that arrives as a move, with no lift.
+#[gpui::test]
+fn a_gesture_that_never_moved_holds_no_axis(cx: &mut TestAppContext) {
+    let store = mount_nested_horizontal_in_vertical(cx);
+    swipe(
+        cx,
+        &store,
+        (100.0, 100.0),
+        (0.0, 0.0),
+        gpui::TouchPhase::Started,
+    );
+    swipe(
+        cx,
+        &store,
+        (100.0, 100.0),
+        (0.0, 0.0),
+        gpui::TouchPhase::Moved,
+    );
+    for by in [(0.0, -30.0), (-20.0, 0.0)] {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(10));
+        swipe(cx, &store, (100.0, 100.0), by, gpui::TouchPhase::Moved);
+    }
+    draw_frame(cx, &store);
+
+    let inner = cx.read_entity(&store, |s, cx| s.node_scroll_offset(4, cx));
+    assert!((inner.x - 20.0).abs() < 0.1, "inner={inner:?}");
+}
+
+/// The inner view takes the gesture sideways, so a vertical move after the notch
+/// reaches the outer view only if the notch released that lock.
+fn vertical_move_after_a_notch_stays_locked_out(
+    cx: &mut TestAppContext,
+    start: (f32, f32),
+    modifiers: gpui::Modifiers,
+) {
+    let store = mount_nested_horizontal_in_vertical(cx);
+    let at = (100.0, 100.0);
+    let first = ScrollDelta::Pixels(point(px(start.0), px(start.1)));
+    let started = gpui::TouchPhase::Started;
+    dispatch_scroll(cx, &store, at.0, at.1, first, started, modifiers);
+    let notch = ScrollDelta::Lines(point(0.0, -1.0));
+    let moved = gpui::TouchPhase::Moved;
+    dispatch_scroll(cx, &store, at.0, at.1, notch, moved, modifiers);
+    draw_frame(cx, &store);
+    let before = cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx));
+    swipe(cx, &store, at, (0.0, -30.0), moved);
+    draw_frame(cx, &store);
+
+    let outer = cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx));
+    assert_eq!(outer.y, before.y);
+}
+
+#[gpui::test]
+fn a_wheel_notch_inside_a_gesture_keeps_its_axis(cx: &mut TestAppContext) {
+    vertical_move_after_a_notch_stays_locked_out(cx, (-12.0, 0.0), Default::default());
+}
+
+#[gpui::test]
+fn a_shift_wheel_notch_inside_a_gesture_keeps_its_axis(cx: &mut TestAppContext) {
+    let shift = gpui::Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    vertical_move_after_a_notch_stays_locked_out(cx, (0.0, -12.0), shift);
+}
+
+#[gpui::test]
 fn a_gesture_that_rests_keeps_its_axis(cx: &mut TestAppContext) {
     let store = mount_nested_horizontal_in_vertical(cx);
     dispatch_scroll(
@@ -1963,19 +2169,7 @@ fn a_shift_scroll_that_rests_before_lifting_ends_its_drag(cx: &mut TestAppContex
     );
     draw_frame(cx, &store);
 
-    let drags: Vec<(i32, String)> = cx
-        .read_entity(&store, |s, _| s.host.take_dispatched_events())
-        .into_iter()
-        .map(|(tag, name, _)| (tag, name))
-        .filter(|(_, name)| name.ends_with("Drag"))
-        .collect();
-    assert_eq!(
-        drags,
-        [
-            (4, "topScrollBeginDrag".to_string()),
-            (4, "topScrollEndDrag".to_string())
-        ]
-    );
+    assert_eq!(drag_events(cx, &store), one_drag(4));
 }
 
 #[gpui::test]
