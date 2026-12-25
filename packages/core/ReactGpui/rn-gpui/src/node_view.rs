@@ -4346,7 +4346,7 @@ impl DirectScroller {
                 // A timer can wake late, so the flick decays by the time that
                 // passed, not by the time asked for.
                 let now = cx.background_executor().now();
-                let elapsed = now.duration_since(stepped_at);
+                let elapsed = now.saturating_duration_since(stepped_at);
                 stepped_at = now;
                 let (distance, next) = crate::scroll_momentum::step(
                     speed,

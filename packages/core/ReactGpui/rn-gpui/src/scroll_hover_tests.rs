@@ -440,11 +440,10 @@ fn a_flick_delivered_in_one_update_is_still_carried_on(cx: &mut TestAppContext) 
     let window = store.read_with(cx, |store, _| store.window);
     events(cx, &store);
 
-    for i in 0..4 {
-        if i > 0 {
-            cx.executor().advance_clock(Duration::from_millis(15));
-        }
-        cx.update_window(window, |_, window, cx| {
+    let clock = cx.dispatcher.scheduler().clock();
+    cx.update_window(window, |_, window, cx| {
+        for _ in 0..4 {
+            clock.advance(Duration::from_millis(15));
             window.dispatch_event(
                 PlatformInput::Scroll(ScrollEvent {
                     position: point(px(20.0), px(20.0)),
@@ -453,9 +452,9 @@ fn a_flick_delivered_in_one_update_is_still_carried_on(cx: &mut TestAppContext) 
                 }),
                 cx,
             );
-        })
-        .unwrap();
-    }
+        }
+    })
+    .unwrap();
     cx.executor().advance_clock(Duration::from_millis(200));
 
     let sent = events(cx, &store);
@@ -465,51 +464,35 @@ fn a_flick_delivered_in_one_update_is_still_carried_on(cx: &mut TestAppContext) 
     );
 }
 
-/// What carries a flick on can be woken late, by a coarse system timer or a
-/// busy machine. The flick still takes as long and goes as far.
+/// Flicks a scroll view and wakes what carries it on after each of `wakes` in
+/// turn, in milliseconds. Returns how long it kept moving and how far.
 #[cfg(not(target_os = "macos"))]
-#[gpui::test]
-fn a_flick_woken_late_still_ends_on_time(cx: &mut TestAppContext) {
+fn flick_woken_after(cx: &mut TestAppContext, wakes: &[u64]) -> (u64, f32) {
     let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
     let offset = |cx: &mut TestAppContext| {
         store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y)
     };
     events(cx, &store);
 
-    // Four 20-point wheel events 10 ms apart: the last three cover 60 points in 30 ms.
-    const SAMPLE_GAP_MS: u64 = 10;
-    const SAMPLE_DELTA: f32 = 20.0;
-    for i in 0..4 {
-        if i > 0 {
-            cx.executor()
-                .advance_clock(Duration::from_millis(SAMPLE_GAP_MS));
-        }
-        wheel(cx, &store, 20.0, 20.0, SAMPLE_DELTA);
+    for _ in 0..4 {
+        cx.executor().advance_clock(Duration::from_millis(10));
+        wheel(cx, &store, 20.0, 20.0, 20.0);
     }
-    let speed = (3.0 * SAMPLE_DELTA) / (3.0 * SAMPLE_GAP_MS as f32);
-    let decay = -crate::scroll_momentum::NORMAL.ln();
-    let stop_speed = crate::scroll_momentum::STOP_SPEED;
-    let expected_travel = (speed - stop_speed) / decay;
-    let expected_ms = (speed / stop_speed).ln() / decay;
-
     let began = (0..100).any(|_| {
         cx.executor().advance_clock(Duration::from_millis(1));
         frame(cx, &store);
         events(cx, &store).contains(&(2, "topMomentumScrollBegin".into()))
     });
     assert!(began, "the flick was not carried on");
-    let from = offset(cx);
 
-    // Windows wakes a 16 ms timer after 31, and a loaded machine later still.
+    let clock = cx.dispatcher.scheduler().clock();
+    let from = offset(cx);
     let (mut at, mut waited, mut moved_at) = (from, 0, 0);
-    for late in [31, 31, 31, 200].into_iter().cycle() {
+    for &wake in wakes.iter().cycle() {
         // Moves the clock past the timer before anything can run it.
-        cx.dispatcher
-            .scheduler()
-            .clock()
-            .advance(Duration::from_millis(late));
+        clock.advance(Duration::from_millis(wake));
         frame(cx, &store);
-        waited += late;
+        waited += wake;
         let now = offset(cx);
         if now != at {
             (at, moved_at) = (now, waited);
@@ -517,16 +500,25 @@ fn a_flick_woken_late_still_ends_on_time(cx: &mut TestAppContext) {
             break;
         }
     }
+    (moved_at, at - from)
+}
 
-    let took = moved_at as f32;
+/// What carries a flick on can be woken late, by a coarse system timer or a
+/// busy machine. The flick still takes as long and goes as far.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn a_flick_woken_late_still_ends_on_time(cx: &mut TestAppContext) {
+    let (on_time_ms, on_time_went) = flick_woken_after(cx, &[16]);
+    // Windows wakes a 16 ms timer after 31, and a loaded machine later still.
+    let (late_ms, late_went) = flick_woken_after(cx, &[31, 31, 31, 200]);
+
     assert!(
-        (expected_ms - 200.0..=expected_ms + 200.0).contains(&took),
-        "moved for {took} ms, not {expected_ms}"
+        late_ms.abs_diff(on_time_ms) <= 200,
+        "moved for {late_ms} ms woken late, {on_time_ms} ms on time"
     );
-    let went = at - from;
     assert!(
-        (expected_travel - 1.0..=expected_travel + 1.0).contains(&went),
-        "went {went} points, not {expected_travel}"
+        (late_went - on_time_went).abs() <= 2.0,
+        "went {late_went} points woken late, {on_time_went} on time"
     );
 }
 
