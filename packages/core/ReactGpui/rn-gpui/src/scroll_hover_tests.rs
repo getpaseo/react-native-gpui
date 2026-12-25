@@ -468,7 +468,11 @@ fn a_flick_delivered_in_one_update_is_still_carried_on(cx: &mut TestAppContext) 
 /// turn, in milliseconds. Returns how long it kept moving and how far.
 #[cfg(not(target_os = "macos"))]
 fn flick_woken_after(cx: &mut TestAppContext, wakes: &[u64]) -> (u64, f32) {
-    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mut nodes = scroll_view(16.0, |_| Vec::new());
+    // Without the rows: every draw counts toward the render benchmark's total,
+    // which is shared by the tests running at the same time.
+    nodes.truncate(2);
+    let store = mount(cx, nodes);
     let offset = |cx: &mut TestAppContext| {
         store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y)
     };
