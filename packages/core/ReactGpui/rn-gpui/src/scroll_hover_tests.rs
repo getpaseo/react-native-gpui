@@ -2216,3 +2216,77 @@ fn a_gesture_with_phases_is_never_taken_for_a_wheel(cx: &mut TestAppContext) {
     assert_eq!(offset_y(cx, &store), 40.0);
     assert_eq!(scroll_edges(cx, &store), []);
 }
+
+#[gpui::test]
+fn a_press_and_keys_inside_a_wheel_scroll_reach_the_input_and_leave_the_drag_to_end(
+    cx: &mut TestAppContext,
+) {
+    let store = mount(
+        cx,
+        scroll_view(16.0, |row| {
+            if row != 110 {
+                return Vec::new();
+            }
+            vec![node(
+                111,
+                row,
+                0,
+                "TextInput",
+                [0.0, 0.0, 100.0, 40.0],
+                |op| {
+                    op.extension_props_json = r#"{"text":"","eventCount":0}"#.into();
+                },
+            )]
+        }),
+    );
+    let window = store.read_with(cx, |store, _| store.window);
+    cx.update_window(window, |_, window, _| window.activate_window())
+        .unwrap();
+    let mouse = Mouse::new(cx, &store);
+    frame(cx, &store);
+    events(cx, &store);
+
+    // The tick brings the second row, and the input in it, under the pointer.
+    wheel(cx, &store, 20.0, 20.0, 40.0);
+    frame(cx, &store);
+    mouse.press(cx, 20.0, 20.0);
+    mouse.release(cx, 20.0, 20.0);
+    frame(cx, &store);
+    let focused = crate::store::test_support::focused_tag(cx, &store, window);
+    assert_eq!(focused, Some(111), "the press must move focus to the input");
+    for key in ["a", "enter"] {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+        })
+        .unwrap();
+        frame(cx, &store);
+    }
+    let focused_after_submit = crate::store::test_support::focused_tag(cx, &store, window);
+
+    let inside = events(cx, &store);
+    let told = |tag: i32, name: &str| inside.iter().any(|(t, n)| *t == tag && n == name);
+    for name in [
+        "topTouchStart",
+        "topPointerDown",
+        "topTouchEnd",
+        "topPointerUp",
+        "topFocus",
+        "topKeyPress",
+        "topChange",
+        "topSubmitEditing",
+        "topBlur",
+    ] {
+        assert!(told(111, name), "no {name} for the input: {inside:?}");
+    }
+    assert_eq!(focused_after_submit, None, "submit must blur the input");
+    assert!(told(2, "topScrollBeginDrag"), "{inside:?}");
+    assert!(
+        !told(2, "topScrollEndDrag"),
+        "the press and keys were meant to land inside the scroll: {inside:?}"
+    );
+
+    go_idle(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), vec![(2, "end")]);
+    go_idle(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), Vec::new());
+}
