@@ -3512,19 +3512,25 @@ pub(crate) fn dispatch_key(
     event_type: &str,
     key: &gpui::Keystroke,
     repeat: bool,
+    window: &Window,
     cx: &App,
 ) {
+    let web = crate::desktop::keymap::web_key_event(key, window.modifiers());
+    let modifiers = gpui::Modifiers {
+        shift: web.shift,
+        ..key.modifiers
+    };
     report_key(
         tag,
         event_type,
         &KeyName {
-            key: crate::desktop::keymap::normalise_web_key(&key.key, key.modifiers.shift),
+            key: web.key,
             gpui_key: key.key.as_str(),
-            code: crate::desktop::keymap::web_code(&key.key),
-            key_code: crate::desktop::keymap::key_code(&key.key),
+            code: web.code,
+            key_code: web.key_code,
         },
         repeat,
-        &key.modifiers,
+        &modifiers,
         cx,
     );
 }

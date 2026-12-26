@@ -966,7 +966,7 @@ fn finish_node_render(
                     crate::extensions::interactive::repaint(tag, cx);
                     cx.stop_propagation();
                 } else {
-                    dispatch_key(tag, "topKeyUp", &event.keystroke, false, cx);
+                    dispatch_key(tag, "topKeyUp", &event.keystroke, false, window, cx);
                 }
             }
             frame_hook.arm(window);
@@ -2109,9 +2109,23 @@ fn handle_node_key_down(
             cx.stop_propagation();
             return;
         }
-        dispatch_key(tag, "topKeyDown", &event.keystroke, event.is_held, cx);
+        dispatch_key(
+            tag,
+            "topKeyDown",
+            &event.keystroke,
+            event.is_held,
+            window,
+            cx,
+        );
         if component == "TextInput" {
-            dispatch_key(tag, "topKeyPress", &event.keystroke, event.is_held, cx);
+            dispatch_key(
+                tag,
+                "topKeyPress",
+                &event.keystroke,
+                event.is_held,
+                window,
+                cx,
+            );
         }
     }
     if !event.is_held

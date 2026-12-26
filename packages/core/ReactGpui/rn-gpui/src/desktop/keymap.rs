@@ -273,7 +273,29 @@ pub fn gpui_key_name(key: &str) -> String {
     }
 }
 
-pub fn normalise_web_key(key: &str, shift: bool) -> String {
+pub(crate) struct WebKeyEvent {
+    pub key: String,
+    pub code: String,
+    pub key_code: u32,
+    pub shift: bool,
+}
+
+/// Translates a GPUI keystroke and the window's tracked modifiers into the DOM
+/// `key`, physical `code`, unshifted ASCII/legacy `keyCode`, and `shiftKey`.
+pub(crate) fn web_key_event(
+    key: &gpui::Keystroke,
+    window_modifiers: gpui::Modifiers,
+) -> WebKeyEvent {
+    let shift = key.modifiers.shift || (is_shift_folded_char(&key.key) && window_modifiers.shift);
+    WebKeyEvent {
+        key: normalise_web_key(&key.key, key.modifiers.shift),
+        code: web_code(&key.key),
+        key_code: key_code(&key.key),
+        shift,
+    }
+}
+
+fn normalise_web_key(key: &str, shift: bool) -> String {
     let named = match key {
         "enter" => "Enter",
         "escape" => "Escape",
@@ -311,9 +333,51 @@ pub fn normalise_web_key(key: &str, shift: bool) -> String {
     named.to_string()
 }
 
+fn single_char(key: &str) -> Option<char> {
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(character), None) => Some(character),
+        _ => None,
+    }
+}
+
+/// The unshifted US QWERTY character for a shifted punctuation or digit symbol.
+fn unshifted_us_symbol(character: char) -> Option<char> {
+    match character {
+        '~' => Some('`'),
+        '!' => Some('1'),
+        '@' => Some('2'),
+        '#' => Some('3'),
+        '$' => Some('4'),
+        '%' => Some('5'),
+        '^' => Some('6'),
+        '&' => Some('7'),
+        '*' => Some('8'),
+        '(' => Some('9'),
+        ')' => Some('0'),
+        '_' => Some('-'),
+        '+' => Some('='),
+        '{' => Some('['),
+        '}' => Some(']'),
+        '|' => Some('\\'),
+        ':' => Some(';'),
+        '"' => Some('\''),
+        '<' => Some(','),
+        '>' => Some('.'),
+        '?' => Some('/'),
+        _ => None,
+    }
+}
+
+/// Whether GPUI folds `Shift` into the key name and clears `modifiers.shift`
+/// for this key (every single character outside ASCII letters).
+fn is_shift_folded_char(key: &str) -> bool {
+    single_char(key).is_some_and(|character| !character.is_ascii_alphabetic())
+}
+
 /// The DOM `code` for a GPUI key: the physical key, independent of layout and
 /// of Shift.
-pub fn web_code(key: &str) -> String {
+fn web_code(key: &str) -> String {
     match key {
         "enter" => "Enter".to_string(),
         "escape" => "Escape".to_string(),
@@ -331,8 +395,8 @@ pub fn web_code(key: &str) -> String {
         "pageup" => "PageUp".to_string(),
         "pagedown" => "PageDown".to_string(),
         other => {
-            if other.chars().count() == 1 {
-                let character = other.chars().next().unwrap_or_default();
+            if let Some(character) = single_char(other) {
+                let character = unshifted_us_symbol(character).unwrap_or(character);
                 return match character {
                     'a'..='z' => format!("Key{}", character.to_ascii_uppercase()),
                     'A'..='Z' => format!("Key{}", character.to_ascii_uppercase()),
@@ -364,8 +428,9 @@ pub fn web_code(key: &str) -> String {
     }
 }
 
-/// The legacy `keyCode` for a GPUI key, or 0 when the DOM has none.
-pub fn key_code(key: &str) -> u32 {
+/// The legacy `keyCode` for a GPUI key (or unshifted ASCII code for
+/// punctuation), or 0 when the key has none.
+fn key_code(key: &str) -> u32 {
     match key {
         "backspace" => 8,
         "tab" => 9,
@@ -383,14 +448,19 @@ pub fn key_code(key: &str) -> u32 {
         "insert" => 45,
         "delete" => 46,
         other => {
-            if key.len() == 1 {
-                let character = key.as_bytes()[0];
+            if let Some(character) = single_char(other) {
+                let character = unshifted_us_symbol(character).unwrap_or(character);
                 if character.is_ascii_lowercase() {
-                    return u32::from(character.to_ascii_uppercase());
+                    return u32::from(character.to_ascii_uppercase() as u8);
                 }
                 if character.is_ascii_digit() {
-                    return u32::from(character);
+                    return u32::from(character as u8);
                 }
+                return if character.is_ascii() {
+                    u32::from(character as u8)
+                } else {
+                    0
+                };
             }
             if let Some(number) = other.strip_prefix('f') {
                 if let Ok(number) = number.parse::<u32>() {
@@ -399,14 +469,7 @@ pub fn key_code(key: &str) -> u32 {
                     }
                 }
             }
-            // Punctuation: the DOM's `keyCode` is the ASCII code for the
-            // unshifted character, which is what we already have.
-            other
-                .chars()
-                .next()
-                .filter(|character| character.is_ascii())
-                .map(|character| u32::from(character as u8))
-                .unwrap_or(0)
+            0
         }
     }
 }
@@ -1214,6 +1277,86 @@ mod tests {
         assert_eq!(key_code("delete"), 46);
         assert_eq!(key_code("f1"), 112);
         assert_eq!(key_code("f12"), 123);
+    }
+
+    #[test]
+    fn shifted_us_symbols_map_to_physical_codes_and_unshifted_key_codes() {
+        for (shifted, unshifted, code) in [
+            ("~", "`", "Backquote"),
+            ("{", "[", "BracketLeft"),
+            ("}", "]", "BracketRight"),
+            ("|", "\\", "Backslash"),
+            ("?", "/", "Slash"),
+            ("!", "1", "Digit1"),
+            ("@", "2", "Digit2"),
+            ("#", "3", "Digit3"),
+            ("$", "4", "Digit4"),
+            ("%", "5", "Digit5"),
+            ("^", "6", "Digit6"),
+            ("&", "7", "Digit7"),
+            ("*", "8", "Digit8"),
+            ("(", "9", "Digit9"),
+            (")", "0", "Digit0"),
+            ("_", "-", "Minus"),
+            ("+", "=", "Equal"),
+            (":", ";", "Semicolon"),
+            ("\"", "'", "Quote"),
+            ("<", ",", "Comma"),
+            (">", ".", "Period"),
+        ] {
+            assert_eq!(
+                normalise_web_key(shifted, false),
+                shifted,
+                "key for {shifted}"
+            );
+            assert_eq!(
+                normalise_web_key(shifted, true),
+                shifted,
+                "shifted key for {shifted}"
+            );
+            assert_eq!(web_code(shifted), code, "code for {shifted}");
+            assert_eq!(
+                key_code(shifted),
+                key_code(unshifted),
+                "keyCode for {shifted} should match {unshifted}"
+            );
+            let unshifted_event = web_key_event(
+                &Keystroke {
+                    key: shifted.to_string(),
+                    key_char: None,
+                    modifiers: gpui::Modifiers::default(),
+                },
+                gpui::Modifiers::default(),
+            );
+            assert!(
+                !unshifted_event.shift,
+                "unshifted {shifted} without window shift must keep shiftKey false"
+            );
+            let shifted_event = web_key_event(
+                &Keystroke {
+                    key: shifted.to_string(),
+                    key_char: None,
+                    modifiers: gpui::Modifiers::default(),
+                },
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                shifted_event.shift,
+                "folded {shifted} with window shift must restore shiftKey true"
+            );
+            assert_eq!(shifted_event.code, code, "code for {shifted}");
+        }
+        assert!(is_shift_folded_char("/"));
+        assert!(is_shift_folded_char("~"));
+        assert!(!is_shift_folded_char("a"));
+        assert!(!is_shift_folded_char("A"));
+        assert!(!is_shift_folded_char("space"));
+        for unknown in ["capslock", "back", "forward", "menu", "f25"] {
+            assert_eq!(key_code(unknown), 0, "keyCode for {unknown}");
+        }
     }
 
     #[test]

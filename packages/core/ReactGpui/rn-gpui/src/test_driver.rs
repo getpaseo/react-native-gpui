@@ -558,6 +558,75 @@ fn apply_modifiers(
     json!({"dispatched": true, "modifiers": modifiers_json(*held)})
 }
 
+fn is_folded_driver_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    matches!((chars.next(), chars.next()), (Some(character), None) if !character.is_ascii_alphabetic())
+}
+
+fn restore_modifiers_if_changed(
+    window: &mut gpui::Window,
+    app: &mut App,
+    dispatched: gpui::Modifiers,
+    held: gpui::Modifiers,
+) {
+    if dispatched != held {
+        window.dispatch_event(
+            gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent {
+                modifiers: held,
+                capslock: Default::default(),
+            }),
+            app,
+        );
+    }
+}
+
+fn dispatch_with_folded_shift(
+    window: &mut gpui::Window,
+    app: &mut App,
+    held: gpui::Modifiers,
+    mut keystroke: gpui::Keystroke,
+    dispatch: impl FnOnce(&mut gpui::Window, &mut App, gpui::Keystroke),
+) {
+    let effective = merge_modifiers(keystroke.modifiers, held);
+    // Real OS backends report Shift via ModifiersChanged (window.modifiers())
+    // and clear keystroke.modifiers.shift for single non-letter characters.
+    let folded_shift = effective.shift && is_folded_driver_key(&keystroke.key);
+    keystroke.modifiers = if folded_shift {
+        gpui::Modifiers {
+            shift: false,
+            ..effective
+        }
+    } else {
+        effective
+    };
+    if folded_shift {
+        if effective != held {
+            window.dispatch_event(
+                gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent {
+                    modifiers: effective,
+                    capslock: Default::default(),
+                }),
+                app,
+            );
+        }
+        dispatch(window, app, keystroke);
+        restore_modifiers_if_changed(window, app, effective, held);
+    } else {
+        dispatch(window, app, keystroke);
+    }
+}
+
+fn dispatch_pointer_with_modifiers(
+    window: &mut gpui::Window,
+    app: &mut App,
+    modifiers: gpui::Modifiers,
+    held: gpui::Modifiers,
+    dispatch: impl FnOnce(&mut gpui::Window, &mut App),
+) {
+    dispatch(window, app);
+    restore_modifiers_if_changed(window, app, modifiers, held);
+}
+
 fn apply_key_down(
     window: &mut gpui::Window,
     app: &mut App,
@@ -581,21 +650,22 @@ fn apply_key_down(
             "modifiers": modifiers_json(*held),
         }));
     }
-    let mut keystroke = parse_driver_keystroke(key)?;
-    keystroke.modifiers = merge_modifiers(keystroke.modifiers, *held);
+    let keystroke = parse_driver_keystroke(key)?;
     draw_frame(window, app);
-    if is_held || prefer_character_input {
-        window.dispatch_event(
-            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
-                keystroke,
-                is_held,
-                prefer_character_input,
-            }),
-            app,
-        );
-    } else {
-        window.dispatch_keystroke(keystroke, app);
-    }
+    dispatch_with_folded_shift(window, app, *held, keystroke, |window, app, keystroke| {
+        if is_held || prefer_character_input {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke,
+                    is_held,
+                    prefer_character_input,
+                }),
+                app,
+            );
+        } else {
+            window.dispatch_keystroke(keystroke, app);
+        }
+    });
     Ok(json!({"dispatched": true, "modifier": false}))
 }
 
@@ -620,13 +690,14 @@ fn apply_key_up(
             "modifiers": modifiers_json(*held),
         }));
     }
-    let mut keystroke = parse_driver_keystroke(key)?;
-    keystroke.modifiers = merge_modifiers(keystroke.modifiers, *held);
+    let keystroke = parse_driver_keystroke(key)?;
     draw_frame(window, app);
-    window.dispatch_event(
-        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
-        app,
-    );
+    dispatch_with_folded_shift(window, app, *held, keystroke, |window, app, keystroke| {
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+            app,
+        );
+    });
     Ok(json!({"dispatched": true, "modifier": false}))
 }
 
@@ -636,14 +707,15 @@ fn apply_press(
     held: &gpui::Modifiers,
     key: &str,
 ) -> Result<(), String> {
-    let mut keystroke = parse_driver_keystroke(key)?;
-    keystroke.modifiers = merge_modifiers(keystroke.modifiers, *held);
+    let keystroke = parse_driver_keystroke(key)?;
     draw_frame(window, app);
-    window.dispatch_keystroke(keystroke.clone(), app);
-    window.dispatch_event(
-        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
-        app,
-    );
+    dispatch_with_folded_shift(window, app, *held, keystroke, |window, app, keystroke| {
+        window.dispatch_keystroke(keystroke.clone(), app);
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+            app,
+        );
+    });
     Ok(())
 }
 
@@ -1301,9 +1373,10 @@ async fn serve_commands(
                             .and_then(Value::as_u64)
                             .unwrap_or(1)
                             .clamp(1, 3) as usize;
+                        let held = input_state.held_modifiers;
                         let modifiers = merge_modifiers(
                             modifiers_from_value(&params.get("modifiers").cloned().unwrap_or(Value::Null)),
-                            input_state.held_modifiers,
+                            held,
                         );
                         let moved = cx.update_window(window, move |_root, window, app| {
                             draw_frame(window, app);
@@ -1311,6 +1384,7 @@ async fn serve_commands(
                                 gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
                                     position,
                                     pressed_button: None,
+                                    modifiers: held,
                                     ..Default::default()
                                 }),
                                 app,
@@ -1340,25 +1414,37 @@ async fn serve_commands(
                                     cx.update_window(window, move |_root, window, app| {
                                         draw_frame(window, app);
                                         trace_input_dispatch("input");
-                                        window.dispatch_event(
-                                            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                                                button,
-                                                position,
-                                                click_count,
-                                                modifiers,
-                                                ..Default::default()
-                                            }),
+                                        dispatch_pointer_with_modifiers(
+                                            window,
                                             app,
-                                        );
-                                        window.dispatch_event(
-                                            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                                                button,
-                                                position,
-                                                click_count,
-                                                modifiers,
-                                                ..Default::default()
-                                            }),
-                                            app,
+                                            modifiers,
+                                            held,
+                                            |window, app| {
+                                                window.dispatch_event(
+                                                    gpui::PlatformInput::MouseDown(
+                                                        gpui::MouseDownEvent {
+                                                            button,
+                                                            position,
+                                                            click_count,
+                                                            modifiers,
+                                                            ..Default::default()
+                                                        },
+                                                    ),
+                                                    app,
+                                                );
+                                                window.dispatch_event(
+                                                    gpui::PlatformInput::MouseUp(
+                                                        gpui::MouseUpEvent {
+                                                            button,
+                                                            position,
+                                                            click_count,
+                                                            modifiers,
+                                                            ..Default::default()
+                                                        },
+                                                    ),
+                                                    app,
+                                                );
+                                            },
                                         );
                                     });
                                 match dispatched {
@@ -1419,9 +1505,10 @@ async fn serve_commands(
                             _ => gpui::TouchPhase::Moved,
                         };
                         let lines = params.get("lines").and_then(Value::as_bool).unwrap_or(false);
+                        let held_modifiers = input_state.held_modifiers;
                         let modifiers = merge_modifiers(
                             modifiers_from_value(&params.get("modifiers").cloned().unwrap_or(Value::Null)),
-                            input_state.held_modifiers,
+                            held_modifiers,
                         );
                         let pinch_delta = params.get("delta").and_then(Value::as_f64).unwrap_or(0.0) as f32;
                         let scroll_delta = if lines {
@@ -1435,6 +1522,7 @@ async fn serve_commands(
                                 gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
                                     position,
                                     pressed_button: None,
+                                    modifiers: held_modifiers,
                                     ..Default::default()
                                 }),
                                 app,
@@ -1467,14 +1555,22 @@ async fn serve_commands(
                             Some((true, _)) if kind == "pinch" => cx
                                 .update_window(window, |_root, window, app| {
                                     draw_frame(window, app);
-                                    window.dispatch_event(
-                                        gpui::PlatformInput::Pinch(gpui::PinchEvent {
-                                            position,
-                                            delta: pinch_delta,
-                                            modifiers,
-                                            phase: touch_phase,
-                                        }),
+                                    dispatch_pointer_with_modifiers(
+                                        window,
                                         app,
+                                        modifiers,
+                                        held_modifiers,
+                                        |window, app| {
+                                            window.dispatch_event(
+                                                gpui::PlatformInput::Pinch(gpui::PinchEvent {
+                                                    position,
+                                                    delta: pinch_delta,
+                                                    modifiers,
+                                                    phase: touch_phase,
+                                                }),
+                                                app,
+                                            );
+                                        },
                                     );
                                     draw_frame(window, app);
                                 })
@@ -1482,78 +1578,93 @@ async fn serve_commands(
                             Some((true, _)) => cx
                                 .update_window(window, |_root, window, app| {
                                     draw_frame(window, app);
-                                    if kind == "scroll" && !phased {
-                                        // A wheel tick within the latching window of the
-                                        // last one belongs to its sequence and stays with
-                                        // its container. Each driver scroll is a separate
-                                        // gesture, so a tick of the other delta kind that
-                                        // moves nothing ends that sequence first.
-                                        window.dispatch_event(
-                                            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
-                                                position,
-                                                delta: if lines {
-                                                    gpui::ScrollDelta::Pixels(point(px(0.0), px(0.0)))
-                                                } else {
-                                                    gpui::ScrollDelta::Lines(point(0.0, 0.0))
-                                                },
-                                                modifiers,
-                                                touch_phase,
-                                                ..Default::default()
-                                            }),
-                                            app,
-                                        );
-                                    }
-                                    window.dispatch_event(
-                                        gpui::PlatformInput::Scroll(gpui::ScrollEvent {
-                                            position,
-                                            delta: scroll_delta,
-                                            modifiers,
-                                            touch_phase,
-                                            ..Default::default()
-                                        }),
+                                    dispatch_pointer_with_modifiers(
+                                        window,
                                         app,
-                                    );
-                                    a11y_active = window.is_a11y_active();
-                                    // Delta k goes out `k * interval_ms` after the
-                                    // first, whatever the frames in between cost, so
-                                    // a gesture's speed does not depend on how
-                                    // loaded the machine is.
-                                    let first_sent = std::time::Instant::now();
-                                    for step in 0..repeat {
-                                        if step > 0 && interval_ms > 0 {
-                                            let due = first_sent
-                                                + std::time::Duration::from_millis(
-                                                    interval_ms * step,
+                                        modifiers,
+                                        held_modifiers,
+                                        |window, app| {
+                                            if kind == "scroll" && !phased {
+                                                // A wheel tick within the latching window of the
+                                                // last one belongs to its sequence and stays with
+                                                // its container. Each driver scroll is a separate
+                                                // gesture, so a tick of the other delta kind that
+                                                // moves nothing ends that sequence first.
+                                                window.dispatch_event(
+                                                    gpui::PlatformInput::Scroll(
+                                                        gpui::ScrollEvent {
+                                                            position,
+                                                            delta: if lines {
+                                                                gpui::ScrollDelta::Pixels(point(
+                                                                    px(0.0),
+                                                                    px(0.0),
+                                                                ))
+                                                            } else {
+                                                                gpui::ScrollDelta::Lines(point(
+                                                                    0.0, 0.0,
+                                                                ))
+                                                            },
+                                                            modifiers,
+                                                            touch_phase,
+                                                            ..Default::default()
+                                                        },
+                                                    ),
+                                                    app,
                                                 );
-                                            let now = std::time::Instant::now();
-                                            if due > now {
-                                                std::thread::sleep(due - now);
                                             }
-                                        }
-                                        if step > 0 {
                                             window.dispatch_event(
-                                                gpui::PlatformInput::Scroll(
-                                                    gpui::ScrollEvent {
-                                                        position,
-                                                        delta: scroll_delta,
-                                                        modifiers,
-                                                        touch_phase,
-                                                        ..Default::default()
-                                                    },
-                                                ),
+                                                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                                                    position,
+                                                    delta: scroll_delta,
+                                                    modifiers,
+                                                    touch_phase,
+                                                    ..Default::default()
+                                                }),
                                                 app,
                                             );
-                                        }
-                                        let rendered_before = crate::node_view::RENDER_COUNT
-                                            .load(std::sync::atomic::Ordering::Relaxed);
-                                        let started = std::time::Instant::now();
-                                        draw_frame(window, app);
-                                        draw_ms = started.elapsed().as_secs_f64() * 1000.0;
-                                        rendered = crate::node_view::RENDER_COUNT
-                                            .load(std::sync::atomic::Ordering::Relaxed)
-                                            - rendered_before;
-                                        rendered_total += rendered;
-                                    }
+                                            a11y_active = window.is_a11y_active();
+                                            // Delta k goes out `k * interval_ms` after the
+                                            // first, whatever the frames in between cost, so
+                                            // a gesture's speed does not depend on how
+                                            // loaded the machine is.
+                                            let first_sent = std::time::Instant::now();
+                                            for step in 0..repeat {
+                                                if step > 0 && interval_ms > 0 {
+                                                    let due = first_sent
+                                                        + std::time::Duration::from_millis(
+                                                            interval_ms * step,
+                                                        );
+                                                    let now = std::time::Instant::now();
+                                                    if due > now {
+                                                        std::thread::sleep(due - now);
+                                                    }
+                                                }
+                                                if step > 0 {
+                                                    window.dispatch_event(
+                                                        gpui::PlatformInput::Scroll(
+                                                            gpui::ScrollEvent {
+                                                                position,
+                                                                delta: scroll_delta,
+                                                                modifiers,
+                                                                touch_phase,
+                                                                ..Default::default()
+                                                            },
+                                                        ),
+                                                        app,
+                                                    );
+                                                }
+                                                let rendered_before = crate::node_view::RENDER_COUNT
+                                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                                let started = std::time::Instant::now();
+                                                draw_frame(window, app);
+                                                draw_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                                rendered = crate::node_view::RENDER_COUNT
+                                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                                    - rendered_before;
+                                                rendered_total += rendered;
+                                            }
+                                        },
+                                    );
                                 })
                                 .map_err(|error| error.to_string()),
                             Some((false, cover_tag)) => {
@@ -1615,9 +1726,10 @@ async fn serve_commands(
                             Some("forward") => gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
                             _ => gpui::MouseButton::Left,
                         };
+                        let held_modifiers = input_state.held_modifiers;
                         let modifiers = merge_modifiers(
                             modifiers_from_value(&params.get("modifiers").cloned().unwrap_or(Value::Null)),
-                            input_state.held_modifiers,
+                            held_modifiers,
                         );
                         // A button pressed by this driver stays held until it is
                         // released, so a move in between is a drag, as with a mouse.
@@ -1659,7 +1771,15 @@ async fn serve_commands(
                         cx.update_window(window, move |_, window, app| {
                             let clear = window.draw(app);
                             clear.clear(app);
-                            window.dispatch_event(event, app);
+                            dispatch_pointer_with_modifiers(
+                                window,
+                                app,
+                                modifiers,
+                                held_modifiers,
+                                |window, app| {
+                                    window.dispatch_event(event, app);
+                                },
+                            );
                             json!({"dispatched":true})
                         })
                         .unwrap_or_else(|error| json!({"error":error.to_string()}))
@@ -3739,6 +3859,89 @@ mod tests {
                 ("topKeyUp".to_owned(), "Shift".to_owned(), false, false),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn pointer_commands_restore_held_modifiers_after_one_shot_override(cx: &mut TestAppContext) {
+        let (_store, window) = setup_focused_view(cx);
+        let held = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let one_shot = gpui::Modifiers {
+            control: true,
+            shift: true,
+            platform: true,
+            ..Default::default()
+        };
+        let position = gpui::point(px(10.0), px(10.0));
+
+        cx.update_window(window, |_, window, app| {
+            let mut active = gpui::Modifiers::default();
+            apply_modifiers(window, app, &mut active, held, false);
+            assert_eq!(window.modifiers(), held);
+
+            // Preflight MouseMove carrying held keeps held intact even if hit testing aborts.
+            window.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: held,
+                    ..Default::default()
+                }),
+                app,
+            );
+            assert_eq!(window.modifiers(), held);
+
+            // One-shot overrides on click, scroll, pinch, mouseDown, mouseUp, and mouseMove restore held.
+            for event in [
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    position,
+                    button: gpui::MouseButton::Left,
+                    modifiers: one_shot,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    position,
+                    button: gpui::MouseButton::Left,
+                    modifiers: one_shot,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: one_shot,
+                    ..Default::default()
+                }),
+                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                    position,
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(10.0))),
+                    modifiers: one_shot,
+                    touch_phase: gpui::TouchPhase::Moved,
+                    ..Default::default()
+                }),
+                gpui::PlatformInput::Pinch(gpui::PinchEvent {
+                    position,
+                    delta: 0.1,
+                    modifiers: one_shot,
+                    phase: gpui::TouchPhase::Moved,
+                }),
+            ] {
+                super::dispatch_pointer_with_modifiers(
+                    window,
+                    app,
+                    one_shot,
+                    held,
+                    |window, app| {
+                        window.dispatch_event(event, app);
+                    },
+                );
+                assert_eq!(window.modifiers(), held);
+            }
+        })
+        .unwrap();
     }
 
     #[gpui::test]
