@@ -226,6 +226,11 @@ impl FrameHook {
         self.state.gesture_active.get()
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_activity(&self) {
+        self.state.active_until_ms.set(0);
+    }
+
     fn now_ms(&self) -> u64 {
         self.state.epoch.elapsed().as_millis() as u64
     }

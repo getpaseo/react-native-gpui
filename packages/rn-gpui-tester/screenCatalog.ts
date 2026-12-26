@@ -180,6 +180,12 @@ export const screens = [
     fixture: 'ScrollIndicatorFixture',
   },
   {
+    id: 'scroll-drag-events',
+    title: 'Scroll drag begin and end events',
+    group: 'Views',
+    fixture: 'ScrollDragEventsFixture',
+  },
+  {
     id: 'surface-probe',
     title: 'A screen hosted by a ReactSurface',
     group: 'Views',

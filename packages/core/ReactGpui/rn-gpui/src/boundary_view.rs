@@ -1433,6 +1433,11 @@ fn finish_node_render(
                 };
                 let needs_update = needs_new || existing_config_key.as_ref() != Some(&config_key);
                 let indicator = if needs_new {
+                    if let Some(old) = existing_indicator {
+                        old.update(cx, |indicator, cx| {
+                            indicator.cancel_drag(window, cx);
+                        });
+                    }
                     let created = cx.new(|_| {
                         crate::scroll_indicator::ScrollIndicator::new(
                             handle_clone,
@@ -1451,18 +1456,23 @@ fn finish_node_render(
                 };
 
                 if needs_update {
-                    let host = tree.borrow().host.clone();
-                    let emit: crate::scroll_indicator::EmitEvent = Rc::new(move |event, _cx| {
-                        let offset = position_clone.get();
-                        let payload = serde_json::json!({
-                            "contentOffset": {"x": offset.x, "y": offset.y},
+                    let (host, frame_hook) = {
+                        let tree_ref = tree.borrow();
+                        (tree_ref.host.clone(), tree_ref.frame_hook.clone())
+                    };
+                    let emit: crate::scroll_indicator::EmitEvent =
+                        Rc::new(move |event, window, _cx| {
+                            let offset = position_clone.get();
+                            let payload = serde_json::json!({
+                                "contentOffset": {"x": offset.x, "y": offset.y},
+                            });
+                            host.dispatch_event(tag, event, &payload);
+                            if let Some(bar_tag) = bar_tag {
+                                let thumb = event.replacen("topScrollBar", "topScrollBarThumb", 1);
+                                host.dispatch_event(bar_tag, &thumb, &payload);
+                            }
+                            frame_hook.arm(window);
                         });
-                        host.dispatch_event(tag, event, &payload);
-                        if let Some(bar_tag) = bar_tag {
-                            let thumb = event.replacen("topScrollBar", "topScrollBarThumb", 1);
-                            host.dispatch_event(bar_tag, &thumb, &payload);
-                        }
-                    });
                     let (viewport_main, max_offset_main) = if horizontal {
                         (
                             frame.w * scale_x,
@@ -1474,8 +1484,8 @@ fn finish_node_render(
                             (content_height - frame.h).max(0.0) * scale_y,
                         )
                     };
-                    indicator.update(cx, |indicator, _| {
-                        indicator.configure(bar_spec, bar_scroller, emit);
+                    indicator.update(cx, |indicator, cx| {
+                        indicator.configure(bar_spec, bar_scroller, emit, window, cx);
                         indicator.set_extents(viewport_main, max_offset_main);
                     });
                     if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
@@ -1483,12 +1493,33 @@ fn finish_node_render(
                     }
                 }
                 element = element.child(indicator);
-            } else if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
-                let parts = node.parts_mut();
-                parts.indicator = None;
-                parts.indicator_config_key = None;
+            } else {
+                if let Some(indicator) = existing_indicator {
+                    indicator.update(cx, |indicator, cx| {
+                        indicator.cancel_drag(window, cx);
+                    });
+                }
+                if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
+                    let parts = node.parts_mut();
+                    parts.indicator = None;
+                    parts.indicator_config_key = None;
+                }
             }
         } else {
+            let existing_indicator = tree
+                .borrow_mut()
+                .nodes
+                .get_mut(&tag)
+                .and_then(|node| node.scroll_parts.as_mut())
+                .and_then(|parts| {
+                    parts.indicator_config_key = None;
+                    parts.indicator.take()
+                });
+            if let Some(indicator) = existing_indicator {
+                indicator.update(cx, |indicator, cx| {
+                    indicator.cancel_drag(window, cx);
+                });
+            }
             // Disabled ScrollView: plain clipped container.
             element = element.child(
                 div()

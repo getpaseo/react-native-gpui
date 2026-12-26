@@ -2088,13 +2088,14 @@ fn a_thumb_held_past_the_auto_hide_delay_can_still_be_dragged_and_released(
         crate::builtins::desktop_scroll_bar::COMPONENT,
         [0.0; 4],
         |op| {
-            op.extension_props_json = r#"{"autoHideDelay":0}"#.into();
+            op.extension_props_json = r#"{"visibility":"auto","autoHideDelay":0}"#.into();
         },
     ));
     let store = mount(cx, nodes);
     let mouse = point_at_the_bar(cx, &store, 10.0);
 
     drag_thumb(cx, &mouse, 10.0, 10.0);
+    mouse.drag_to(cx, 100.0, 20.0);
     pass(cx, &store, 200);
     let held_at = offset_y(cx, &store);
     mouse.drag_to(cx, 100.0, 40.0);
@@ -2289,4 +2290,295 @@ fn a_press_and_keys_inside_a_wheel_scroll_reach_the_input_and_leave_the_drag_to_
     assert_eq!(scroll_edges(cx, &store), vec![(2, "end")]);
     go_idle(cx, &store);
     assert_eq!(scroll_edges(cx, &store), Vec::new());
+}
+
+fn disarm_frame_hook(cx: &mut TestAppContext, store: &Entity<ViewStore>) {
+    let (hook, host) = store.read_with(cx, |store, _| {
+        (store.frame_hook.clone(), store.host.clone())
+    });
+    hook.expire_activity();
+    frame(cx, store);
+    let before = host.frames_run();
+    frame(cx, store);
+    assert_eq!(host.frames_run(), before, "frame hook must be disarmed");
+}
+
+fn update_scroll_view_props(cx: &mut TestAppContext, store: &Entity<ViewStore>, json: &str) {
+    let [mut update, _] = node(2, 1, 0, "ScrollView", [0.0, 0.0, 200.0, 100.0], |op| {
+        op.extension_props_json = json.to_string();
+        op.view.background_color = 0xff20_2020;
+        op.props_changed = true;
+    });
+    update.kind = MountKind::Update;
+    apply_ops(cx, store, vec![update]);
+    frame(cx, store);
+}
+
+#[gpui::test]
+fn releasing_a_held_thumb_after_frame_hook_disarms_rearms_it(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    drag_thumb(cx, &mouse, 10.0, 20.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+    disarm_frame_hook(cx, &store);
+
+    let host = store.read_with(cx, |store, _| store.host.clone());
+    let frames_before = host.frames_run();
+    mouse.release(cx, BAR_X, 30.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
+    frame(cx, &store);
+    assert!(
+        host.frames_run() > frames_before,
+        "releasing a held thumb must arm frame_hook so Fabric flushes topScrollEndDrag"
+    );
+}
+
+#[gpui::test]
+fn settling_a_wheel_drag_after_frame_hook_disarms_rearms_it(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    notch(cx, &store);
+    frame(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+    disarm_frame_hook(cx, &store);
+
+    let host = store.read_with(cx, |store, _| store.host.clone());
+    let frames_before = host.frames_run();
+    cx.executor()
+        .advance_clock(SCROLL_IDLE + Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
+    frame(cx, &store);
+    assert!(
+        host.frames_run() > frames_before,
+        "settling a wheel drag must arm frame_hook so Fabric flushes topScrollEndDrag"
+    );
+}
+
+#[gpui::test]
+fn pin_to_end_defers_during_wheel_and_thumb_drags(cx: &mut TestAppContext) {
+    let store = mount(cx, pinned_scroll_view(2000.0, Some(true)));
+    assert!((offset_y(cx, &store) - 1900.0).abs() < 0.5);
+
+    // Wheel scroll up opens a wheel drag and releases pinToEnd.
+    wheel(cx, &store, 20.0, 20.0, -40.0);
+    frame(cx, &store);
+    let wheel_at = offset_y(cx, &store);
+    assert!((wheel_at - 1860.0).abs() < 0.5);
+
+    // Re-arming pinToEnd while the wheel drag is open must defer until settle.
+    update_scroll_view(cx, &store, 2000.0, Some(false));
+    update_scroll_view(cx, &store, 2300.0, Some(true));
+    assert!(
+        (offset_y(cx, &store) - wheel_at).abs() < 0.5,
+        "pinToEnd must defer while a wheel drag is active, got {}",
+        offset_y(cx, &store)
+    );
+
+    // Once the wheel drag settles, the next growth follows the end again.
+    go_idle(cx, &store);
+    update_scroll_view(cx, &store, 2400.0, Some(true));
+    assert!(
+        (offset_y(cx, &store) - 2300.0).abs() < 0.5,
+        "pinToEnd must resume after the wheel drag settles, got {}",
+        offset_y(cx, &store)
+    );
+
+    // Drag the scrollbar thumb up from the bottom while pinned.
+    let mouse = point_at_the_bar(cx, &store, 90.0);
+    drag_thumb(cx, &mouse, 90.0, -20.0);
+    let thumb_at = offset_y(cx, &store);
+    assert!(thumb_at < 2300.0);
+
+    // Re-arming pinToEnd while the thumb is still held must defer until release.
+    update_scroll_view(cx, &store, 2400.0, Some(false));
+    update_scroll_view(cx, &store, 2600.0, Some(true));
+    assert!(
+        (offset_y(cx, &store) - thumb_at).abs() < 0.5,
+        "pinToEnd must defer while a scrollbar drag is active, got {}",
+        offset_y(cx, &store)
+    );
+
+    mouse.release(cx, BAR_X, 70.0);
+    update_scroll_view(cx, &store, 2700.0, Some(true));
+    assert!(
+        (offset_y(cx, &store) - 2600.0).abs() < 0.5,
+        "pinToEnd must resume after the scrollbar drag ends, got {}",
+        offset_y(cx, &store)
+    );
+}
+
+#[gpui::test]
+fn a_stray_wheel_tick_while_holding_a_thumb_does_not_end_the_thumb_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    drag_thumb(cx, &mouse, 10.0, 20.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+
+    notch(cx, &store);
+    pass(cx, &store, 500);
+    assert_eq!(
+        scroll_edges(cx, &store),
+        [],
+        "a stray wheel tick must not close a held scrollbar drag on idle"
+    );
+
+    mouse.release(cx, BAR_X, 30.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
+    go_idle(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), []);
+}
+
+#[gpui::test]
+fn a_thumb_drag_ends_when_the_indicator_is_hidden_mid_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    drag_thumb(cx, &mouse, 10.0, 20.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+    disarm_frame_hook(cx, &store);
+
+    let host = store.read_with(cx, |store, _| store.host.clone());
+    let frames_before = host.frames_run();
+    update_scroll_view_props(
+        cx,
+        &store,
+        r#"{"contentWidth":200,"contentHeight":2000,"scrollEventThrottle":16,"indicator":false}"#,
+    );
+    assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
+    assert!(host.frames_run() > frames_before);
+    mouse.release(cx, BAR_X, 30.0);
+    assert_eq!(scroll_edges(cx, &store), []);
+}
+
+#[gpui::test]
+fn a_thumb_drag_ends_when_scroll_enabled_turns_false_mid_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    drag_thumb(cx, &mouse, 10.0, 20.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+    disarm_frame_hook(cx, &store);
+
+    let host = store.read_with(cx, |store, _| store.host.clone());
+    let frames_before = host.frames_run();
+    update_scroll_view_props(
+        cx,
+        &store,
+        r#"{"contentWidth":200,"contentHeight":2000,"scrollEventThrottle":16,"enabled":false}"#,
+    );
+    assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
+    assert!(host.frames_run() > frames_before);
+    mouse.release(cx, BAR_X, 30.0);
+    assert_eq!(scroll_edges(cx, &store), []);
+}
+
+#[gpui::test]
+fn a_thumb_drag_ends_when_horizontal_flips_mid_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    drag_thumb(cx, &mouse, 10.0, 20.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+    disarm_frame_hook(cx, &store);
+
+    let host = store.read_with(cx, |store, _| store.host.clone());
+    let frames_before = host.frames_run();
+    update_scroll_view_props(
+        cx,
+        &store,
+        r#"{"contentWidth":2000,"contentHeight":100,"scrollEventThrottle":16,"horizontal":true}"#,
+    );
+    assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
+    assert!(host.frames_run() > frames_before);
+    mouse.release(cx, BAR_X, 30.0);
+    assert_eq!(scroll_edges(cx, &store), []);
+}
+
+#[gpui::test]
+fn a_thumb_drag_ends_when_scrollbar_interactivity_turns_false_mid_drag(cx: &mut TestAppContext) {
+    let mut nodes = scroll_view(16.0, |_| Vec::new());
+    nodes.push(node(
+        3,
+        2,
+        40,
+        crate::builtins::desktop_scroll_bar::COMPONENT,
+        [0.0; 4],
+        |op| {
+            op.extension_props_json = r#"{"visibility":"always","interactive":true}"#.into();
+        },
+    ));
+    let store = mount(cx, nodes);
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    drag_thumb(cx, &mouse, 10.0, 20.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+    disarm_frame_hook(cx, &store);
+
+    let host = store.read_with(cx, |store, _| store.host.clone());
+    let frames_before = host.frames_run();
+    let [mut update_bar, _] = node(
+        3,
+        2,
+        40,
+        crate::builtins::desktop_scroll_bar::COMPONENT,
+        [0.0; 4],
+        |op| {
+            op.extension_props_json = r#"{"visibility":"always","interactive":false}"#.into();
+            op.props_changed = true;
+        },
+    );
+    update_bar.kind = MountKind::Update;
+    apply_ops(cx, &store, vec![update_bar]);
+    frame(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
+    assert!(host.frames_run() > frames_before);
+    mouse.release(cx, BAR_X, 30.0);
+    assert_eq!(scroll_edges(cx, &store), []);
+}
+
+#[gpui::test]
+fn losing_overflow_mid_thumb_drag_does_not_reveal_the_indicator(cx: &mut TestAppContext) {
+    let mut nodes = scroll_view(16.0, |_| Vec::new());
+    nodes.push(node(
+        3,
+        2,
+        40,
+        crate::builtins::desktop_scroll_bar::COMPONENT,
+        [0.0; 4],
+        |op| {
+            op.extension_props_json = r#"{"visibility":"hover","autoHideDelay":500}"#.into();
+        },
+    ));
+    let store = mount(cx, nodes);
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    drag_thumb(cx, &mouse, 10.0, 10.0);
+    mouse.drag_to(cx, 100.0, 20.0);
+    // Let visible_until from drag_to expire while the thumb is held off the strip.
+    std::thread::sleep(Duration::from_millis(550));
+    frame(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+
+    // Shrink content so the thumb disappears mid-drag.
+    update_scroll_view(cx, &store, 50.0, None);
+    assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
+
+    // Restoring overflow without user input must not show a freshly revealed thumb.
+    update_scroll_view(cx, &store, 2000.0, None);
+    let shown = store.read_with(cx, |store, cx| {
+        store
+            .tree
+            .borrow()
+            .nodes
+            .get(&2)
+            .is_some_and(|node| node.scroll_indicator_shown(cx))
+    });
+    assert!(
+        !shown,
+        "ending a drag from ScrollIndicator::render must not call reveal()"
+    );
 }
