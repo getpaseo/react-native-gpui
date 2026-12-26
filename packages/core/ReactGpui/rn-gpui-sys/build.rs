@@ -628,7 +628,7 @@ fn main() {
     // produced, so the system libraries are named here.
     if msvc_target() {
         for library in [
-            "crypt32", "advapi32", "userenv", "ws2_32", "bcrypt", "dbghelp",
+            "crypt32", "advapi32", "userenv", "ws2_32", "bcrypt", "dbghelp", "iphlpapi",
         ] {
             println!("cargo:rustc-link-lib={library}");
         }

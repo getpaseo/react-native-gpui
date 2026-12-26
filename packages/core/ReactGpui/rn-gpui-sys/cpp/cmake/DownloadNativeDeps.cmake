@@ -142,9 +142,9 @@ rn_gpui_download_extract(glog "glog-0.3.5.tar.gz"
 rn_gpui_download_extract(nlohmann_json "json-3.11.2.tar.gz"
   "https://github.com/nlohmann/json/archive/v3.11.2.tar.gz"
   "d69f9deb6a75e2580465c6c4c5111b89c4dc2fa94e3a85fcd2ffcd9a143d9273" RN_GPUI_NLOHMANN_JSON_ARCHIVE_DIR)
-rn_gpui_download_extract(curl "curl-8.11.1.tar.gz"
-  "https://curl.se/download/curl-8.11.1.tar.gz"
-  "a889ac9dbba3644271bd9d1302b5c22a088893719b72be3487bc3d401e5c4e80" RN_GPUI_CURL_ARCHIVE_DIR)
+rn_gpui_download_extract(curl "curl-8.24.0.tar.gz"
+  "https://curl.se/download/curl-8.24.0.tar.gz"
+  "879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4" RN_GPUI_CURL_ARCHIVE_DIR)
 # OpenSSL is only needed to build it, so its archive is fetched by
 # rn_gpui_build_openssl below and only when no built copy is cached.
 set(RN_GPUI_OPENSSL_ARCHIVE_NAME "openssl-3.3.2.tar.gz")
@@ -307,7 +307,7 @@ list(PREPEND CMAKE_PREFIX_PATH "${RN_GPUI_OPENSSL_INSTALL}")
 set(OPENSSL_ROOT_DIR "${RN_GPUI_OPENSSL_INSTALL}" CACHE PATH "GPUI build-cache OpenSSL" FORCE)
 set(OPENSSL_USE_STATIC_LIBS TRUE)
 
-file(GLOB _curl_roots LIST_DIRECTORIES TRUE "${RN_GPUI_CURL_ARCHIVE_DIR}/curl-8.11.1*")
+file(GLOB _curl_roots LIST_DIRECTORIES TRUE "${RN_GPUI_CURL_ARCHIVE_DIR}/curl-8.24.0*")
 list(GET _curl_roots 0 RN_GPUI_CURL_SOURCE_DIR)
 
 file(MAKE_DIRECTORY "${RN_GPUI_NATIVE_DEPS_PREPARED}")

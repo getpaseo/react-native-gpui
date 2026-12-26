@@ -142,3 +142,133 @@ impl HttpClient for RnHttpClient {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+
+    use futures::io::AsyncReadExt;
+
+    use super::*;
+
+    const COOKIES: [&str; 3] = ["first=alpha", "second=bravo", "third=charlie"];
+
+    /// Sets three cookies on every response and echoes back the `Cookie` header
+    /// the request carried.
+    fn answer_with_cookies(mut stream: TcpStream) {
+        let mut request = BufReader::new(&stream);
+        let mut cookie = String::new();
+        let mut line = String::new();
+        while request.read_line(&mut line).expect("read the request") > 2 {
+            if let Some(value) = line.strip_prefix("Cookie: ") {
+                cookie = value.trim_end().to_string();
+            }
+            line.clear();
+        }
+
+        let set_cookies: String = COOKIES
+            .iter()
+            .map(|cookie| format!("Set-Cookie: {cookie}; Path=/\r\n"))
+            .collect();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\n{set_cookies}Content-Length: {}\r\nConnection: close\r\n\r\n{cookie}",
+            cookie.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write the response");
+    }
+
+    /// Stops accepting and joins its threads when dropped.
+    struct CookieServer {
+        address: SocketAddr,
+        stopping: Arc<AtomicBool>,
+        acceptor: Option<JoinHandle<()>>,
+    }
+
+    impl CookieServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+            let address = listener.local_addr().expect("local address");
+            let stopping = Arc::new(AtomicBool::new(false));
+            let stop = stopping.clone();
+            let acceptor = std::thread::spawn(move || {
+                std::thread::scope(|scope| {
+                    for stream in listener.incoming() {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let stream = stream.expect("accept a connection");
+                        scope.spawn(move || answer_with_cookies(stream));
+                    }
+                });
+            });
+            Self {
+                address,
+                stopping,
+                acceptor: Some(acceptor),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}/", self.address)
+        }
+    }
+
+    impl Drop for CookieServer {
+        fn drop(&mut self) {
+            self.stopping.store(true, Ordering::SeqCst);
+            // Wakes the acceptor, which is blocked waiting for a connection.
+            let _ = TcpStream::connect(self.address);
+            // A panic in the server has already failed the request it was answering.
+            let _ = self.acceptor.take().map(JoinHandle::join);
+        }
+    }
+
+    fn get(client: &RnHttpClient, url: &str) -> String {
+        futures::executor::block_on(async {
+            let request = http::Request::get(url)
+                .body(AsyncBody::empty())
+                .expect("build the request");
+            let response = client.send(request).await.expect("send the request");
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = String::new();
+            response
+                .into_body()
+                .read_to_string(&mut body)
+                .await
+                .expect("read the response");
+            body
+        })
+    }
+
+    #[test]
+    fn concurrent_requests_share_the_cookie_jar() {
+        install();
+        // The default follows `http_proxy`, which would take the requests away
+        // from the local server.
+        let error = rn_gpui_sys::ffi::rn_gpui_network_configure("direct", "", "", "");
+        assert_eq!(error, "");
+        let server = CookieServer::start();
+        let url = server.url();
+        let client = RnHttpClient::new();
+        get(&client, &url);
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        let sent = get(&client, &url);
+                        let mut cookies: Vec<&str> = sent.split("; ").collect();
+                        cookies.sort_unstable();
+                        assert_eq!(cookies, COOKIES);
+                    }
+                });
+            }
+        });
+    }
+}

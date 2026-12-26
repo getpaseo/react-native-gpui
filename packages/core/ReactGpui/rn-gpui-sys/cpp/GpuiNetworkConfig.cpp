@@ -51,6 +51,7 @@ struct Config {
 
 std::mutex configMutex;
 Config config;
+std::string caFile;
 
 std::string lower(std::string value) {
   std::transform(
@@ -517,6 +518,11 @@ rust::String rn_gpui_network_configure(
   return "";
 }
 
+void rn_gpui_network_set_ca_file(rust::Str path) {
+  std::lock_guard<std::mutex> lock(configMutex);
+  caFile = std::string(path);
+}
+
 rust::String rn_gpui_network_proxy_for(rust::Str url) {
   const auto proxy = resolveProxy(std::string(url));
   return proxy ? *proxy : "DIRECT";
@@ -524,9 +530,14 @@ rust::String rn_gpui_network_proxy_for(rust::Str url) {
 
 void applyNetworkConfig(CURL* handle, const std::string& url) {
   Config snapshot;
+  std::string trusted;
   {
     std::lock_guard<std::mutex> lock(configMutex);
     snapshot = config;
+    trusted = caFile;
+  }
+  if (!trusted.empty()) {
+    curl_easy_setopt(handle, CURLOPT_CAINFO, trusted.c_str());
   }
   const auto proxy = resolveProxy(url);
   if (proxy) {
@@ -550,6 +561,9 @@ bool fallBackResolver(CURL* handle, size_t& attempt) {
     return false;
   }
   attempt += 1;
+  // libcurl caches a "no such name" answer on the handle, and would give it
+  // again instead of asking the next resolver.
+  curl_easy_setopt(handle, CURLOPT_DNS_CACHE_TIMEOUT, 0L);
   if (attempt < servers.size()) {
     curl_easy_setopt(handle, CURLOPT_DOH_URL, servers[attempt].c_str());
   } else {
