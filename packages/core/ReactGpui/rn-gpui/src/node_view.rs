@@ -2872,7 +2872,7 @@ impl RNNode {
     pub(crate) fn is_end_pin_active(&self) -> bool {
         self.scroll.as_ref().is_some_and(|s| s.pin_to_end)
             && self.scroll_parts.as_ref().is_some_and(|parts| {
-                parts.pin_to_end_active.get() && !parts.gesture.borrow().dragging
+                parts.pin_to_end_active.get() && !parts.gesture.borrow().is_dragging()
             })
     }
 
@@ -2898,7 +2898,7 @@ impl RNNode {
         self.scroll_parts
             .as_ref()
             .and_then(|parts| parts.indicator.as_ref())
-            .is_some_and(|indicator| indicator.read(cx).shown())
+            .is_some_and(|indicator| indicator.read(cx).shown(cx))
     }
 
     pub(crate) fn scroll_strategy_name(&self) -> Option<&'static str> {
@@ -3777,9 +3777,16 @@ impl ScrollParts {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragKind {
+    Phased,
+    Wheel,
+    ScrollBar,
+}
+
 #[derive(Default)]
 pub(crate) struct ScrollGesture {
-    dragging: bool,
+    drag: Option<DragKind>,
     after_drag: bool,
     momentum: bool,
     wheel: bool,
@@ -3793,6 +3800,12 @@ pub(crate) struct ScrollGesture {
     drag_start: Option<f32>,
     samples: Vec<(std::time::Instant, f32)>,
     axis_lock: AxisLock,
+}
+
+impl ScrollGesture {
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
 }
 
 /// Minimum accumulated travel in pixels before a diagonal or phased trackpad
@@ -4101,16 +4114,14 @@ impl DirectScroller {
         Some(payload)
     }
 
-    fn emit(&self, event: &str, cx: &App) {
+    fn emit(&self, event: &str, window: &mut Window, cx: &App) {
         let Some(payload) = self.payload() else {
             return;
         };
         if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-            store
-                .0
-                .read(cx)
-                .host
-                .dispatch_event(self.tag, event, &payload);
+            let store = store.0.read(cx);
+            store.host.dispatch_event(self.tag, event, &payload);
+            store.frame_hook.arm(window);
         }
     }
 
@@ -4153,7 +4164,7 @@ impl DirectScroller {
             if !matches!(event.delta, gpui::ScrollDelta::Pixels(_)) {
                 gesture.samples.clear();
             }
-            let closing_drag = gesture.dragging
+            let closing_drag = gesture.drag == Some(DragKind::Phased)
                 && matches!(
                     event.touch_phase,
                     gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled
@@ -4163,7 +4174,7 @@ impl DirectScroller {
         };
         if !axis_allowed {
             if closing_drag {
-                self.on_wheel(event, window, cx);
+                self.on_wheel(event, false, window, cx);
             }
             return;
         }
@@ -4186,7 +4197,7 @@ impl DirectScroller {
         let moved = (next.x - old.x).abs() >= 0.01 || (next.y - old.y).abs() >= 0.01;
         let is_gesture_active = {
             let g = self.gesture.borrow();
-            g.dragging || g.after_drag || g.momentum
+            g.drag == Some(DragKind::Phased) || g.after_drag || g.momentum
         };
 
         if moved {
@@ -4196,23 +4207,24 @@ impl DirectScroller {
                 px(-next.x * self.scale.0),
                 px(-next.y * self.scale.1),
             ));
-            self.on_wheel(event, window, cx);
+            self.on_wheel(event, true, window, cx);
             self.sample_flick(event, now, true);
             self.sync_direct(next, window, cx);
             cx.stop_propagation();
         } else {
             if event.touch_phase != gpui::TouchPhase::Moved || is_gesture_active {
-                self.on_wheel(event, window, cx);
+                self.on_wheel(event, false, window, cx);
             }
             self.sample_flick(event, now, false);
-            if self.gesture.borrow().dragging {
+            if self.gesture.borrow().drag == Some(DragKind::Phased) {
                 cx.stop_propagation();
             }
         }
     }
 
     /// Applies an offset chosen by `ScrollIndicator` thumb drag or track page.
-    pub(crate) fn apply_handle_offset(
+    /// Opens a scrollbar drag, which the indicator closes with `end_scrollbar_drag`.
+    pub(crate) fn scroll_by_scrollbar(
         &self,
         offset: Point<Pixels>,
         window: &mut Window,
@@ -4235,7 +4247,63 @@ impl DirectScroller {
             px(-next.x * self.scale.0),
             px(-next.y * self.scale.1),
         ));
+        self.take_over_by_scroll_bar(window, cx);
         self.sync_direct(next, window, cx);
+    }
+
+    /// Stops the motion in progress, and the idle wait of a wheel that would
+    /// end the drag while the thumb is held.
+    fn take_over_by_scroll_bar(&self, window: &mut Window, cx: &App) {
+        let (momentum, emit_begin) = {
+            let mut gesture = self.gesture.borrow_mut();
+            gesture.turn += 1;
+            gesture.generation += 1;
+            if gesture.drag == Some(DragKind::Phased) {
+                return;
+            }
+            gesture.after_drag = false;
+            gesture.wheel = false;
+            let momentum = std::mem::take(&mut gesture.momentum);
+            let prev = gesture.drag.replace(DragKind::ScrollBar);
+            (momentum, prev.is_none())
+        };
+        if momentum {
+            self.emit("topMomentumScrollEnd", window, cx);
+        }
+        if emit_begin {
+            self.emit("topScrollBeginDrag", window, cx);
+        }
+    }
+
+    fn begin_wheel_drag(&self, window: &mut Window, cx: &App) {
+        let mut gesture = self.gesture.borrow_mut();
+        if gesture.drag.is_none() {
+            gesture.drag = Some(DragKind::Wheel);
+            drop(gesture);
+            self.emit("topScrollBeginDrag", window, cx);
+        }
+    }
+
+    fn end_wheel_drag(&self, window: &mut Window, cx: &App) {
+        let mut gesture = self.gesture.borrow_mut();
+        if gesture.drag == Some(DragKind::Wheel) {
+            gesture.drag = None;
+            drop(gesture);
+            self.emit("topScrollEndDrag", window, cx);
+        }
+    }
+
+    pub(crate) fn end_scrollbar_drag(&self, window: &mut Window, cx: &App) {
+        let mut gesture = self.gesture.borrow_mut();
+        if gesture.drag == Some(DragKind::ScrollBar) {
+            gesture.drag = None;
+            gesture.wheel = false;
+            gesture.samples.clear();
+            gesture.turn += 1;
+            gesture.generation += 1;
+            drop(gesture);
+            self.emit("topScrollEndDrag", window, cx);
+        }
     }
 
     fn sample_flick(&self, event: &gpui::ScrollEvent, at: std::time::Instant, moved: bool) {
@@ -4250,51 +4318,75 @@ impl DirectScroller {
         }
     }
 
-    fn end_momentum(&self, gesture: &mut ScrollGesture, cx: &App) {
+    fn end_momentum(&self, gesture: &mut ScrollGesture, window: &mut Window, cx: &App) {
         if std::mem::take(&mut gesture.momentum) {
-            self.emit("topMomentumScrollEnd", cx);
+            self.emit("topMomentumScrollEnd", window, cx);
         }
     }
 
-    fn on_wheel(self: &Rc<Self>, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut App) {
-        let (turn, generation) = {
+    fn on_wheel(
+        self: &Rc<Self>,
+        event: &gpui::ScrollEvent,
+        moved: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if event.touch_phase == gpui::TouchPhase::Started {
+            let ended_previous = {
+                let mut gesture = self.gesture.borrow_mut();
+                if matches!(gesture.drag, Some(DragKind::Wheel | DragKind::ScrollBar)) {
+                    gesture.drag = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if ended_previous {
+                self.emit("topScrollEndDrag", window, cx);
+            }
+        }
+        let (turn, generation, phaseless) = {
             let mut gesture = self.gesture.borrow_mut();
             gesture.turn += 1;
             gesture.generation += 1;
             // Input stops a flick. The system's momentum, which follows a drag,
             // arrives as input and goes on until the next gesture starts.
             if !gesture.after_drag || event.touch_phase == gpui::TouchPhase::Started {
-                self.end_momentum(&mut gesture, cx);
+                self.end_momentum(&mut gesture, window, cx);
             }
             match event.touch_phase {
                 gpui::TouchPhase::Started => {
-                    gesture.dragging = true;
+                    gesture.drag = Some(DragKind::Phased);
                     gesture.after_drag = false;
                     gesture.wheel = false;
                     gesture.drag_start = Some(self.main_offset());
-                    self.emit("topScrollBeginDrag", cx);
+                    self.emit("topScrollBeginDrag", window, cx);
                 }
                 gpui::TouchPhase::Moved => {
-                    if gesture.dragging {
+                    if gesture.drag == Some(DragKind::Phased) {
                     } else if gesture.after_drag {
                         if !gesture.momentum {
                             gesture.momentum = true;
-                            self.emit("topMomentumScrollBegin", cx);
+                            self.emit("topMomentumScrollBegin", window, cx);
                         }
                     } else {
                         gesture.wheel = true;
                     }
                 }
                 _ => {
-                    if gesture.dragging {
-                        gesture.dragging = false;
+                    if gesture.drag == Some(DragKind::Phased) {
+                        gesture.drag = None;
                         gesture.after_drag = true;
-                        self.emit("topScrollEndDrag", cx);
+                        self.emit("topScrollEndDrag", window, cx);
                     }
                 }
             }
-            (gesture.turn, gesture.generation)
+            let phaseless = gesture.wheel && !gesture.axis_lock.saw_started;
+            (gesture.turn, gesture.generation, phaseless)
         };
+        if moved && phaseless {
+            self.begin_wheel_drag(window, cx);
+        }
         let handle = window.window_handle();
         #[cfg(not(target_os = "macos"))]
         {
@@ -4324,7 +4416,10 @@ impl DirectScroller {
         }
         let (speed, turn) = {
             let mut gesture = self.gesture.borrow_mut();
-            if gesture.generation != generation || gesture.dragging || !gesture.wheel {
+            if gesture.generation != generation
+                || matches!(gesture.drag, Some(DragKind::Phased | DragKind::ScrollBar))
+                || !gesture.wheel
+            {
                 return;
             }
             let samples = std::mem::take(&mut gesture.samples);
@@ -4335,7 +4430,8 @@ impl DirectScroller {
             gesture.momentum = true;
             (speed, gesture.turn)
         };
-        self.emit("topMomentumScrollBegin", cx);
+        self.end_wheel_drag(window, cx);
+        self.emit("topMomentumScrollBegin", window, cx);
         let handle = window.window_handle();
         let scroller = self.clone();
         let mut stepped_at = cx.background_executor().now();
@@ -4410,20 +4506,20 @@ impl DirectScroller {
     fn settle(self: &Rc<Self>, turn: u64, generation: u64, window: &mut Window, cx: &mut App) {
         let drag_start = {
             let mut gesture = self.gesture.borrow_mut();
-            if gesture.turn != turn || gesture.dragging {
+            if gesture.turn != turn
+                || matches!(gesture.drag, Some(DragKind::Phased | DragKind::ScrollBar))
+            {
                 return;
             }
             if gesture.momentum {
-                self.end_momentum(&mut gesture, cx);
-                if let Some(store) = cx.try_global::<crate::store::StoreGlobal>() {
-                    store.0.read(cx).frame_hook.arm(window);
-                }
+                self.end_momentum(&mut gesture, window, cx);
             }
             gesture.after_drag = false;
             gesture.wheel = false;
             gesture.axis_lock = AxisLock::default();
             gesture.drag_start.take()
         };
+        self.end_wheel_drag(window, cx);
         if self.gesture.borrow().generation != generation {
             return;
         }

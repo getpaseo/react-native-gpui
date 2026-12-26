@@ -2190,7 +2190,10 @@ fn cancel_as_zero_move_on_nested_horizontal_does_not_wedge_outer_scroll(cx: &mut
     let outer = cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx));
     assert_eq!(
         drag_events(cx, &store),
-        vec![(4, "topScrollBeginDrag".into())]
+        vec![
+            (4, "topScrollBeginDrag".into()),
+            (2, "topScrollBeginDrag".into())
+        ]
     );
     assert!(
         (outer.y - 30.0).abs() < 0.1,
@@ -2255,7 +2258,10 @@ fn nested_horizontal_disabled_mid_drag_does_not_wedge_outer_scroll(cx: &mut Test
     let outer = cx.read_entity(&store, |s, cx| s.node_scroll_offset(2, cx));
     assert_eq!(
         drag_events(cx, &store),
-        vec![(4, "topScrollBeginDrag".into())]
+        vec![
+            (4, "topScrollBeginDrag".into()),
+            (2, "topScrollBeginDrag".into())
+        ]
     );
     assert!(
         (outer.y - 30.0).abs() < 0.1,

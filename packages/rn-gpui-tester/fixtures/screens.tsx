@@ -275,6 +275,11 @@ export const renderScreen: Record<
       require('./components/ScrollIndicatorFixture').default,
       props,
     ),
+  'scroll-drag-events': props =>
+    React.createElement(
+      require('./components/ScrollDragEventsFixture').default,
+      props,
+    ),
   'surface-probe': props =>
     React.createElement(
       require('./components/SurfaceProbeFixture').default,

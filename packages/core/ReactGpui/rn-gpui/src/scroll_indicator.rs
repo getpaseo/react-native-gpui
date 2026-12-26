@@ -2,20 +2,19 @@
 //! offset while rendering, and gpui-fast rebuilds whatever view did that on
 //! every scroll.
 
+use crate::node_view::DirectScroller;
 use gpui::{
-    canvas, div, prelude::*, px, App, Context, DragMoveEvent, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, ScrollHandle, Task, Window,
+    canvas, div, prelude::*, px, App, Context, DispatchPhase, DragMoveEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Task, WeakEntity,
+    Window,
 };
 use serde_json::Value;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// Moves the scroll view to an offset, in the handle's own units, and reports it.
-pub(crate) type ApplyOffset = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
-
 /// Sends a scrollbar event to React with the scroll view's current offset.
-pub(crate) type EmitEvent = Rc<dyn Fn(&str, &App)>;
+pub(crate) type EmitEvent = Rc<dyn Fn(&str, &mut Window, &App)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
@@ -126,6 +125,50 @@ impl Render for DragGhost {
     }
 }
 
+/// The scrollbar currently being dragged, if any. One pointer, so one at a time.
+#[derive(Default)]
+struct ActiveDrag(Option<WeakEntity<ScrollIndicator>>);
+
+impl gpui::Global for ActiveDrag {}
+
+fn take_active_drag(cx: &mut App) -> Option<WeakEntity<ScrollIndicator>> {
+    cx.try_global::<ActiveDrag>()?;
+    cx.global_mut::<ActiveDrag>().0.take()
+}
+
+/// Cancels the active scrollbar thumb drag, if any (for example when the
+/// window loses focus or a release outside the window was missed).
+pub(crate) fn cancel_active_drag(window: &mut Window, cx: &mut App) {
+    let Some(indicator) = take_active_drag(cx) else {
+        return;
+    };
+    let _ = indicator.update(cx, |indicator, cx| {
+        indicator.release(window, cx);
+    });
+    cx.stop_active_drag(window);
+}
+
+/// Ends an active scrollbar thumb drag on left-button release anywhere in the
+/// window, including when the scroll view was hidden or culled mid-drag, or
+/// when a move arrives after an unseen release outside the window.
+pub(crate) fn follow_drag(window: &mut Window) {
+    window.on_mouse_event(|event: &MouseUpEvent, phase, window, cx| {
+        if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+            return;
+        }
+        if let Some(indicator) = take_active_drag(cx) {
+            let _ = indicator.update(cx, |indicator, cx| {
+                indicator.release(window, cx);
+            });
+        }
+    });
+    window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
+        if phase == DispatchPhase::Capture && event.pressed_button != Some(MouseButton::Left) {
+            cancel_active_drag(window, cx);
+        }
+    });
+}
+
 /// Where the pointer and the content were when the thumb was pressed.
 #[derive(Clone, Copy)]
 struct DragStart {
@@ -143,7 +186,7 @@ pub(crate) struct ScrollIndicator {
     visible_until: Option<Instant>,
     hovered: bool,
     drag: Option<DragStart>,
-    apply: Option<ApplyOffset>,
+    scroller: Option<Rc<DirectScroller>>,
     emit: Option<EmitEvent>,
     /// The overlay's window position, recorded while painting.
     origin: Rc<Cell<Point<Pixels>>>,
@@ -173,7 +216,7 @@ impl ScrollIndicator {
             visible_until: None,
             hovered: false,
             drag: None,
-            apply: None,
+            scroller: None,
             emit: None,
             origin: Rc::default(),
             hide_task: Task::ready(()),
@@ -181,10 +224,20 @@ impl ScrollIndicator {
         }
     }
 
-    pub(crate) fn configure(&mut self, spec: ScrollbarSpec, apply: ApplyOffset, emit: EmitEvent) {
+    pub(crate) fn configure(
+        &mut self,
+        spec: ScrollbarSpec,
+        scroller: Rc<DirectScroller>,
+        emit: EmitEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.spec = spec;
-        self.apply = Some(apply);
+        self.scroller = Some(scroller);
         self.emit = Some(emit);
+        if !self.spec.interactive {
+            self.cancel_drag(window, cx);
+        }
     }
 
     pub(crate) fn set_extents(&mut self, viewport: f32, max_offset: f32) {
@@ -196,7 +249,7 @@ impl ScrollIndicator {
     }
 
     /// Whether the thumb is shown right now.
-    pub(crate) fn shown(&self) -> bool {
+    pub(crate) fn shown(&self, cx: &App) -> bool {
         let (viewport, max_offset) = self.main_extents();
         if thumb(&self.spec(), viewport, max_offset, self.main_offset()).is_none() {
             return false;
@@ -205,9 +258,10 @@ impl ScrollIndicator {
             Visibility::Always => true,
             Visibility::Auto | Visibility::Hover => {
                 self.hovered
+                    || self.drag.is_some()
                     || self
                         .visible_until
-                        .is_some_and(|until| Instant::now() < until)
+                        .is_some_and(|until| cx.background_executor().now() < until)
             }
         }
     }
@@ -221,7 +275,7 @@ impl ScrollIndicator {
     /// Shows the thumb, and hides it again once nothing has touched it.
     fn reveal(&mut self, cx: &mut Context<Self>) {
         let delay = self.spec.auto_hide;
-        self.visible_until = Some(Instant::now() + delay);
+        self.visible_until = Some(cx.background_executor().now() + delay);
         self.hide_task = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(delay + Duration::from_millis(30))
@@ -256,18 +310,38 @@ impl ScrollIndicator {
         }
     }
 
-    fn emit(&self, event: &str, cx: &App) {
+    fn emit(&self, event: &str, window: &mut Window, cx: &App) {
         if let Some(emit) = &self.emit {
-            emit(event, cx);
+            emit(event, window, cx);
         }
     }
 
-    fn press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn clear_active_drag(cx: &mut Context<Self>) {
+        let me = cx.entity_id();
+        let matches = cx
+            .try_global::<ActiveDrag>()
+            .and_then(|active| active.0.as_ref())
+            .is_some_and(|weak| weak.entity_id() == me);
+        if matches {
+            cx.global_mut::<ActiveDrag>().0 = None;
+        }
+    }
+
+    fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_drag(window, cx);
+        if let Some(previous) = take_active_drag(cx) {
+            if previous.entity_id() != cx.entity_id() {
+                let _ = previous.update(cx, |indicator, cx| {
+                    indicator.cancel_drag(window, cx);
+                });
+            }
+        }
         self.drag = Some(DragStart {
             pointer: self.axis(event.position),
             offset: self.main_offset(),
             moved: false,
         });
+        cx.set_global(ActiveDrag(Some(cx.weak_entity())));
         cx.stop_propagation();
     }
 
@@ -295,7 +369,7 @@ impl ScrollIndicator {
         if !start.moved {
             start.moved = true;
             self.drag = Some(start);
-            self.emit("topScrollBarDragStart", cx);
+            self.emit("topScrollBarDragStart", window, cx);
         }
         let delta = self.axis(event.event.position) - start.pointer;
         self.scroll_to(
@@ -303,7 +377,7 @@ impl ScrollIndicator {
             window,
             cx,
         );
-        self.emit("topScrollBarDrag", cx);
+        self.emit("topScrollBarDrag", window, cx);
         self.reveal(cx);
         cx.notify();
     }
@@ -318,9 +392,15 @@ impl ScrollIndicator {
         } else {
             Point::new(current.x, px(-next))
         };
-        match &self.apply {
-            Some(apply) => apply(offset, window, cx),
+        match &self.scroller {
+            Some(scroller) => scroller.scroll_by_scrollbar(offset, window, cx),
             None => self.handle.set_offset(offset),
+        }
+    }
+
+    fn end_scroll(&self, window: &mut Window, cx: &App) {
+        if let Some(scroller) = &self.scroller {
+            scroller.end_scrollbar_drag(window, cx);
         }
     }
 
@@ -343,15 +423,27 @@ impl ScrollIndicator {
         };
         cx.stop_propagation();
         self.scroll_to(next, window, cx);
+        self.end_scroll(window, cx);
         self.reveal(cx);
         cx.notify();
     }
 
-    fn release(&mut self, cx: &mut Context<Self>) {
-        if let Some(start) = self.drag.take() {
-            if start.moved {
-                self.emit("topScrollBarDragEnd", cx);
-            }
+    /// Ends an open thumb drag without revealing or notifying — safe during
+    /// render or when the indicator is hidden, disabled, or replaced.
+    pub(crate) fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        Self::clear_active_drag(cx);
+        let Some(start) = self.drag.take() else {
+            return false;
+        };
+        if start.moved {
+            self.end_scroll(window, cx);
+            self.emit("topScrollBarDragEnd", window, cx);
+        }
+        true
+    }
+
+    fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_drag(window, cx) {
             self.reveal(cx);
             cx.notify();
         }
@@ -374,9 +466,9 @@ fn thumb(spec: &ScrollbarSpec, viewport: f32, max_offset: f32, offset: f32) -> O
 }
 
 impl Render for ScrollIndicator {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let offset = self.handle.offset();
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         if offset != self.last_offset {
             self.last_offset = offset;
             if self.programmatic.replace(false) {
@@ -396,12 +488,14 @@ impl Render for ScrollIndicator {
         let (viewport, max_offset) = self.main_extents();
         let spec = self.spec();
         let Some((start, length)) = thumb(&spec, viewport, max_offset, self.main_offset()) else {
+            // Overflow disappeared: end the drag immediately rather than waiting for release.
+            self.cancel_drag(window, cx);
             return overlay;
         };
         let recent = self.visible_until.is_some_and(|until| now < until);
         let shown = match spec.visibility {
             Visibility::Always => true,
-            Visibility::Auto | Visibility::Hover => self.hovered || recent,
+            Visibility::Auto | Visibility::Hover => self.hovered || self.drag.is_some() || recent,
         };
         let overlay = if spec.interactive {
             let strip = div()
@@ -468,17 +562,9 @@ impl Render for ScrollIndicator {
             .when(spec.interactive, |bar| {
                 bar.on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                        this.press(event, cx);
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        this.press(event, window, cx);
                     }),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseUpEvent, _window, cx| this.release(cx)),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseUpEvent, _window, cx| this.release(cx)),
                 )
                 .on_drag(ThumbDrag, |_, _, _, cx| cx.new(|_| DragGhost))
                 .on_drag_move(cx.listener(
