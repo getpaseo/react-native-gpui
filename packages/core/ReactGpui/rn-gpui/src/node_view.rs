@@ -3924,7 +3924,7 @@ const FRAME: std::time::Duration = std::time::Duration::from_millis(17);
 const NO_FRAME: std::time::Duration = std::time::Duration::from_millis(34);
 const SCROLL_STATE_SYNC_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 const SCROLL_REST_REPORT_DELAY: Duration = Duration::from_millis(150);
-const SCROLL_IDLE: std::time::Duration = std::time::Duration::from_millis(120);
+pub(crate) const SCROLL_IDLE: std::time::Duration = std::time::Duration::from_millis(120);
 #[cfg(not(target_os = "macos"))]
 const FLICK_IDLE: std::time::Duration = std::time::Duration::from_millis(40);
 
@@ -4141,14 +4141,23 @@ impl DirectScroller {
             return;
         }
         let now = cx.background_executor().now();
-        let allowed = {
+        let (closing_drag, axis_allowed) = {
             let mut gesture = self.gesture.borrow_mut();
             if !matches!(event.delta, gpui::ScrollDelta::Pixels(_)) {
                 gesture.samples.clear();
             }
-            gesture.axis_lock.allows(event, self.horizontal, now)
+            let closing_drag = gesture.dragging
+                && matches!(
+                    event.touch_phase,
+                    gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled
+                );
+            let axis_allowed = gesture.axis_lock.allows(event, self.horizontal, now);
+            (closing_drag, axis_allowed)
         };
-        if !allowed {
+        if !axis_allowed {
+            if closing_drag {
+                self.on_wheel(event, window, cx);
+            }
             return;
         }
         let at = std::time::Instant::now();

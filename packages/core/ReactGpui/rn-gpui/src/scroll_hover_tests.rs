@@ -6,7 +6,8 @@ use crate::extensions::{
     register_component_renderer, register_store_observer, store_handle, ComponentNode,
     ComponentRenderer, Decoration, StoreHandle, StoreObserver, TreeView,
 };
-use crate::mount_harness::{apply_ops, op, store_with_root, Mouse};
+use crate::mount_harness::{apply_ops, drag_events, op, store_with_root, Mouse};
+use crate::node_view::SCROLL_IDLE;
 use crate::store::{apply_animated_props, ViewStore, APP_SURFACE_ID};
 use gpui::{
     point, px, AnyElement, App, AppContext as _, Entity, LayoutStats, PlatformInput, ScrollDelta,
@@ -1483,4 +1484,158 @@ fn a_scroll_view_reusing_a_tag_is_not_scrolled_by_the_one_before(cx: &mut TestAp
     let mut ops = unmount_list();
     ops.extend(list_scroll_view(LOADED_ROWS, 0.0));
     assert_eq!(heard_after_unmounting(cx, ops), []);
+}
+
+fn scroll_phase(
+    cx: &mut TestAppContext,
+    store: &Entity<ViewStore>,
+    delta: ScrollDelta,
+    touch_phase: gpui::TouchPhase,
+) {
+    let window = store.read_with(cx, |store, _| store.window);
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: point(px(20.0), px(20.0)),
+                delta,
+                modifiers: Default::default(),
+                touch_phase,
+                source: gpui::ScrollSource::Pointer,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn resting_over_120ms_before_lifting_ends_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    scroll_phase(
+        cx,
+        &store,
+        ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
+        gpui::TouchPhase::Started,
+    );
+    cx.executor()
+        .advance_clock(SCROLL_IDLE + Duration::from_millis(80));
+    frame(cx, &store);
+    scroll_phase(
+        cx,
+        &store,
+        ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        gpui::TouchPhase::Ended,
+    );
+    frame(cx, &store);
+
+    assert_eq!(
+        drag_events(cx, &store),
+        vec![
+            (2, "topScrollBeginDrag".into()),
+            (2, "topScrollEndDrag".into()),
+        ]
+    );
+}
+
+#[gpui::test]
+fn cancelled_after_rest_ends_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    scroll_phase(
+        cx,
+        &store,
+        ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
+        gpui::TouchPhase::Started,
+    );
+    cx.executor()
+        .advance_clock(SCROLL_IDLE + Duration::from_millis(80));
+    frame(cx, &store);
+    scroll_phase(
+        cx,
+        &store,
+        ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        gpui::TouchPhase::Cancelled,
+    );
+    frame(cx, &store);
+
+    assert_eq!(
+        drag_events(cx, &store),
+        vec![
+            (2, "topScrollBeginDrag".into()),
+            (2, "topScrollEndDrag".into()),
+        ]
+    );
+}
+
+#[gpui::test]
+fn edge_clamped_rest_over_120ms_before_lifting_ends_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    // ScrollView starts at y = 0; positive delta clamps against the top edge.
+    scroll_phase(
+        cx,
+        &store,
+        ScrollDelta::Pixels(point(px(0.0), px(20.0))),
+        gpui::TouchPhase::Started,
+    );
+    cx.executor()
+        .advance_clock(SCROLL_IDLE + Duration::from_millis(80));
+    frame(cx, &store);
+    scroll_phase(
+        cx,
+        &store,
+        ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        gpui::TouchPhase::Ended,
+    );
+    frame(cx, &store);
+
+    assert_eq!(
+        drag_events(cx, &store),
+        vec![
+            (2, "topScrollBeginDrag".into()),
+            (2, "topScrollEndDrag".into()),
+        ]
+    );
+    assert_eq!(
+        store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y),
+        0.0
+    );
+}
+
+#[gpui::test]
+fn wheel_notch_mid_drag_then_lift_ends_drag(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    events(cx, &store);
+
+    scroll_phase(
+        cx,
+        &store,
+        ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
+        gpui::TouchPhase::Started,
+    );
+    scroll_phase(
+        cx,
+        &store,
+        ScrollDelta::Lines(point(0.0, -1.0)),
+        gpui::TouchPhase::Moved,
+    );
+    scroll_phase(
+        cx,
+        &store,
+        ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        gpui::TouchPhase::Ended,
+    );
+    frame(cx, &store);
+
+    assert_eq!(
+        drag_events(cx, &store),
+        vec![
+            (2, "topScrollBeginDrag".into()),
+            (2, "topScrollEndDrag".into()),
+        ]
+    );
 }
