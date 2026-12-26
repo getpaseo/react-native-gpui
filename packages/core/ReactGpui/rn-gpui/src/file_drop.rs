@@ -502,6 +502,37 @@ mod external_file {
     }
 
     #[gpui::test]
+    fn drag_after_key_press_reaches_drop_zone_without_mouse_move(cx: &mut TestAppContext) {
+        let (mouse, store) = zones(cx);
+        let position = point(px(10.), px(10.));
+        mouse.send(
+            cx,
+            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("a").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+        );
+        mouse.send(cx, enter("first.txt", 10.));
+        mouse.send(cx, FileDrop(Pending { position }));
+        mouse.send(cx, FileDrop(Submit { position }));
+        mouse.send(cx, FileDrop(Ended));
+        let sent = events(cx, &store);
+        assert_eq!(
+            sent.iter()
+                .map(|(tag, n, _)| (*tag, n.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (2, "topDragEnter"),
+                (2, "topDragOver"),
+                (2, "topDragOver"),
+                (2, "topDrop"),
+            ],
+            "{sent:?}"
+        );
+    }
+
+    #[gpui::test]
     fn next_drop_has_only_its_own_files_and_target(cx: &mut TestAppContext) {
         let (mouse, store) = zones(cx);
         miss(&mouse, cx);
