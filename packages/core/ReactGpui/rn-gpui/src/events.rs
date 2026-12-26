@@ -277,6 +277,50 @@ pub struct ContextMenuOwner {
     pub tag: i32,
 }
 
+fn surface_window_metrics(surface_id: i32, placed: bool) -> (f32, f32, f32) {
+    let (offset_x, offset_y) = if placed {
+        (0.0, 0.0)
+    } else {
+        let insets = crate::desktop::window_frame::insets_of(surface_id);
+        (
+            insets.left,
+            crate::desktop::gpui_menu::menu_bar_inset_for_window_id(surface_id as u32) + insets.top,
+        )
+    };
+    let zoom = crate::desktop::zoom::get(surface_id);
+    (offset_x, offset_y, zoom)
+}
+
+pub(crate) fn window_to_page(
+    surface_id: i32,
+    placed: bool,
+    position: Point<Pixels>,
+) -> Point<Pixels> {
+    let (offset_x, offset_y, zoom) = surface_window_metrics(surface_id, placed);
+    point(
+        (position.x - px(offset_x)) / zoom,
+        (position.y - px(offset_y)) / zoom,
+    )
+}
+
+pub(crate) fn local_position_for(
+    tree: &NodeTree,
+    tag: i32,
+    page: Point<Pixels>,
+) -> Option<Point<Pixels>> {
+    let node = tree.nodes.get(&tag)?;
+    let (scale_x, scale_y) = node.cumulative_scale();
+    let origin = node.absolute_origin();
+    let inverses = tree.transform_inverses(tag);
+    let position = inverses.iter().fold(page, |position, inverse| {
+        inverse.transform_logical_point(position)
+    });
+    Some(point(
+        px(f32::from(position.x - origin.x) / scale_x.max(0.0001)),
+        px(f32::from(position.y - origin.y) / scale_y.max(0.0001)),
+    ))
+}
+
 pub fn target(tree: &NodeTree, hit_tag: i32) -> Option<Target> {
     let hit_node = tree.nodes.get(&hit_tag)?;
     let mut steps = Vec::new();
@@ -318,21 +362,14 @@ pub fn target(tree: &NodeTree, hit_tag: i32) -> Option<Target> {
     let inverses = tree.transform_inverses(target_tag);
     let chain = steps[index..].iter().map(|step| step.tag).collect();
     let placed = hit_node.surface_is_placed();
+    let (window_offset_x, window_offset, zoom) =
+        surface_window_metrics(hit_node.surface_id, placed);
     Some(Target {
         tag: target_tag,
         origin,
-        window_offset: if placed {
-            0.0
-        } else {
-            crate::desktop::gpui_menu::menu_bar_inset_for_window_id(hit_node.surface_id as u32)
-                + crate::desktop::window_frame::insets_of(hit_node.surface_id).top
-        },
-        window_offset_x: if placed {
-            0.0
-        } else {
-            crate::desktop::window_frame::insets_of(hit_node.surface_id).left
-        },
-        zoom: crate::desktop::zoom::get(hit_node.surface_id),
+        window_offset,
+        window_offset_x,
+        zoom,
         scale_x,
         scale_y,
         inverses,
@@ -408,6 +445,9 @@ pub fn send_pointer(
         (store.host.clone(), store.frame_hook.clone())
     };
     let tag = target.tag;
+    if !matches!(phase, Phase::Cancel) {
+        store.read(cx).pointer.set(position);
+    }
     let position = target.page(position);
     let location = target.local_position(position);
     let buttons = {
@@ -670,6 +710,9 @@ pub fn send(
         }
     }
     let tag = target.tag;
+    if !matches!(phase, Phase::Cancel) {
+        store.read(cx).pointer.set(position);
+    }
     let position = target.page(position);
     let location = target.local_position(position);
     let buttons = {
@@ -786,6 +829,7 @@ pub fn outside_window_pointer() -> impl gpui::IntoElement {
             |_, _, window, _| {
                 crate::wheel::install(window);
                 crate::file_drop::install(window);
+                crate::pointer_drag::follow(window);
                 crate::builtins::text_select::follow_drag(window);
                 crate::component_drag::follow(window);
                 window.on_mouse_event(|event: &gpui::MouseMoveEvent, phase, window, cx| {
@@ -794,6 +838,7 @@ pub fn outside_window_pointer() -> impl gpui::IntoElement {
                         || !outside_window(window, event.position)
                         || press_belongs_to_window()
                         || crate::drag_drop::tracking()
+                        || crate::pointer_drag::active_in(window)
                     {
                         return;
                     }
@@ -826,6 +871,9 @@ pub fn outside_window_pointer() -> impl gpui::IntoElement {
                     if !outside_window(window, event.position) && !native_press {
                         return;
                     }
+                    if crate::pointer_drag::active_in(window) {
+                        return;
+                    }
                     if crate::drag_drop::tracking() {
                         if crate::drag_drop::released(window, cx, None, event.position) {
                             return;
@@ -856,6 +904,8 @@ pub fn outside_window_pointer() -> impl gpui::IntoElement {
 /// as in a browser, and no button counts as held any more.
 pub fn cancel_presses(window: &mut Window, cx: &mut App) {
     crate::component_drag::cancel(window, cx);
+    crate::drag_drop::cancel(window, cx);
+    crate::pointer_drag::cancel(window, cx);
     let Some(store) = store_from(cx) else {
         return;
     };
@@ -910,6 +960,76 @@ pub fn cancel_active_touch(window: &mut Window, cx: &mut App, position: Point<Pi
     }
 }
 
+/// Transfers an active primary-button press to pointer-drag capture: cancels
+/// the JS touch responder and any competing press-driven interactions (text
+/// selection, component drag, view drag, tooltips) while keeping physical
+/// `buttons_held` intact so the held button state stays accurate.
+pub(crate) fn begin_pointer_capture_takeover(
+    window: &mut Window,
+    cx: &mut App,
+    position: Point<Pixels>,
+) {
+    let saved = store_from(cx).map(|store| {
+        let store_ref = store.read(cx);
+        (
+            store_ref.buttons_held.get() | Button::Left.mask(),
+            store_ref.button_target.borrow().clone(),
+        )
+    });
+    cancel_active_touch(window, cx, position);
+    if let (Some(store), Some((held, button_target))) = (store_from(cx), saved) {
+        let store_ref = store.read(cx);
+        store_ref.buttons_held.set(held);
+        *store_ref.button_target.borrow_mut() = button_target;
+    }
+    crate::builtins::text_select::cancel_drag(cx);
+    crate::component_drag::cancel(window, cx);
+    crate::drag_drop::cancel(window, cx);
+    crate::tooltip::dismiss(window, cx);
+}
+
+/// Cleans up button/gesture state and reconciles hover when a pointer-drag
+/// capture ends. `clear_left_button` is true when the press ended or was
+/// cancelled (release, Escape, blur, lost), and false on an explicit `stop()`
+/// while the physical button may still be held.
+pub(crate) fn end_pointer_capture(
+    window: &mut Window,
+    cx: &mut App,
+    position: Point<Pixels>,
+    clear_left_button: bool,
+) {
+    if let Some(store) = store_from(cx) {
+        let store_ref = store.read(cx);
+        store_ref.pointer.set(position);
+        if clear_left_button {
+            let held = store_ref.buttons_held.get() & !Button::Left.mask();
+            store_ref.buttons_held.set(held);
+            if held == 0 {
+                *store_ref.button_target.borrow_mut() = None;
+            }
+        }
+        store_ref.frame_hook.set_gesture_active(false, window);
+    }
+    reconcile_hover_after_capture(window, cx, position);
+}
+
+pub(crate) fn reconcile_hover_after_capture(
+    window: &mut Window,
+    cx: &mut App,
+    position: Point<Pixels>,
+) {
+    let Some(store) = store_from(cx) else {
+        return;
+    };
+    store.read(cx).pointer.set(position);
+    if outside_window(window, position) {
+        leave_root(window, cx);
+    } else {
+        store.read(cx).pointer_inside.set(true);
+        window.defer(cx, |window, cx| retarget_hover(window, cx));
+    }
+}
+
 fn shared_root_len(previous: &[i32], next: &[i32]) -> usize {
     let mut shared = 0;
     while shared < previous.len()
@@ -923,6 +1043,9 @@ fn shared_root_len(previous: &[i32], next: &[i32]) -> usize {
 
 /// `target` is `None` where nothing takes the pointer, which leaves every view.
 pub fn hover(window: &mut Window, cx: &mut App, target: Option<&Target>, position: Point<Pixels>) {
+    if crate::pointer_drag::active_in(window) {
+        return;
+    }
     let Some(store) = store_from(cx) else {
         return;
     };
@@ -1042,7 +1165,7 @@ pub fn retarget_hover(window: &mut Window, cx: &mut App) {
         )
     };
     // A drag in progress (a scrollbar thumb, say) owns the pointer.
-    if !inside || pressed || cx.has_active_drag() {
+    if !inside || pressed || cx.has_active_drag() || crate::pointer_drag::active_in(window) {
         return;
     }
     if window.last_input_was_keyboard() {
@@ -1065,6 +1188,9 @@ pub fn retarget_hover(window: &mut Window, cx: &mut App) {
 }
 
 pub fn leave_root(window: &mut Window, cx: &mut App) {
+    if crate::pointer_drag::active_in(window) {
+        return;
+    }
     let Some(store) = store_from(cx) else {
         return;
     };
@@ -1082,20 +1208,7 @@ pub fn leave_root(window: &mut Window, cx: &mut App) {
         let location = {
             let tree = store.read(cx).tree.clone();
             let tree = tree.borrow();
-            tree.nodes.get(tag).map(|node| {
-                Target {
-                    tag: *tag,
-                    origin: node.absolute_origin(),
-                    window_offset: 0.0,
-                    window_offset_x: 0.0,
-                    zoom: 1.0,
-                    scale_x: node.cumulative_scale().0,
-                    scale_y: node.cumulative_scale().1,
-                    inverses: tree.transform_inverses(*tag),
-                    chain: Vec::new(),
-                }
-                .local_position(position)
-            })
+            local_position_for(&tree, *tag, position)
         }
         .unwrap_or_else(|| point(px(0.), px(0.)));
         host.dispatch_event(

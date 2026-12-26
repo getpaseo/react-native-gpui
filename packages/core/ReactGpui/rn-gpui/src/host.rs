@@ -31,6 +31,8 @@ pub struct Host {
     frames: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     device_events: Arc<Mutex<Vec<String>>>,
+    #[cfg(test)]
+    device_json_events: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
 }
 
 impl Host {
@@ -77,6 +79,7 @@ impl Host {
             dispatched_wheels: Arc::new(Mutex::new(Vec::new())),
             frames: Arc::default(),
             device_events: Arc::default(),
+            device_json_events: Arc::default(),
         }
     }
 
@@ -94,6 +97,11 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn take_device_events(&self) -> Vec<String> {
         std::mem::take(&mut self.device_events.lock().unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_device_json_events(&self) -> Vec<(String, serde_json::Value)> {
+        std::mem::take(&mut self.device_json_events.lock().unwrap())
     }
 
     #[cfg(test)]
@@ -371,7 +379,13 @@ impl Host {
     /// warning rather than throwing on the main thread.
     pub fn emit_device_event_json(&self, event_name: &str, payload_json: &str) {
         #[cfg(test)]
-        let _ = (self, event_name, payload_json);
+        {
+            let value = serde_json::from_str(payload_json).unwrap_or(serde_json::Value::Null);
+            self.device_json_events
+                .lock()
+                .unwrap()
+                .push((event_name.to_string(), value));
+        }
         #[cfg(not(test))]
         self.lock().emit_device_event_json(event_name, payload_json)
     }

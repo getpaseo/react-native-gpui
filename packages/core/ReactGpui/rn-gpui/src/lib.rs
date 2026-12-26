@@ -38,6 +38,7 @@ pub(crate) mod native_view_probe;
 pub(crate) mod node_tree;
 pub(crate) mod node_view;
 pub(crate) mod pointer_area;
+pub(crate) mod pointer_drag;
 #[cfg(test)]
 mod press_tests;
 pub mod runtime;

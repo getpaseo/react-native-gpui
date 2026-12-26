@@ -393,6 +393,7 @@ impl ViewStore {
             self.accessibility_modal_tags.clear();
             self.hovered.borrow_mut().clear();
             self.active_touch_target = None;
+            crate::pointer_drag::clear(&self.frame_hook);
             crate::interaction::clear();
             let roots: Vec<Entity<SurfaceRootView>> = self.roots.values().cloned().collect();
             for root in roots {
@@ -418,6 +419,7 @@ impl ViewStore {
             .map(|(tag, _)| *tag)
             .collect();
         let dropped = stale.len();
+        crate::pointer_drag::on_surface_stopped(surface_id, &self.host, &self.frame_hook);
         if self
             .active_touch_target
             .as_ref()

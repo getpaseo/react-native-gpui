@@ -68,4 +68,34 @@ const ref = useRef<ScrollView>(null);
 
 ## Details
 
-The drag ends on the release, or when Escape is pressed: the target gets `onDragLeave`, nothing drops, and the source's `onDragEnd` has `dropped` false. The rest of the press is ignored. A release over no view ends the drag without a drop. Device events `gpuiDesktop:dragStart`, `gpuiDesktop:dragMove` and `gpuiDesktop:dragEnd` carry the same stream. A move without a button held is ignored.
+The drag ends on the release, when Escape is pressed, or when the window loses focus: the target gets `onDragLeave`, nothing drops, and the source's `onDragEnd` has `dropped` false. The rest of the press is ignored. A release over no view ends the drag without a drop. Device events `gpuiDesktop:dragStart`, `gpuiDesktop:dragMove` and `gpuiDesktop:dragEnd` carry the same stream. A move without a button held is ignored.
+
+## Pointer-drag capture
+
+For JavaScript-driven drag engines that own collision detection, previews, and sortable layout in JS, `@react-native-gpui/core/desktop` exports a lower-level pointer capture primitive (`PointerDrag`) matching DOM `setPointerCapture`:
+
+```ts
+import { PointerDrag } from '@react-native-gpui/core/desktop';
+
+const handle = PointerDrag.start(
+  {
+    onMove: event => {
+      // event.x, event.y are in window/surface coordinates (even outside the window)
+      // event.windowId identifies the desktop window owning the capture
+    },
+    onUp: event => {
+      // listeners are automatically removed
+    },
+    onCancel: event => {
+      // event.reason is 'escape' | 'blur' | 'lost' | 'replaced'
+      // listeners are automatically removed
+    },
+  },
+  { tag, windowId },
+);
+
+// Optional manual release for this session without emitting onUp/onCancel:
+handle?.stop();
+```
+
+Calling `PointerDrag.start` atomically subscribes before invoking native capture, cancels the active `Pressable` touch responder and competing press interactions (text selection, component drag, view drag, tooltips) so releasing never triggers a click or stale selection, suppresses hover enter/leave updates on crossed views in the capturing window, continues delivering move and release events outside window bounds, reconciles hover when capture ends, and keeps its capture stream separate from OS `acceptsFiles` drop events.

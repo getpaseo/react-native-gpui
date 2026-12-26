@@ -2614,7 +2614,7 @@ impl RNNode {
                         Some(crate::events::Button::Left),
                         modifier_state(event.modifiers),
                     );
-                    crate::drag_drop::press(cx, &target, event.position);
+                    crate::drag_drop::press(window, cx, &target, event.position);
                     let shares_native = tree.borrow().shares_pointer_with_native(tag);
                     if shares_native {
                         crate::events::claim_press();

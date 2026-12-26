@@ -158,6 +158,12 @@ impl FrameHook {
         }
     }
 
+    /// Clears `gesture_active` when the gesture ends without a live window
+    /// (for example, when a secondary window closes or a surface stops mid-drag).
+    pub fn clear_gesture_active(&self) {
+        self.state.gesture_active.set(false);
+    }
+
     fn schedule(&self, window: &mut Window) {
         let hook = self.clone();
         let generation = self.state.generation.get().wrapping_add(1);
