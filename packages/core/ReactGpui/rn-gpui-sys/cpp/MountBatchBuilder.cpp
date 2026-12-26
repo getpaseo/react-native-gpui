@@ -518,6 +518,20 @@ static ViewPropsFlat flattenView(const ShadowView& shadowView) {
   return out;
 }
 
+static TextFragmentFlat flattenFragment(
+    const AttributedString::Fragment& fragment) {
+  auto out = flattenTextFragment(fragment.textAttributes, fragment.string);
+  if (fragment.isAttachment()) {
+    out.is_attachment = true;
+    const auto& size = fragment.parentShadowView.layoutMetrics.frame.size;
+    out.attachment_width =
+        (std::isfinite(size.width) && size.width > 0.f) ? size.width : 0.f;
+    out.attachment_height =
+        (std::isfinite(size.height) && size.height > 0.f) ? size.height : 0.f;
+  }
+  return out;
+}
+
 ParagraphFlat flattenParagraphText(
     const AttributedString& attributedString,
     const ParagraphAttributes& attributes,
@@ -526,8 +540,7 @@ ParagraphFlat flattenParagraphText(
   const auto& fragments = attributedString.getFragments();
   out.fragments.reserve(fragments.size());
   for (const auto& fragment : fragments) {
-    out.fragments.push_back(
-        flattenTextFragment(fragment.textAttributes, fragment.string));
+    out.fragments.push_back(flattenFragment(fragment));
   }
 
   // Text alignment lives on TextAttributes, not on ParagraphAttributes: take
@@ -578,8 +591,7 @@ static ParagraphFlat flattenParagraph(const ShadowView& shadowView) {
 ParagraphFlat flattenInputText(const AttributedString& attributedString) {
   ParagraphFlat out{};
   for (const auto& fragment : attributedString.getFragments()) {
-    out.fragments.push_back(
-        flattenTextFragment(fragment.textAttributes, fragment.string));
+    out.fragments.push_back(flattenFragment(fragment));
   }
   return out;
 }
@@ -714,48 +726,33 @@ namespace {
 ParagraphFlat paragraphForMeasure(
     const AttributedString& text,
     const ParagraphAttributes& attributes) {
-  ParagraphFlat paragraph = flattenInputText(text);
+  ParagraphFlat paragraph = flattenParagraphText(text, attributes, false);
   if (paragraph.fragments.empty()) {
     paragraph.fragments.push_back(
         flattenTextFragment(text.getBaseTextAttributes(), ""));
     paragraph.measure_empty_line = true;
   }
-
-  // Alignment lives on TextAttributes, not on ParagraphAttributes; the
-  // TextAlignment enum values already match the ParagraphFlat encoding.
-  const auto& fragments = text.getFragments();
-  if (!fragments.empty() && fragments.front().textAttributes.alignment) {
-    paragraph.text_align =
-        static_cast<uint8_t>(*fragments.front().textAttributes.alignment);
-  }
-  applyParagraphExtras(paragraph, fragments, attributes);
-  paragraph.max_lines = attributes.maximumNumberOfLines;
-  switch (attributes.ellipsizeMode) {
-    case EllipsizeMode::Clip:
-      paragraph.ellipsize = 3;
-      break;
-    case EllipsizeMode::Head:
-      paragraph.ellipsize = 1;
-      break;
-    case EllipsizeMode::Middle:
-      paragraph.ellipsize = 2;
-      break;
-    case EllipsizeMode::Tail:
-      paragraph.ellipsize = 0;
-      break;
-  }
-
   return paragraph;
 }
 
-GpuiTextSize measureParagraphThroughRust(
+GpuiTextMeasurement measureParagraphThroughRust(
     const AttributedString& text,
     const ParagraphAttributes& attributes,
     float maxWidth,
     float maxHeight) {
   const auto result = rn_gpui_measure_text(
       paragraphForMeasure(text, attributes), maxWidth, maxHeight);
-  return GpuiTextSize{.width = result.width, .height = result.height};
+  GpuiTextMeasurement out{.width = result.width, .height = result.height};
+  out.attachments.reserve(result.attachments.size());
+  for (const auto& att : result.attachments) {
+    out.attachments.push_back(GpuiTextAttachment{
+        .x = att.x,
+        .y = att.y,
+        .width = att.width,
+        .height = att.height,
+        .isClipped = att.clipped});
+  }
+  return out;
 }
 
 std::vector<GpuiTextLine> measureLinesThroughRust(

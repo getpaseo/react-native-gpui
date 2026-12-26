@@ -12,23 +12,34 @@ use super::{
     ROUNDING_SLACK,
 };
 use gpui::{point, px, Bounds, Pixels, ShapedLine, SharedString, TextAlign, TextRun};
+use rn_gpui_sys::ffi::AttachmentFlat;
 use std::ops::Range;
 
-/// What a run asks for besides its font: the size it is shaped at and the line
-/// height it wants, zero for none.
+/// Measured dimensions of an inline attachment (e.g. a `<View>` inside `<Text>`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct AttachmentBox {
+    pub index: usize,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// What a run asks for besides its font: the size it is shaped at, the line
+/// height it wants (zero for none), and optional inline attachment geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RunBox {
     pub size: f32,
     pub line_height: f32,
+    pub attachment: Option<AttachmentBox>,
 }
 
-/// Whether the runs are not all set at one font size.
-pub(super) fn is_mixed(boxes: &[RunBox]) -> bool {
-    boxes.first().is_some_and(|first| {
-        boxes
-            .iter()
-            .any(|b| b.size.to_bits() != first.size.to_bits())
-    })
+/// Whether the runs need `FlowLine` layout (inline attachments or mixed font sizes).
+pub(super) fn needs_flow(boxes: &[RunBox]) -> bool {
+    boxes.iter().any(|b| b.attachment.is_some())
+        || boxes.first().is_some_and(|first| {
+            boxes
+                .iter()
+                .any(|b| b.size.to_bits() != first.size.to_bits())
+        })
 }
 
 /// One hard line of a paragraph, laid out as rows of pieces.
@@ -56,37 +67,84 @@ struct Piece {
     /// Byte offset of the piece in the hard line.
     start: usize,
     x: f32,
-    line: ShapedLine,
-    ascent: f32,
-    descent: f32,
+    kind: PieceKind,
+}
+
+enum PieceKind {
+    Text {
+        line: ShapedLine,
+        ascent: f32,
+        descent: f32,
+    },
+    Attachment {
+        index: usize,
+        byte_len: usize,
+        width: f32,
+        height: f32,
+    },
 }
 
 impl Piece {
+    fn x_for_offset(&self, local: usize) -> f32 {
+        match &self.kind {
+            PieceKind::Text { line, .. } => f32::from(line.x_for_index(local)),
+            PieceKind::Attachment { width, .. } => {
+                if local == 0 {
+                    0.0
+                } else {
+                    *width
+                }
+            }
+        }
+    }
+
     /// The character boundary, in bytes from the piece's start, nearest to `x`.
     /// GPUI's own search never offers the end of the last glyph's left half.
     fn closest_boundary(&self, x: f32) -> usize {
-        let text: &str = &self.line.text;
-        text.char_indices()
-            .map(|(ix, _)| ix)
-            .chain([text.len()])
-            .min_by(|a, b| {
-                let (a, b) = (
-                    (f32::from(self.line.x_for_index(*a)) - x).abs(),
-                    (f32::from(self.line.x_for_index(*b)) - x).abs(),
-                );
-                a.total_cmp(&b)
-            })
-            .unwrap_or(0)
+        match &self.kind {
+            PieceKind::Text { line, .. } => {
+                let text: &str = &line.text;
+                text.char_indices()
+                    .map(|(ix, _)| ix)
+                    .chain([text.len()])
+                    .min_by(|a, b| {
+                        let (a, b) = (
+                            (f32::from(line.x_for_index(*a)) - x).abs(),
+                            (f32::from(line.x_for_index(*b)) - x).abs(),
+                        );
+                        a.total_cmp(&b)
+                    })
+                    .unwrap_or(0)
+            }
+            PieceKind::Attachment {
+                byte_len, width, ..
+            } => {
+                if x < *width * 0.5 {
+                    0
+                } else {
+                    *byte_len
+                }
+            }
+        }
     }
 }
 
-/// A stretch of runs set at one size, shaped as a whole.
-struct Stretch {
-    range: Range<usize>,
-    line: ShapedLine,
-    ascent: f32,
-    descent: f32,
-    line_height: f32,
+/// A stretch of runs set at one size (shaped as a whole) or an inline attachment box.
+enum Stretch {
+    Text {
+        range: Range<usize>,
+        line: ShapedLine,
+        ascent: f32,
+        descent: f32,
+        line_height: f32,
+    },
+    Attachment {
+        range: Range<usize>,
+        index: usize,
+        width: f32,
+        height: f32,
+        line_height: f32,
+    },
 }
 
 /// What laying out a paragraph needs from the text system.
@@ -217,46 +275,89 @@ impl Shaper<'_> {
         }
     }
 
-    /// The maximal stretches of `spans` set at one size, each shaped whole.
+    /// The maximal stretches of `spans` set at one size (shaped whole), interleaved
+    /// with atomic inline attachment boxes.
     fn stretches(&self, text: &str, spans: &[(TextRun, RunBox)]) -> Vec<Stretch> {
-        let mut stretches: Vec<(Range<usize>, f32, f32, Vec<TextRun>)> = Vec::new();
+        enum Pending {
+            Text {
+                range: Range<usize>,
+                size: f32,
+                line_height: f32,
+                runs: Vec<TextRun>,
+            },
+            Attachment {
+                range: Range<usize>,
+                attachment: AttachmentBox,
+                line_height: f32,
+            },
+        }
+        let mut stretches: Vec<Pending> = Vec::new();
         let mut offset = 0;
         for (run, run_box) in spans {
-            match stretches.last_mut() {
-                Some((range, size, line_height, runs))
-                    if size.to_bits() == run_box.size.to_bits() =>
-                {
-                    range.end += run.len;
-                    *line_height = line_height.max(run_box.line_height);
-                    runs.push(run.clone());
+            if let Some(attachment) = run_box.attachment {
+                stretches.push(Pending::Attachment {
+                    range: offset..offset + run.len,
+                    attachment,
+                    line_height: run_box.line_height,
+                });
+            } else {
+                match stretches.last_mut() {
+                    Some(Pending::Text {
+                        range,
+                        size,
+                        line_height,
+                        runs,
+                    }) if size.to_bits() == run_box.size.to_bits() => {
+                        range.end += run.len;
+                        *line_height = line_height.max(run_box.line_height);
+                        runs.push(run.clone());
+                    }
+                    _ => stretches.push(Pending::Text {
+                        range: offset..offset + run.len,
+                        size: run_box.size,
+                        line_height: run_box.line_height,
+                        runs: vec![run.clone()],
+                    }),
                 }
-                _ => stretches.push((
-                    offset..offset + run.len,
-                    run_box.size,
-                    run_box.line_height,
-                    vec![run.clone()],
-                )),
             }
             offset += run.len;
         }
         stretches
             .into_iter()
-            .map(|(range, size, line_height, runs)| {
-                let line = self.window_text.shape_line(
-                    SharedString::from(text[range.clone()].to_owned()),
-                    px(size),
-                    &runs,
-                    None,
-                );
-                let (ascent, descent) =
-                    content_extent(self.fonts, line.ascent, line.descent, &line.runs, size);
-                Stretch {
+            .map(|pending| match pending {
+                Pending::Text {
                     range,
-                    line,
-                    ascent,
-                    descent,
+                    size,
                     line_height,
+                    runs,
+                } => {
+                    let line = self.window_text.shape_line(
+                        SharedString::from(text[range.clone()].to_owned()),
+                        px(size),
+                        &runs,
+                        None,
+                    );
+                    let (ascent, descent) =
+                        content_extent(self.fonts, line.ascent, line.descent, &line.runs, size);
+                    Stretch::Text {
+                        range,
+                        line,
+                        ascent,
+                        descent,
+                        line_height,
+                    }
                 }
+                Pending::Attachment {
+                    range,
+                    attachment,
+                    line_height,
+                } => Stretch::Attachment {
+                    range,
+                    index: attachment.index,
+                    width: attachment.width,
+                    height: attachment.height,
+                    line_height,
+                },
             })
             .collect()
     }
@@ -270,54 +371,115 @@ impl Shaper<'_> {
     ) -> FlowRow {
         let mut pieces = Vec::new();
         let mut x = 0.0f32;
-        let (mut ascent, mut descent, mut line_height) = (0.0f32, 0.0f32, 0.0f32);
+        let mut has_text = false;
+        let mut has_attachment = false;
+        let (mut text_ascent, mut text_descent) = (0.0f32, 0.0f32);
+        let mut max_attachment_height = 0.0f32;
+        let mut line_height = 0.0f32;
         for stretch in stretches {
-            let start = range.start.max(stretch.range.start);
-            let end = range.end.min(stretch.range.end);
-            if start >= end {
-                continue;
+            match stretch {
+                Stretch::Text {
+                    range: stretch_range,
+                    line: stretch_line,
+                    ascent: stretch_ascent,
+                    descent: stretch_descent,
+                    line_height: stretch_lh,
+                } => {
+                    let start = range.start.max(stretch_range.start);
+                    let end = range.end.min(stretch_range.end);
+                    if start >= end {
+                        continue;
+                    }
+                    let mut line = stretch_line.clone();
+                    if end < stretch_range.end {
+                        line = line.split_at(end - stretch_range.start).0;
+                    }
+                    if start > stretch_range.start {
+                        line = line.split_at(start - stretch_range.start).1;
+                    }
+                    let width = f32::from(line.width());
+                    has_text = true;
+                    text_ascent = text_ascent.max(*stretch_ascent);
+                    text_descent = text_descent.max(*stretch_descent);
+                    line_height = line_height.max(self.line_height_with(
+                        *stretch_lh,
+                        *stretch_ascent,
+                        *stretch_descent,
+                    ));
+                    pieces.push(Piece {
+                        start,
+                        x,
+                        kind: PieceKind::Text {
+                            line,
+                            ascent: *stretch_ascent,
+                            descent: *stretch_descent,
+                        },
+                    });
+                    x += width;
+                }
+                Stretch::Attachment {
+                    range: stretch_range,
+                    index,
+                    width,
+                    height,
+                    line_height: stretch_lh,
+                } => {
+                    let start = range.start.max(stretch_range.start);
+                    let end = range.end.min(stretch_range.end);
+                    if start >= end {
+                        continue;
+                    }
+                    has_attachment = true;
+                    max_attachment_height = max_attachment_height.max(*height);
+                    if let Some(explicit) = [Some(*stretch_lh), self.inherited_line_height]
+                        .into_iter()
+                        .flatten()
+                        .find(|lh| lh.is_finite() && *lh > 0.0)
+                    {
+                        line_height = line_height.max(explicit);
+                    }
+                    pieces.push(Piece {
+                        start,
+                        x,
+                        kind: PieceKind::Attachment {
+                            index: *index,
+                            byte_len: end - start,
+                            width: *width,
+                            height: *height,
+                        },
+                    });
+                    x += *width;
+                }
             }
-            let mut line = stretch.line.clone();
-            if end < stretch.range.end {
-                line = line.split_at(end - stretch.range.start).0;
-            }
-            if start > stretch.range.start {
-                line = line.split_at(start - stretch.range.start).1;
-            }
-            let width = f32::from(line.width());
-            ascent = ascent.max(stretch.ascent);
-            descent = descent.max(stretch.descent);
-            line_height = line_height.max(self.line_height_of(stretch));
-            pieces.push(Piece {
-                start,
-                x,
-                line,
-                ascent: stretch.ascent,
-                descent: stretch.descent,
-            });
-            x += width;
         }
-        if pieces.is_empty() {
-            if let Some((run_box, font)) = blank {
-                (ascent, descent) = font_extent(self.fonts, font, run_box.size);
-                line_height = self.line_height_with(run_box.line_height, ascent, descent);
+        let (ascent, descent) = if has_text || has_attachment {
+            let ascent = text_ascent.max(max_attachment_height);
+            let descent = if has_text { text_descent } else { 0.0 };
+            if has_attachment {
+                let needed =
+                    natural_line_height(ascent, descent).max(max_attachment_height + descent);
+                line_height = line_height.max(needed);
             }
-        }
+            (ascent, descent)
+        } else if let Some((run_box, font)) = blank {
+            let (ascent, descent) = font_extent(self.fonts, font, run_box.size);
+            line_height = self.line_height_with(run_box.line_height, ascent, descent);
+            (ascent, descent)
+        } else {
+            (0.0, 0.0)
+        };
         let height = line_height.max(1.0);
+        let baseline = browser_baseline(height, ascent, descent).max(max_attachment_height);
         FlowRow {
             range,
             top,
             height,
-            baseline: browser_baseline(height, ascent, descent),
+            baseline,
             ascent,
             descent,
             visible_width: x,
             pieces,
         }
-    }
-
-    fn line_height_of(&self, stretch: &Stretch) -> f32 {
-        self.line_height_with(stretch.line_height, stretch.ascent, stretch.descent)
     }
 
     fn line_height_with(&self, own: f32, ascent: f32, descent: f32) -> f32 {
@@ -361,19 +523,48 @@ fn cut(
     let mut kept_runs = Vec::new();
     let mut kept_boxes = Vec::new();
     for (run, run_box) in runs.iter().zip(boxes) {
-        if left == 0 && !kept_runs.is_empty() {
+        if left == 0 {
             break;
         }
+        let take = run.len.min(left);
+        if take == 0 {
+            continue;
+        }
         let mut run = run.clone();
-        run.len = run.len.min(left);
-        left -= run.len;
+        run.len = take;
+        left -= take;
         kept_runs.push(run);
         kept_boxes.push(*run_box);
     }
     if ellipsis {
         kept.push('…');
-        if let Some(last) = kept_runs.last_mut() {
-            last.len += '…'.len_utf8();
+        let ellipsis_len = '…'.len_utf8();
+        if let (Some(last_run), Some(last_box)) = (kept_runs.last_mut(), kept_boxes.last()) {
+            if last_box.attachment.is_none() {
+                last_run.len += ellipsis_len;
+                return (kept, kept_runs, kept_boxes);
+            }
+        }
+        if let Some((template_run, template_box)) = kept_runs
+            .last()
+            .zip(kept_boxes.last())
+            .or_else(|| runs.first().zip(boxes.first()))
+        {
+            let mut run = template_run.clone();
+            run.len = ellipsis_len;
+            let mut run_box = *template_box;
+            run_box.attachment = None;
+            kept_runs.push(run);
+            kept_boxes.push(run_box);
+        }
+    } else if kept_runs.is_empty() {
+        if let Some((template_run, template_box)) = runs.first().zip(boxes.first()) {
+            let mut run = template_run.clone();
+            run.len = 0;
+            let mut run_box = *template_box;
+            run_box.attachment = None;
+            kept_runs.push(run);
+            kept_boxes.push(run_box);
         }
     }
     (kept, kept_runs, kept_boxes)
@@ -392,22 +583,35 @@ fn measure_units(text: &str, stretches: &[Stretch]) -> Vec<MeasuredUnit> {
     let mut units = Vec::with_capacity(text.len());
     let mut prev: Option<char> = None;
     for stretch in stretches {
-        for (local, ch) in text[stretch.range.clone()].char_indices() {
-            let from = stretch.line.x_for_index(local);
-            let to = stretch.line.x_for_index(local + ch.len_utf8());
-            units.push(MeasuredUnit {
-                byte: stretch.range.start + local,
-                advance: f32::from(to - from).max(0.0),
-                space: ch == ' ',
-                break_before: allows_break(prev, ch),
-            });
-            prev = Some(ch);
+        match stretch {
+            Stretch::Text { range, line, .. } => {
+                for (local, ch) in text[range.clone()].char_indices() {
+                    let from = line.x_for_index(local);
+                    let to = line.x_for_index(local + ch.len_utf8());
+                    units.push(MeasuredUnit {
+                        byte: range.start + local,
+                        advance: f32::from(to - from).max(0.0),
+                        space: ch == ' ',
+                        break_before: allows_break(prev, ch),
+                    });
+                    prev = Some(ch);
+                }
+            }
+            Stretch::Attachment { range, width, .. } => {
+                units.push(MeasuredUnit {
+                    byte: range.start,
+                    advance: width.max(0.0),
+                    space: false,
+                    break_before: allows_break(prev, '\u{FFFC}'),
+                });
+                prev = Some('\u{FFFC}');
+            }
         }
     }
     units
 }
 
-/// Whether a row may begin at `ch`: after a space, or inside CJK text.
+/// Whether a row may begin at `ch`: after a space, around an attachment, or inside CJK text.
 fn allows_break(prev: Option<char>, ch: char) -> bool {
     let Some(prev) = prev else {
         return false;
@@ -417,6 +621,12 @@ fn allows_break(prev: Option<char>, ch: char) -> bool {
     }
     if prev == ' ' {
         return true;
+    }
+    if ch == '\u{FFFC}' {
+        return !is_opening_punctuation(prev);
+    }
+    if prev == '\u{FFFC}' {
+        return !is_closing_punctuation(ch);
     }
     (is_cjk(prev) || is_cjk(ch)) && !is_closing_punctuation(ch) && !is_opening_punctuation(prev)
 }
@@ -493,14 +703,16 @@ impl FlowLine {
                 let pieces_bytes: usize = row
                     .pieces
                     .iter()
-                    .map(|piece| {
-                        let glyphs: usize =
-                            piece.line.runs.iter().map(|run| run.glyphs.len()).sum();
-                        std::mem::size_of::<Piece>()
-                            + piece.line.text.len()
-                            + std::mem::size_of::<gpui::LineLayout>()
-                            + piece.line.runs.len() * std::mem::size_of::<gpui::ShapedRun>()
-                            + glyphs * std::mem::size_of::<gpui::ShapedGlyph>()
+                    .map(|piece| match &piece.kind {
+                        PieceKind::Text { line, .. } => {
+                            let glyphs: usize = line.runs.iter().map(|run| run.glyphs.len()).sum();
+                            std::mem::size_of::<Piece>()
+                                + line.text.len()
+                                + std::mem::size_of::<gpui::LineLayout>()
+                                + line.runs.len() * std::mem::size_of::<gpui::ShapedRun>()
+                                + glyphs * std::mem::size_of::<gpui::ShapedGlyph>()
+                        }
+                        PieceKind::Attachment { .. } => std::mem::size_of::<Piece>(),
                     })
                     .sum();
                 std::mem::size_of::<FlowRow>() + pieces_bytes
@@ -577,7 +789,7 @@ impl FlowLine {
             .rev()
             .find(|piece| piece.start <= index)
             .map_or(0.0, |piece| {
-                piece.x + f32::from(piece.line.x_for_index(index - piece.start))
+                piece.x + piece.x_for_offset(index - piece.start)
             })
     }
 
@@ -626,6 +838,45 @@ impl FlowLine {
         rects
     }
 
+    /// Writes the laid-out frame of each visible inline attachment on this line.
+    pub(super) fn collect_attachments(
+        &self,
+        line_top: f32,
+        align: TextAlign,
+        container_width: f32,
+        out: &mut [AttachmentFlat],
+    ) {
+        for row in &self.rows {
+            let spare = (container_width - row.visible_width).max(0.0);
+            let shift = match align {
+                TextAlign::Left => 0.0,
+                TextAlign::Center => spare / 2.0,
+                TextAlign::Right => spare,
+            };
+            for piece in &row.pieces {
+                if let PieceKind::Attachment {
+                    index,
+                    width,
+                    height,
+                    ..
+                } = piece.kind
+                {
+                    if let Some(slot) = out.get_mut(index) {
+                        let y =
+                            (line_top + row.top + row.baseline - height).max(line_top + row.top);
+                        *slot = AttachmentFlat {
+                            x: shift + piece.x,
+                            y,
+                            width,
+                            height,
+                            clipped: false,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     /// Paints the line with its top-left corner at `origin`; `bounds` is the
     /// box the paragraph aligns within.
     pub(super) fn paint(
@@ -646,11 +897,18 @@ impl FlowLine {
             };
             let baseline = origin.y + px(row.top + row.baseline);
             for piece in &row.pieces {
+                let PieceKind::Text {
+                    line,
+                    ascent,
+                    descent,
+                } = &piece.kind
+                else {
+                    continue;
+                };
                 let left = origin.x + px(shift + piece.x);
-                let content =
-                    ((piece.ascent * scale).round() + (piece.descent * scale).round()) / scale;
-                let _ = piece.line.paint_background(
-                    point(left, baseline - px((piece.ascent * scale).round() / scale)),
+                let content = ((ascent * scale).round() + (descent * scale).round()) / scale;
+                let _ = line.paint_background(
+                    point(left, baseline - px((ascent * scale).round() / scale)),
                     px(content),
                     TextAlign::Left,
                     None,
@@ -659,10 +917,12 @@ impl FlowLine {
                 );
             }
             for piece in &row.pieces {
+                let PieceKind::Text { line, .. } = &piece.kind else {
+                    continue;
+                };
                 let left = origin.x + px(shift + piece.x);
-                let (own_ascent, own_descent) = (piece.line.ascent, piece.line.descent);
-                if piece
-                    .line
+                let (own_ascent, own_descent) = (line.ascent, line.descent);
+                if line
                     .paint(
                         point(left, baseline - own_ascent),
                         own_ascent + own_descent,

@@ -266,10 +266,10 @@ pub(crate) fn select_all(tag: i32, cx: &mut gpui::App) {
 
 pub(crate) fn selected_text(node: &RNNode) -> Option<String> {
     let paragraph = node.paragraph.as_ref()?;
-    let text = crate::text::paragraph_text(paragraph);
-    let range = node.text_selection.start.min(text.len())..node.text_selection.end.min(text.len());
-    (!range.is_empty() && text.is_char_boundary(range.start) && text.is_char_boundary(range.end))
-        .then(|| text[range].to_string())
+    let range = node.text_selection.clone();
+    (!range.is_empty())
+        .then(|| crate::text::selected_paragraph_text(paragraph, range))
+        .flatten()
 }
 
 pub(crate) fn copy(tag: i32, cx: &mut gpui::App) -> bool {

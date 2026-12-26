@@ -10,9 +10,18 @@
 #include <react/renderer/attributedstring/ParagraphAttributes.h>
 
 namespace rngpui {
-struct GpuiTextSize {
+struct GpuiTextAttachment {
+  float x;
+  float y;
   float width;
   float height;
+  bool isClipped;
+};
+
+struct GpuiTextMeasurement {
+  float width;
+  float height;
+  std::vector<GpuiTextAttachment> attachments;
 };
 
 struct GpuiTextLine {
@@ -32,7 +41,7 @@ struct GpuiTextMeasureTable {
       const facebook::react::AttributedString& text,
       const facebook::react::ParagraphAttributes& attributes,
       float maxWidth);
-  GpuiTextSize (*measureParagraph)(
+  GpuiTextMeasurement (*measureParagraph)(
       const facebook::react::AttributedString& text,
       const facebook::react::ParagraphAttributes& attributes,
       float maxWidth,

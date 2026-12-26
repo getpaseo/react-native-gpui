@@ -4,6 +4,7 @@ All notable changes to `@react-native-gpui/core` are listed here. Each version's
 
 ## Unreleased
 
+- Fixed inline `<View>` and `<Image>` children nested inside `<Text>` collapsing to `0×0` at `(0, 0)` and disappearing. `TextLayoutManager` and the text shaper now reserve each inline attachment's measured width and height in line layout, wrap text and align inline views on the line baseline (honouring `textAlign`, `numberOfLines` clipping, and text selection/copy around attachments), and return the laid-out attachment frames to Fabric so child views render at their real size and stay clickable. Needs a prebuilt runtime built with the change.
 - Fixed external file drags after keyboard input being ignored until an ordinary pointer move arrived: drop zones now receive drag enter, move, and drop events on the first try. Pinned `gpui-fast` to `923e5be1bb5d15d23c7e731697a3f5a68fa82005` (`gpui-fast#8`). Needs a new prebuilt runtime release after merge because `ReactGpui/Cargo.lock` is hashed into the prebuilt input hash.
 - Fixed view drags (`draggable`/`droppable`) staying active when the window loses focus: window deactivation now cancels active view drags (dispatching `onDragLeave`, `onDragEnd` with `dropped: false`, and `gpuiDesktop:dragEnd`).
 - Fixed `droppable` view drag events (`onDragEnter`, `onDragOver`, `onDragLeave`, `onDrop`) reporting `x`/`y` relative to a hovered nested child instead of the `droppable` ancestor view.

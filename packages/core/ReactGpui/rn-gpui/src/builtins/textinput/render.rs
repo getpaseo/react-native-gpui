@@ -130,6 +130,10 @@ pub(crate) fn plain_paragraph(
                 fragment.font_size /= scale_y.max(0.0001);
                 fragment.line_height /= scale_y.max(0.0001);
                 fragment.letter_spacing /= scale_x.max(0.0001);
+                if fragment.is_attachment {
+                    fragment.attachment_width /= scale_x.max(0.0001);
+                    fragment.attachment_height /= scale_y.max(0.0001);
+                }
             }
             crate::text::text_range_rects(&unscaled, unscaled_width, node.text_selection.clone())
         } else {

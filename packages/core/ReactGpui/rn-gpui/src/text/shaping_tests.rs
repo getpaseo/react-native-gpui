@@ -836,3 +836,316 @@ fn text_service_idle_trim_shrinks_cache_after_idle_delay(cx: &mut gpui::TestAppC
         service.total_cached_bytes()
     );
 }
+
+fn text_frag(text: &str, size: f32) -> TextFragmentFlat {
+    TextFragmentFlat {
+        text: text.to_string(),
+        font_size: size,
+        font_weight: 400,
+        color: 0xFF00_0000,
+        ..Default::default()
+    }
+}
+
+fn attachment_frag(width: f32, height: f32, size: f32) -> TextFragmentFlat {
+    TextFragmentFlat {
+        text: "\u{FFFC}".to_string(),
+        font_size: size,
+        font_weight: 400,
+        color: 0xFF00_0000,
+        is_attachment: true,
+        attachment_width: width,
+        attachment_height: height,
+        ..Default::default()
+    }
+}
+
+#[gpui::test]
+fn inline_attachment_reserves_size_and_reports_frame(cx: &mut gpui::TestAppContext) {
+    cx.update(super::install_measure_handler);
+    let service = super::TEXT_SERVICE.get().expect("text service installed");
+
+    let plain = ParagraphFlat {
+        fragments: vec![text_frag("before ", 14.0), text_frag(" after", 14.0)],
+        ..Default::default()
+    };
+    let with_box = ParagraphFlat {
+        fragments: vec![
+            text_frag("before ", 14.0),
+            attachment_frag(40.0, 20.0, 14.0),
+            text_frag(" after", 14.0),
+        ],
+        ..Default::default()
+    };
+
+    let plain_shaped = service.shape(&plain, f32::MAX);
+    let before_width = service
+        .shape(
+            &ParagraphFlat {
+                fragments: vec![text_frag("before ", 14.0)],
+                ..Default::default()
+            },
+            f32::MAX,
+        )
+        .width;
+    let shaped = service.shape(&with_box, f32::MAX);
+
+    assert_eq!(shaped.attachments.len(), 1);
+    let att = shaped.attachments[0];
+    assert!(!att.clipped);
+    assert!((att.width - 40.0).abs() < 0.5, "width={}", att.width);
+    assert!((att.height - 20.0).abs() < 0.5, "height={}", att.height);
+    assert!(
+        (att.x - before_width).abs() < 1.0,
+        "expected attachment x near {before_width}, got {}",
+        att.x
+    );
+    assert!(att.y >= 0.0 && att.y + att.height <= shaped.height + 0.5);
+    assert!(
+        (shaped.width - (plain_shaped.width + 40.0)).abs() < 1.0,
+        "expected width near {}, got {}",
+        plain_shaped.width + 40.0,
+        shaped.width
+    );
+    assert!(
+        shaped.height >= 20.0,
+        "expected line height >= 20, got {}",
+        shaped.height
+    );
+
+    // Attachment-only paragraph (e.g. a View wrapped in Text with no surrounding characters).
+    let only_box = ParagraphFlat {
+        fragments: vec![attachment_frag(254.0, 15.0, 13.0)],
+        ..Default::default()
+    };
+    let only_shaped = service.shape(&only_box, f32::MAX);
+    assert_eq!(only_shaped.attachments.len(), 1);
+    assert!(!only_shaped.attachments[0].clipped);
+    assert!((only_shaped.width - 254.0).abs() < 0.5);
+    assert!((only_shaped.height - 15.0).abs() < 0.5);
+    assert!((only_shaped.attachments[0].x).abs() < 0.5);
+    assert!((only_shaped.attachments[0].y).abs() < 0.5);
+}
+
+#[gpui::test]
+fn inline_attachment_wraps_across_lines_and_respects_text_align(cx: &mut gpui::TestAppContext) {
+    cx.update(super::install_measure_handler);
+    let service = super::TEXT_SERVICE.get().expect("text service installed");
+
+    let multi = ParagraphFlat {
+        fragments: vec![
+            text_frag("alpha ", 14.0),
+            attachment_frag(40.0, 18.0, 14.0),
+            text_frag(" beta ", 14.0),
+            attachment_frag(40.0, 18.0, 14.0),
+            text_frag(" gamma", 14.0),
+        ],
+        ..Default::default()
+    };
+    let wrapped = service.shape(&multi, 95.0);
+    assert_eq!(wrapped.attachments.len(), 2);
+    assert!(!wrapped.attachments[0].clipped);
+    assert!(!wrapped.attachments[1].clipped);
+    assert!(
+        wrapped.attachments[1].y > wrapped.attachments[0].y,
+        "second attachment should wrap to a lower row: first={:?}, second={:?}",
+        wrapped.attachments[0],
+        wrapped.attachments[1]
+    );
+    assert!(wrapped.visual_lines >= 2);
+
+    // Centered and right-aligned text shift attachments horizontally.
+    let mut centered = ParagraphFlat {
+        fragments: vec![text_frag("hi ", 14.0), attachment_frag(30.0, 16.0, 14.0)],
+        text_align: 2,
+        ..Default::default()
+    };
+    let center_shaped = service.shape(&centered, 300.0);
+    assert_eq!(center_shaped.attachments.len(), 1);
+    assert!(
+        center_shaped.attachments[0].x > 100.0,
+        "expected centered attachment x > 100, got {}",
+        center_shaped.attachments[0].x
+    );
+    centered.text_align = 3;
+    let right_shaped = service.shape(&centered, 300.0);
+    assert!(
+        (right_shaped.attachments[0].x + 30.0 - 300.0).abs() < 1.0,
+        "expected right-aligned attachment to end at 300, got x={}",
+        right_shaped.attachments[0].x
+    );
+}
+
+#[gpui::test]
+fn inline_attachment_truncation_marks_dropped_attachments_clipped(cx: &mut gpui::TestAppContext) {
+    cx.update(super::install_measure_handler);
+    let service = super::TEXT_SERVICE.get().expect("text service installed");
+
+    let truncated = ParagraphFlat {
+        fragments: vec![
+            attachment_frag(20.0, 16.0, 14.0),
+            text_frag(" Hello world ", 14.0),
+            attachment_frag(40.0, 16.0, 14.0),
+            text_frag(" tail", 14.0),
+        ],
+        max_lines: 1,
+        ellipsize: 0,
+        ..Default::default()
+    };
+    let shaped = service.shape(&truncated, 90.0);
+    assert_eq!(shaped.visual_lines, 1);
+    assert_eq!(shaped.attachments.len(), 2);
+    assert!(!shaped.attachments[0].clipped, "first attachment fits");
+    assert!((shaped.attachments[0].width - 20.0).abs() < 0.5);
+    assert!(
+        shaped.attachments[1].clipped,
+        "second attachment was truncated past max_lines: {:?}",
+        shaped.attachments[1]
+    );
+
+    // Hard newline past max_lines clips attachments on dropped lines.
+    let newline_clipped = ParagraphFlat {
+        fragments: vec![
+            text_frag("line one\n", 14.0),
+            attachment_frag(30.0, 16.0, 14.0),
+        ],
+        max_lines: 1,
+        ellipsize: 0,
+        ..Default::default()
+    };
+    let newline_shaped = service.shape(&newline_clipped, 300.0);
+    assert_eq!(newline_shaped.attachments.len(), 1);
+    assert!(newline_shaped.attachments[0].clipped);
+
+    // Changing attachment size invalidates the paragraph cache.
+    let resized = ParagraphFlat {
+        fragments: vec![
+            text_frag("before ", 14.0),
+            attachment_frag(80.0, 20.0, 14.0),
+            text_frag(" after", 14.0),
+        ],
+        ..Default::default()
+    };
+    let small = ParagraphFlat {
+        fragments: vec![
+            text_frag("before ", 14.0),
+            attachment_frag(20.0, 20.0, 14.0),
+            text_frag(" after", 14.0),
+        ],
+        ..Default::default()
+    };
+    let small_w = service.shape(&small, f32::MAX).width;
+    let large_w = service.shape(&resized, f32::MAX).width;
+    assert!(
+        (large_w - small_w - 60.0).abs() < 1.0,
+        "expected width delta 60, got small={small_w} large={large_w}"
+    );
+}
+
+#[gpui::test]
+fn inline_attachment_selection_and_hit_testing_follow_attachment_width(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(super::install_measure_handler);
+    let p = ParagraphFlat {
+        fragments: vec![
+            text_frag("Hello ", 14.0),
+            attachment_frag(40.0, 16.0, 14.0),
+            text_frag(" world", 14.0),
+        ],
+        selectable: true,
+        ..Default::default()
+    };
+    let full_text = super::paragraph_text(&p);
+    let att_start = "Hello ".len();
+    let att_end = att_start + "\u{FFFC}".len();
+    assert_eq!(&full_text[att_start..att_end], "\u{FFFC}");
+
+    let world_rects = super::text_range_rects(&p, 300.0, att_end..full_text.len());
+    assert_eq!(world_rects.len(), 1);
+    let (wx, wy, ww, wh) = world_rects[0];
+    let hello_width = super::TEXT_SERVICE
+        .get()
+        .unwrap()
+        .shape(
+            &ParagraphFlat {
+                fragments: vec![text_frag("Hello ", 14.0)],
+                ..Default::default()
+            },
+            300.0,
+        )
+        .width;
+    assert!(
+        (wx - (hello_width + 40.0)).abs() < 1.0,
+        "expected ' world' rect x near {}, got {wx}",
+        hello_width + 40.0
+    );
+
+    let hit_world = super::text_index_at(&p, 300.0, wx + ww * 0.5, wy + wh * 0.5);
+    assert!(
+        hit_world.is_some_and(|ix| (att_end..=full_text.len()).contains(&ix)),
+        "expected hit inside ' world' ({att_end}..={}), got {hit_world:?}",
+        full_text.len()
+    );
+    assert_eq!(
+        super::text_index_at(&p, 300.0, hello_width + 5.0, wy + wh * 0.5),
+        Some(att_start)
+    );
+    assert_eq!(
+        super::text_index_at(&p, 300.0, hello_width + 35.0, wy + wh * 0.5),
+        Some(att_end)
+    );
+
+    // Copying a selection spanning an attachment omits the placeholder character.
+    assert_eq!(
+        super::selected_paragraph_text(&p, 0..full_text.len()).as_deref(),
+        Some("Hello  world")
+    );
+    assert_eq!(super::selected_paragraph_text(&p, att_start..att_end), None);
+}
+
+#[gpui::test]
+fn inline_attachment_adjacent_boxes_wrap_and_ellipsis_after_attachment_does_not_corrupt_it(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(super::install_measure_handler);
+    let service = super::TEXT_SERVICE.get().expect("text service installed");
+
+    // Adjacent attachments without spaces wrap cleanly onto separate rows.
+    let adjacent = ParagraphFlat {
+        fragments: vec![
+            attachment_frag(40.0, 16.0, 14.0),
+            attachment_frag(40.0, 16.0, 14.0),
+        ],
+        ..Default::default()
+    };
+    let wrapped = service.shape(&adjacent, 60.0);
+    assert_eq!(wrapped.visual_lines, 2);
+    assert_eq!(wrapped.attachments.len(), 2);
+    assert!(!wrapped.attachments[0].clipped);
+    assert!(!wrapped.attachments[1].clipped);
+    assert!(wrapped.attachments[1].y > wrapped.attachments[0].y);
+
+    // Truncating right after an attachment places the ellipsis in its own text run.
+    let ellipsized = ParagraphFlat {
+        fragments: vec![
+            attachment_frag(40.0, 16.0, 14.0),
+            text_frag("superlongwordthatwillnotfit", 14.0),
+        ],
+        max_lines: 1,
+        ellipsize: 0,
+        ..Default::default()
+    };
+    let cut = service.shape(&ellipsized, 60.0);
+    assert_eq!(cut.visual_lines, 1);
+    assert_eq!(cut.attachments.len(), 1);
+    assert!(!cut.attachments[0].clipped);
+    assert!((cut.attachments[0].width - 40.0).abs() < 0.5);
+    let rows = measure_lines(service, &ellipsized, 60.0);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0].text.ends_with('…'),
+        "expected ellipsis after kept attachment, got {:?}",
+        rows[0].text
+    );
+}

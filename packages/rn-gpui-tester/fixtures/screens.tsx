@@ -215,6 +215,11 @@ export const renderScreen: Record<
     ),
   'text-rows': props =>
     React.createElement(require('./components/TextRowsFixture').default, props),
+  'inline-view-in-text': props =>
+    React.createElement(
+      require('./components/InlineViewInTextFixture').default,
+      props,
+    ),
   'text-raster': props =>
     React.createElement(
       require('./components/TextRasterFixture').default,
