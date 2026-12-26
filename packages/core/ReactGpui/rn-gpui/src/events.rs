@@ -832,6 +832,7 @@ pub fn outside_window_pointer() -> impl gpui::IntoElement {
                 crate::pointer_drag::follow(window);
                 crate::builtins::text_select::follow_drag(window);
                 crate::component_drag::follow(window);
+                crate::scroll_indicator::follow_drag(window);
                 window.on_mouse_event(|event: &gpui::MouseMoveEvent, phase, window, cx| {
                     if phase != gpui::DispatchPhase::Capture
                         || event.pressed_button.is_none()

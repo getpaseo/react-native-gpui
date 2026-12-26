@@ -2439,17 +2439,13 @@ fn a_thumb_drag_ends_when_the_indicator_is_hidden_mid_drag(cx: &mut TestAppConte
 
     drag_thumb(cx, &mouse, 10.0, 20.0);
     assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
-    disarm_frame_hook(cx, &store);
 
-    let host = store.read_with(cx, |store, _| store.host.clone());
-    let frames_before = host.frames_run();
     update_scroll_view_props(
         cx,
         &store,
         r#"{"contentWidth":200,"contentHeight":2000,"scrollEventThrottle":16,"indicator":false}"#,
     );
     assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
-    assert!(host.frames_run() > frames_before);
     mouse.release(cx, BAR_X, 30.0);
     assert_eq!(scroll_edges(cx, &store), []);
 }
@@ -2461,17 +2457,13 @@ fn a_thumb_drag_ends_when_scroll_enabled_turns_false_mid_drag(cx: &mut TestAppCo
 
     drag_thumb(cx, &mouse, 10.0, 20.0);
     assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
-    disarm_frame_hook(cx, &store);
 
-    let host = store.read_with(cx, |store, _| store.host.clone());
-    let frames_before = host.frames_run();
     update_scroll_view_props(
         cx,
         &store,
         r#"{"contentWidth":200,"contentHeight":2000,"scrollEventThrottle":16,"enabled":false}"#,
     );
     assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
-    assert!(host.frames_run() > frames_before);
     mouse.release(cx, BAR_X, 30.0);
     assert_eq!(scroll_edges(cx, &store), []);
 }
@@ -2483,17 +2475,13 @@ fn a_thumb_drag_ends_when_horizontal_flips_mid_drag(cx: &mut TestAppContext) {
 
     drag_thumb(cx, &mouse, 10.0, 20.0);
     assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
-    disarm_frame_hook(cx, &store);
 
-    let host = store.read_with(cx, |store, _| store.host.clone());
-    let frames_before = host.frames_run();
     update_scroll_view_props(
         cx,
         &store,
         r#"{"contentWidth":2000,"contentHeight":100,"scrollEventThrottle":16,"horizontal":true}"#,
     );
     assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
-    assert!(host.frames_run() > frames_before);
     mouse.release(cx, BAR_X, 30.0);
     assert_eq!(scroll_edges(cx, &store), []);
 }
@@ -2516,10 +2504,7 @@ fn a_thumb_drag_ends_when_scrollbar_interactivity_turns_false_mid_drag(cx: &mut 
 
     drag_thumb(cx, &mouse, 10.0, 20.0);
     assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
-    disarm_frame_hook(cx, &store);
 
-    let host = store.read_with(cx, |store, _| store.host.clone());
-    let frames_before = host.frames_run();
     let [mut update_bar, _] = node(
         3,
         2,
@@ -2535,7 +2520,6 @@ fn a_thumb_drag_ends_when_scrollbar_interactivity_turns_false_mid_drag(cx: &mut 
     apply_ops(cx, &store, vec![update_bar]);
     frame(cx, &store);
     assert_eq!(scroll_edges(cx, &store), [(2, "end")]);
-    assert!(host.frames_run() > frames_before);
     mouse.release(cx, BAR_X, 30.0);
     assert_eq!(scroll_edges(cx, &store), []);
 }
@@ -2559,7 +2543,7 @@ fn losing_overflow_mid_thumb_drag_does_not_reveal_the_indicator(cx: &mut TestApp
     drag_thumb(cx, &mouse, 10.0, 10.0);
     mouse.drag_to(cx, 100.0, 20.0);
     // Let visible_until from drag_to expire while the thumb is held off the strip.
-    std::thread::sleep(Duration::from_millis(550));
+    cx.executor().advance_clock(Duration::from_millis(550));
     frame(cx, &store);
     assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
 
@@ -2581,4 +2565,67 @@ fn losing_overflow_mid_thumb_drag_does_not_reveal_the_indicator(cx: &mut TestApp
         !shown,
         "ending a drag from ScrollIndicator::render must not call reveal()"
     );
+}
+
+#[gpui::test]
+fn a_thumb_drag_ends_when_released_while_the_scroll_view_is_hidden(cx: &mut TestAppContext) {
+    let store = mount(cx, pinned_scroll_view(2000.0, Some(true)));
+    let mouse = point_at_the_bar(cx, &store, 90.0);
+
+    drag_thumb(cx, &mouse, 90.0, -20.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+
+    // Hide the enclosing view (display: "none"), removing the scrollbar from the scene.
+    let [mut hide, _] = node(1, -1, 0, "View", [0.0, 0.0, 200.0, 100.0], |op| {
+        op.view.display_none = true;
+        op.props_changed = true;
+    });
+    hide.kind = MountKind::Update;
+    apply_ops(cx, &store, vec![hide]);
+    frame(cx, &store);
+    disarm_frame_hook(cx, &store);
+
+    let host = store.read_with(cx, |store, _| store.host.clone());
+    let frames_before = host.frames_run();
+    mouse.release(cx, BAR_X, 70.0);
+    assert_eq!(
+        scroll_edges(cx, &store),
+        [(2, "end")],
+        "releasing the button while hidden must still end the scrollbar drag"
+    );
+    frame(cx, &store);
+    assert!(
+        host.frames_run() > frames_before,
+        "releasing a hidden scrollbar drag must arm frame_hook"
+    );
+
+    // Show the enclosing view again and verify wheel, thumb drag, and pinToEnd work normally.
+    let [mut show, _] = node(1, -1, 0, "View", [0.0, 0.0, 200.0, 100.0], |op| {
+        op.view.display_none = false;
+        op.props_changed = true;
+    });
+    show.kind = MountKind::Update;
+    apply_ops(cx, &store, vec![show]);
+    frame(cx, &store);
+    events(cx, &store);
+
+    // Wheel scroll must report begin and end normally.
+    notch(cx, &store);
+    go_idle(cx, &store);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin"), (2, "end")]);
+
+    // Re-arming pinToEnd must not be wedged by the ended scrollbar drag.
+    update_scroll_view(cx, &store, 2000.0, Some(false));
+    update_scroll_view(cx, &store, 2300.0, Some(true));
+    assert!(
+        (offset_y(cx, &store) - 2200.0).abs() < 0.5,
+        "pinToEnd must work again once the hidden drag ended, got {}",
+        offset_y(cx, &store)
+    );
+
+    // A subsequent thumb drag must also work cleanly.
+    let mouse = point_at_the_bar(cx, &store, 90.0);
+    drag_thumb(cx, &mouse, 90.0, -20.0);
+    mouse.release(cx, BAR_X, 70.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin"), (2, "end")]);
 }

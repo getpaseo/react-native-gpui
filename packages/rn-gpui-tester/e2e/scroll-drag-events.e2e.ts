@@ -54,8 +54,9 @@ test('wheel scroll delivers onScrollBeginDrag and onScrollEndDrag through Fabric
 test('scrollbar thumb drag held past 500 ms still delivers onScrollEndDrag on release', async () => {
   await reset();
   const [scroll] = await app.query('testID', 'drag-events-scroll', true);
+  const top = (await app.menuBarState()).inset;
   const thumbX = scroll.frame.x + scroll.frame.width - 8;
-  const thumbY = scroll.frame.y + 14;
+  const thumbY = scroll.frame.y + top + 14;
 
   // Reveal the overlay scrollbar by hovering over the right-edge strip.
   await app.mouseMove({ x: thumbX, y: thumbY });
@@ -85,8 +86,9 @@ test('scrollbar thumb drag held past 500 ms still delivers onScrollEndDrag on re
 test('scrollbar track press delivers begin and end drag events', async () => {
   await reset();
   const [scroll] = await app.query('testID', 'drag-events-scroll', true);
+  const top = (await app.menuBarState()).inset;
   const trackX = scroll.frame.x + scroll.frame.width - 8;
-  const trackY = scroll.frame.y + scroll.frame.height - 20;
+  const trackY = scroll.frame.y + top + scroll.frame.height - 20;
 
   await app.mouseMove({ x: trackX, y: trackY });
   await app.waitForIdle();

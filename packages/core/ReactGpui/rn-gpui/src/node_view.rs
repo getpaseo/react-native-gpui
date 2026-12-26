@@ -2898,7 +2898,7 @@ impl RNNode {
         self.scroll_parts
             .as_ref()
             .and_then(|parts| parts.indicator.as_ref())
-            .is_some_and(|indicator| indicator.read(cx).shown())
+            .is_some_and(|indicator| indicator.read(cx).shown(cx))
     }
 
     pub(crate) fn scroll_strategy_name(&self) -> Option<&'static str> {

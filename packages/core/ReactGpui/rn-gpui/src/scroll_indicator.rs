@@ -4,8 +4,8 @@
 
 use crate::node_view::DirectScroller;
 use gpui::{
-    canvas, div, prelude::*, px, App, Context, DragMoveEvent, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, ScrollHandle, Task, Window,
+    canvas, div, prelude::*, px, App, Context, DispatchPhase, DragMoveEvent, MouseButton,
+    MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Task, WeakEntity, Window,
 };
 use serde_json::Value;
 use std::cell::Cell;
@@ -124,6 +124,32 @@ impl Render for DragGhost {
     }
 }
 
+/// The scrollbar currently being dragged, if any. One pointer, so one at a time.
+#[derive(Default)]
+struct ActiveDrag(Option<WeakEntity<ScrollIndicator>>);
+
+impl gpui::Global for ActiveDrag {}
+
+fn take_active_drag(cx: &mut App) -> Option<WeakEntity<ScrollIndicator>> {
+    cx.try_global::<ActiveDrag>()?;
+    cx.global_mut::<ActiveDrag>().0.take()
+}
+
+/// Ends an active scrollbar thumb drag on left-button release anywhere in the
+/// window, including when the scroll view was hidden or culled mid-drag.
+pub(crate) fn follow_drag(window: &mut Window) {
+    window.on_mouse_event(|event: &MouseUpEvent, phase, window, cx| {
+        if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+            return;
+        }
+        if let Some(indicator) = take_active_drag(cx) {
+            let _ = indicator.update(cx, |indicator, cx| {
+                indicator.release(window, cx);
+            });
+        }
+    });
+}
+
 /// Where the pointer and the content were when the thumb was pressed.
 #[derive(Clone, Copy)]
 struct DragStart {
@@ -185,7 +211,7 @@ impl ScrollIndicator {
         scroller: Rc<DirectScroller>,
         emit: EmitEvent,
         window: &mut Window,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) {
         self.spec = spec;
         self.scroller = Some(scroller);
@@ -204,7 +230,7 @@ impl ScrollIndicator {
     }
 
     /// Whether the thumb is shown right now.
-    pub(crate) fn shown(&self) -> bool {
+    pub(crate) fn shown(&self, cx: &App) -> bool {
         let (viewport, max_offset) = self.main_extents();
         if thumb(&self.spec(), viewport, max_offset, self.main_offset()).is_none() {
             return false;
@@ -216,7 +242,7 @@ impl ScrollIndicator {
                     || self.drag.is_some()
                     || self
                         .visible_until
-                        .is_some_and(|until| Instant::now() < until)
+                        .is_some_and(|until| cx.background_executor().now() < until)
             }
         }
     }
@@ -230,7 +256,7 @@ impl ScrollIndicator {
     /// Shows the thumb, and hides it again once nothing has touched it.
     fn reveal(&mut self, cx: &mut Context<Self>) {
         let delay = self.spec.auto_hide;
-        self.visible_until = Some(Instant::now() + delay);
+        self.visible_until = Some(cx.background_executor().now() + delay);
         self.hide_task = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(delay + Duration::from_millis(30))
@@ -271,12 +297,32 @@ impl ScrollIndicator {
         }
     }
 
-    fn press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn clear_active_drag(cx: &mut Context<Self>) {
+        let me = cx.entity_id();
+        let matches = cx
+            .try_global::<ActiveDrag>()
+            .and_then(|active| active.0.as_ref())
+            .is_some_and(|weak| weak.entity_id() == me);
+        if matches {
+            cx.global_mut::<ActiveDrag>().0 = None;
+        }
+    }
+
+    fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_drag(window, cx);
+        if let Some(previous) = take_active_drag(cx) {
+            if previous.entity_id() != cx.entity_id() {
+                let _ = previous.update(cx, |indicator, cx| {
+                    indicator.cancel_drag(window, cx);
+                });
+            }
+        }
         self.drag = Some(DragStart {
             pointer: self.axis(event.position),
             offset: self.main_offset(),
             moved: false,
         });
+        cx.set_global(ActiveDrag(Some(cx.weak_entity())));
         cx.stop_propagation();
     }
 
@@ -365,7 +411,8 @@ impl ScrollIndicator {
 
     /// Ends an open thumb drag without revealing or notifying — safe during
     /// render or when the indicator is hidden, disabled, or replaced.
-    pub(crate) fn cancel_drag(&mut self, window: &mut Window, cx: &App) -> bool {
+    pub(crate) fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        Self::clear_active_drag(cx);
         let Some(start) = self.drag.take() else {
             return false;
         };
@@ -402,7 +449,7 @@ fn thumb(spec: &ScrollbarSpec, viewport: f32, max_offset: f32, offset: f32) -> O
 impl Render for ScrollIndicator {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let offset = self.handle.offset();
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         if offset != self.last_offset {
             self.last_offset = offset;
             if self.programmatic.replace(false) {
@@ -426,9 +473,6 @@ impl Render for ScrollIndicator {
             self.cancel_drag(window, cx);
             return overlay;
         };
-        if !spec.interactive {
-            self.cancel_drag(window, cx);
-        }
         let recent = self.visible_until.is_some_and(|until| now < until);
         let shown = match spec.visibility {
             Visibility::Always => true,
@@ -499,17 +543,9 @@ impl Render for ScrollIndicator {
             .when(spec.interactive, |bar| {
                 bar.on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                        this.press(event, cx);
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        this.press(event, window, cx);
                     }),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseUpEvent, window, cx| this.release(window, cx)),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseUpEvent, window, cx| this.release(window, cx)),
                 )
                 .on_drag(ThumbDrag, |_, _, _, cx| cx.new(|_| DragGhost))
                 .on_drag_move(cx.listener(
