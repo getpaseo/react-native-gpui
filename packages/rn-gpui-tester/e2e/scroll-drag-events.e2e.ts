@@ -45,10 +45,10 @@ test('wheel scroll delivers onScrollBeginDrag and onScrollEndDrag through Fabric
   await reset();
   const [scroll] = await app.query('testID', 'drag-events-scroll', true);
   await app.scroll(scroll.tag, 0, -60);
-  await sleep(250);
-  await app.waitForIdle();
+  await desktopExpect(app.getByTestId('drag-events-log')).toHaveText(
+    'begin,end',
+  );
   expect(Number(await readText('drag-events-offset'))).toBeGreaterThan(0);
-  expect(await readText('drag-events-log')).toBe('begin,end');
 });
 
 test('scrollbar thumb drag held past 500 ms still delivers onScrollEndDrag on release', async () => {

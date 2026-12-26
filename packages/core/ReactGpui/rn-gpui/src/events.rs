@@ -907,6 +907,7 @@ pub fn cancel_presses(window: &mut Window, cx: &mut App) {
     crate::component_drag::cancel(window, cx);
     crate::drag_drop::cancel(window, cx);
     crate::pointer_drag::cancel(window, cx);
+    crate::scroll_indicator::cancel_active_drag(window, cx);
     let Some(store) = store_from(cx) else {
         return;
     };

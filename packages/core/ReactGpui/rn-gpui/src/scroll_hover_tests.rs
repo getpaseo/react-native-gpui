@@ -2629,3 +2629,76 @@ fn a_thumb_drag_ends_when_released_while_the_scroll_view_is_hidden(cx: &mut Test
     mouse.release(cx, BAR_X, 70.0);
     assert_eq!(scroll_edges(cx, &store), [(2, "begin"), (2, "end")]);
 }
+
+#[gpui::test]
+fn a_thumb_drag_ends_when_the_window_deactivates(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    drag_thumb(cx, &mouse, 10.0, 20.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+    let dragged_at = offset_y(cx, &store);
+    disarm_frame_hook(cx, &store);
+
+    let (window, host) = store.read_with(cx, |store, _| (store.window, store.host.clone()));
+    let frames_before = host.frames_run();
+    window
+        .update(cx, |_, window, app| {
+            crate::events::cancel_presses(window, app);
+        })
+        .unwrap();
+    assert_eq!(
+        scroll_edges(cx, &store),
+        [(2, "end")],
+        "window deactivation must end an open scrollbar drag"
+    );
+    frame(cx, &store);
+    assert!(
+        host.frames_run() > frames_before,
+        "ending a scrollbar drag on window deactivation must arm frame_hook"
+    );
+    assert!(
+        !cx.read(|cx| cx.has_active_drag()),
+        "window deactivation must clear GPUI's active thumb drag"
+    );
+
+    mouse.drag_to(cx, BAR_X, 60.0);
+    mouse.release(cx, BAR_X, 60.0);
+    assert_eq!(offset_y(cx, &store), dragged_at);
+    assert_eq!(scroll_edges(cx, &store), []);
+}
+
+#[gpui::test]
+fn a_thumb_drag_ends_after_an_unseen_release_outside_the_window(cx: &mut TestAppContext) {
+    let store = mount(cx, scroll_view(16.0, |_| Vec::new()));
+    let mouse = point_at_the_bar(cx, &store, 10.0);
+
+    drag_thumb(cx, &mouse, 10.0, 20.0);
+    assert_eq!(scroll_edges(cx, &store), [(2, "begin")]);
+    let dragged_at = offset_y(cx, &store);
+    disarm_frame_hook(cx, &store);
+
+    let host = store.read_with(cx, |store, _| store.host.clone());
+    let frames_before = host.frames_run();
+    // The button came up outside the window, so the next move reports no button held.
+    mouse.hover_to(cx, 100.0, 40.0);
+    assert_eq!(
+        scroll_edges(cx, &store),
+        [(2, "end")],
+        "a move with no left button held must end an open scrollbar drag"
+    );
+    frame(cx, &store);
+    assert!(
+        host.frames_run() > frames_before,
+        "ending a scrollbar drag after a missed release must arm frame_hook"
+    );
+    assert!(
+        !cx.read(|cx| cx.has_active_drag()),
+        "a missed release must clear GPUI's active thumb drag"
+    );
+
+    mouse.drag_to(cx, BAR_X, 60.0);
+    mouse.release(cx, BAR_X, 60.0);
+    assert_eq!(offset_y(cx, &store), dragged_at);
+    assert_eq!(scroll_edges(cx, &store), []);
+}

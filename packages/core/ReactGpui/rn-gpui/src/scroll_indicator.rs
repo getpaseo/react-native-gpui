@@ -5,7 +5,8 @@
 use crate::node_view::DirectScroller;
 use gpui::{
     canvas, div, prelude::*, px, App, Context, DispatchPhase, DragMoveEvent, MouseButton,
-    MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Task, WeakEntity, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Task, WeakEntity,
+    Window,
 };
 use serde_json::Value;
 use std::cell::Cell;
@@ -135,8 +136,21 @@ fn take_active_drag(cx: &mut App) -> Option<WeakEntity<ScrollIndicator>> {
     cx.global_mut::<ActiveDrag>().0.take()
 }
 
+/// Cancels the active scrollbar thumb drag, if any (for example when the
+/// window loses focus or a release outside the window was missed).
+pub(crate) fn cancel_active_drag(window: &mut Window, cx: &mut App) {
+    let Some(indicator) = take_active_drag(cx) else {
+        return;
+    };
+    let _ = indicator.update(cx, |indicator, cx| {
+        indicator.release(window, cx);
+    });
+    cx.stop_active_drag(window);
+}
+
 /// Ends an active scrollbar thumb drag on left-button release anywhere in the
-/// window, including when the scroll view was hidden or culled mid-drag.
+/// window, including when the scroll view was hidden or culled mid-drag, or
+/// when a move arrives after an unseen release outside the window.
 pub(crate) fn follow_drag(window: &mut Window) {
     window.on_mouse_event(|event: &MouseUpEvent, phase, window, cx| {
         if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
@@ -146,6 +160,11 @@ pub(crate) fn follow_drag(window: &mut Window) {
             let _ = indicator.update(cx, |indicator, cx| {
                 indicator.release(window, cx);
             });
+        }
+    });
+    window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
+        if phase == DispatchPhase::Capture && event.pressed_button != Some(MouseButton::Left) {
+            cancel_active_drag(window, cx);
         }
     });
 }
@@ -469,7 +488,7 @@ impl Render for ScrollIndicator {
         let (viewport, max_offset) = self.main_extents();
         let spec = self.spec();
         let Some((start, length)) = thumb(&spec, viewport, max_offset, self.main_offset()) else {
-            // The thumb goes with the overflow, and its release would not be heard.
+            // Overflow disappeared: end the drag immediately rather than waiting for release.
             self.cancel_drag(window, cx);
             return overlay;
         };
