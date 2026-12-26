@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import { afterAll, beforeAll, expect, test } from 'vitest';
@@ -11,6 +12,7 @@ import {
 
 const PROXY_PORT = 38517;
 const TARGET_PORT = 38518;
+const CERTS = path.resolve('packages/rn-gpui-tester/e2e/certs');
 
 let app: DesktopApp;
 const proxied: string[] = [];
@@ -19,6 +21,8 @@ let proxy: http.Server;
 let target: http.Server;
 let dns: net.Server;
 let secondDns: net.Server;
+let unknowingDns: https.Server;
+let knowingDns: https.Server;
 let connections = 0;
 
 /** A name /etc/hosts gives to the loopback address, which only the system resolves. */
@@ -39,6 +43,34 @@ const loopbackAlias = (() => {
 })();
 let secondConnections = 0;
 
+/**
+ * A DNS-over-HTTPS server that gives every name the loopback address, or
+ * answers "no such name" (NXDOMAIN) to all of them.
+ */
+function dnsOverHttpsServer(knowsNames: boolean) {
+  const options = {
+    cert: fs.readFileSync(path.join(CERTS, 'loopback-cert.pem')),
+    key: fs.readFileSync(path.join(CERTS, 'loopback-key.pem')),
+  };
+  return https.createServer(options, async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    // A 12 byte header, then the name, its type and its class.
+    const query = Buffer.concat(chunks);
+    const isIpv4 = query.readUInt16BE(query.length - 4) === 1;
+    const header = Buffer.from(query.subarray(0, 12));
+    header.writeUInt16BE(knowsNames ? 0x8180 : 0x8183, 2);
+    const answers = [header, query.subarray(12)];
+    if (knowsNames && isIpv4) {
+      header.writeUInt16BE(1, 6);
+      // The name at offset 12, type A, class IN, 60 s, four bytes of address.
+      answers.push(Buffer.from('c00c000100010000003c00047f000001', 'hex'));
+    }
+    response.setHeader('content-type', 'application/dns-message');
+    response.end(Buffer.concat(answers));
+  });
+}
+
 beforeAll(async () => {
   dns = net.createServer(socket => {
     connections += 1;
@@ -51,6 +83,14 @@ beforeAll(async () => {
   });
   await new Promise<void>(resolve =>
     secondDns.listen(38520, '127.0.0.1', resolve),
+  );
+  unknowingDns = dnsOverHttpsServer(false);
+  await new Promise<void>(resolve =>
+    unknowingDns.listen(38521, '127.0.0.1', resolve),
+  );
+  knowingDns = dnsOverHttpsServer(true);
+  await new Promise<void>(resolve =>
+    knowingDns.listen(38522, '127.0.0.1', resolve),
   );
   proxy = http.createServer((request, response) => {
     proxied.push(`${request.method} ${request.url}`);
@@ -76,6 +116,9 @@ beforeAll(async () => {
       RN_GPUI_MODULE: 'NetworkFixture',
       RN_GPUI_DEV_PORT: '1',
       RN_GPUI_TEST_FAKE_NATIVE_UI: '1',
+      RN_GPUI_TEST_CA_FILE: path.join(CERTS, 'loopback-cert.pem'),
+      // libcurl would send the DNS queries to the machine's proxy.
+      no_proxy: '127.0.0.1',
     },
     initialProps: { host: loopbackAlias },
     disableAnimations: true,
@@ -91,6 +134,8 @@ afterAll(async () => {
   target?.close();
   dns?.close();
   secondDns?.close();
+  unknowingDns?.close();
+  knowingDns?.close();
 });
 
 async function run(name: string) {
@@ -155,6 +200,13 @@ test('several DNS-over-HTTPS servers are tried in order', async () => {
   );
   expect(connections).toBeGreaterThan(before[0]);
   expect(secondConnections).toBeGreaterThan(before[1]);
+});
+
+test('a name a DNS-over-HTTPS server says does not exist is asked of the next', async () => {
+  let asked = 0;
+  unknowingDns.on('request', () => (asked += 1));
+  expect(await run('dohNoSuchName')).toBe('200 from-target');
+  expect(asked).toBeGreaterThan(0);
 });
 
 test.skipIf(loopbackAlias === undefined)(

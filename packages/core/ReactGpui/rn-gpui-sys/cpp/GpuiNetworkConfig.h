@@ -18,6 +18,11 @@ rust::String rn_gpui_network_configure(
     rust::Str bypass,
     rust::Str doh);
 
+// Trusts the certificates in the PEM file at `path` in place of the built-in
+// ones, for the servers of new requests and for DNS-over-HTTPS servers. Only a
+// test build calls it.
+void rn_gpui_network_set_ca_file(rust::Str path);
+
 // The proxy a request to `url` goes through, as "DIRECT" or the proxy's URL.
 rust::String rn_gpui_network_proxy_for(rust::Str url);
 

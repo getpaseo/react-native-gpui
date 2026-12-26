@@ -580,6 +580,9 @@ pub mod ffi {
         /// Replaces the proxy and DNS settings; returns an error message or an
         /// empty string.
         fn rn_gpui_network_configure(mode: &str, rules: &str, bypass: &str, doh: &str) -> String;
+        /// Trusts the certificates in a PEM file in place of the built-in ones.
+        /// Only a test build calls it.
+        fn rn_gpui_network_set_ca_file(path: &str);
         /// The proxy a request to `url` uses: `DIRECT` or the proxy's URL.
         fn rn_gpui_network_proxy_for(url: &str) -> String;
     }

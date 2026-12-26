@@ -68,6 +68,16 @@ const SCENARIOS: Record<string, (host?: string) => Promise<string>> = {
     await Network.setDnsOverHttps(null);
     return `${result} | ${settings.dnsOverHttpsServers.length} ${settings.dnsOverHttps}`;
   },
+  dohNoSuchName: async () => {
+    await Network.setProxy('direct');
+    await Network.setDnsOverHttps([
+      'https://127.0.0.1:38521/dns-query',
+      'https://127.0.0.1:38522/dns-query',
+    ]);
+    const result = await get('http://doh-name.invalid:38518/hello');
+    await Network.setDnsOverHttps(null);
+    return result;
+  },
   dohSystem: async host => {
     await Network.setProxy('direct');
     await Network.setDnsOverHttps(['https://127.0.0.1:38519/dns-query']);

@@ -277,6 +277,9 @@ fn instance_generation() -> u64 {
 pub(crate) fn start(app: &mut App, store: Entity<ViewStore>, window: AnyWindowHandle) {
     let token = std::env::var("RN_GPUI_TEST_DRIVER_TOKEN")
         .expect("RN_GPUI_TEST_DRIVER=1 requires RN_GPUI_TEST_DRIVER_TOKEN");
+    if let Ok(path) = std::env::var("RN_GPUI_TEST_CA_FILE") {
+        rn_gpui_sys::ffi::rn_gpui_network_set_ca_file(&path);
+    }
     let listener =
         TcpListener::bind("127.0.0.1:0").expect("could not bind the GPUI test driver to loopback");
     let port = listener
