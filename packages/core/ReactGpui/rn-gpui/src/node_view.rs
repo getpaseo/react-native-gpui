@@ -3512,8 +3512,16 @@ pub(crate) fn dispatch_key(
     event_type: &str,
     key: &gpui::Keystroke,
     repeat: bool,
+    window: &Window,
     cx: &App,
 ) {
+    let shift = key.modifiers.shift
+        || (crate::desktop::keymap::is_non_letter_char(&key.key) && window.modifiers().shift)
+        || crate::desktop::keymap::implies_shift(&key.key);
+    let modifiers = gpui::Modifiers {
+        shift,
+        ..key.modifiers
+    };
     report_key(
         tag,
         event_type,
@@ -3524,7 +3532,7 @@ pub(crate) fn dispatch_key(
             key_code: crate::desktop::keymap::key_code(&key.key),
         },
         repeat,
-        &key.modifiers,
+        &modifiers,
         cx,
     );
 }

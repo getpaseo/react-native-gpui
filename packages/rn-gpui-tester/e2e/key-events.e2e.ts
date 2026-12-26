@@ -58,3 +58,30 @@ test('a press event carries the modifier keys', async () => {
     'shift=true ctrl=false alt=false meta=true',
   );
 });
+
+test('shifted punctuation keystrokes report shiftKey and W3C code', async () => {
+  const [grandchild] = await app.query('testID', 'keys-grandchild', true);
+  await app.focus(grandchild.tag);
+  await app.waitForIdle();
+
+  await app.press('ctrl-~');
+  await app.waitForIdle();
+  expect(await app.getByTestId('keys-detail').textContent()).toBe(
+    '~|Backquote|96|shift=true|ctrl=true|alt=false|meta=false',
+  );
+  expect(await app.getByTestId('keys-up-detail').textContent()).toBe(
+    '~|Backquote|96|shift=true|ctrl=true|alt=false|meta=false',
+  );
+
+  await app.press('cmd-{');
+  await app.waitForIdle();
+  expect(await app.getByTestId('keys-detail').textContent()).toBe(
+    '{|BracketLeft|91|shift=true|ctrl=false|alt=false|meta=true',
+  );
+
+  await app.press('ctrl-`');
+  await app.waitForIdle();
+  expect(await app.getByTestId('keys-detail').textContent()).toBe(
+    '`|Backquote|96|shift=false|ctrl=true|alt=false|meta=false',
+  );
+});
