@@ -72,34 +72,30 @@ The drag ends on the release, when Escape is pressed, or when the window loses f
 
 ## Pointer-drag capture
 
-For JavaScript-driven drag engines that own collision detection, previews, and sortable layout in JS, `@react-native-gpui/core/desktop` exports a lower-level pointer capture primitive (`PointerDrag`, `startPointerDrag`, `stopPointerDrag`, `subscribePointerDrag`) matching DOM `setPointerCapture`:
+For JavaScript-driven drag engines that own collision detection, previews, and sortable layout in JS, `@react-native-gpui/core/desktop` exports a lower-level pointer capture primitive (`PointerDrag`) matching DOM `setPointerCapture`:
 
 ```ts
-import {
-  startPointerDrag,
-  stopPointerDrag,
-  subscribePointerDrag,
-} from '@react-native-gpui/core/desktop';
+import { PointerDrag } from '@react-native-gpui/core/desktop';
 
-const sessionId = startPointerDrag(tag);
-const subscription = subscribePointerDrag(
+const handle = PointerDrag.start(
   {
     onMove: event => {
       // event.x, event.y are in window/surface coordinates (even outside the window)
+      // event.windowId identifies the desktop window owning the capture
     },
     onUp: event => {
-      subscription.remove();
+      // listeners are automatically removed
     },
     onCancel: event => {
       // event.reason is 'escape' | 'blur' | 'lost' | 'replaced'
-      subscription.remove();
+      // listeners are automatically removed
     },
   },
-  sessionId,
+  { tag, windowId },
 );
 
-// Optional manual release without emitting up/cancel:
-stopPointerDrag(sessionId);
+// Optional manual release for this session without emitting onUp/onCancel:
+handle?.stop();
 ```
 
-Starting capture cancels the active `Pressable` touch responder so releasing never triggers a click, suppresses hover enter/leave updates on crossed views, continues delivering move and release events outside window bounds, and uses the dedicated `gpuiDesktop:pointerDragMove`, `gpuiDesktop:pointerDragUp`, and `gpuiDesktop:pointerDragCancel` device-event channel so it never collides with OS `acceptsFiles` drop events.
+Calling `PointerDrag.start` atomically subscribes before invoking native capture, cancels the active `Pressable` touch responder and competing press interactions (text selection, component drag, view drag, tooltips) so releasing never triggers a click or stale selection, suppresses hover enter/leave updates on crossed views in the capturing window, continues delivering move and release events outside window bounds, reconciles hover when capture ends, and keeps its capture stream separate from OS `acceptsFiles` drop events.

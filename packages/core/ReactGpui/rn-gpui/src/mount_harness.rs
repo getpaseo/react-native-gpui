@@ -72,6 +72,37 @@ pub(crate) fn drag_events(
         .collect()
 }
 
+pub(crate) fn view_op(
+    tag: i32,
+    parent: i32,
+    index: i32,
+    [x, y, w, h]: [f32; 4],
+    change: impl FnOnce(&mut MountOp),
+) -> [MountOp; 2] {
+    let mut create = op(MountKind::Create, tag, -1, "View");
+    create.frame = RectF { x, y, w, h };
+    change(&mut create);
+    let mut insert = op(MountKind::Insert, tag, parent, "View");
+    insert.index = index;
+    [create, insert]
+}
+
+pub(crate) fn take_events(
+    cx: &mut TestAppContext,
+    store: &gpui::Entity<ViewStore>,
+) -> Vec<(i32, String, serde_json::Value)> {
+    cx.run_until_parked();
+    cx.read_entity(store, |store, _| store.host.take_dispatched_events())
+}
+
+pub(crate) fn take_device_json_events(
+    cx: &mut TestAppContext,
+    store: &gpui::Entity<ViewStore>,
+) -> Vec<(String, serde_json::Value)> {
+    cx.run_until_parked();
+    cx.read_entity(store, |store, _| store.host.take_device_json_events())
+}
+
 pub(crate) fn store_with_root(cx: &mut TestAppContext) -> gpui::Entity<ViewStore> {
     crate::builtins::scrollview::register();
     let overlay_host = cx.new(|_| OverlayHost::new());

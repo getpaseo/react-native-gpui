@@ -2,11 +2,11 @@
  * Native pointer-drag capture for JS-driven drag and drop.
  *
  * Gives JavaScript parity with DOM `setPointerCapture`: calling
- * `startPointerDrag` cancels any active `Pressable` touch responder, suppresses
- * hover enter/leave updates on crossed views, and emits window-coordinate
- * pointer move, release, and cancel events on the dedicated
- * `gpuiDesktop:pointerDrag*` channel — including while the cursor is outside
- * the window bounds.
+ * `PointerDrag.start` atomically subscribes to session events and starts native
+ * capture, cancelling the active `Pressable` touch responder and competing
+ * press interactions, suppressing hover enter/leave updates on crossed views,
+ * and delivering window-coordinate move, release, and cancel events — including
+ * while the cursor is outside the window bounds.
  *
  * @format
  */
@@ -14,17 +14,18 @@
 import { DeviceEventEmitter } from 'react-native';
 import NativeGpuiPointerDrag from '../specs/NativeGpuiPointerDrag';
 
-export const POINTER_DRAG_MOVE_EVENT = 'gpuiDesktop:pointerDragMove' as const;
-export const POINTER_DRAG_UP_EVENT = 'gpuiDesktop:pointerDragUp' as const;
-export const POINTER_DRAG_CANCEL_EVENT =
-  'gpuiDesktop:pointerDragCancel' as const;
+const POINTER_DRAG_MOVE_EVENT = 'gpuiDesktop:pointerDragMove';
+const POINTER_DRAG_UP_EVENT = 'gpuiDesktop:pointerDragUp';
+const POINTER_DRAG_CANCEL_EVENT = 'gpuiDesktop:pointerDragCancel';
 
 export type PointerDragCancelReason = 'escape' | 'blur' | 'lost' | 'replaced';
 
 export interface PointerDragEvent {
-  /** Monotonic positive session ID returned by `startPointerDrag`. */
+  /** Monotonic positive session ID for this capture. */
   sessionId: number;
-  /** React tag passed to `startPointerDrag`, or `null` when omitted. */
+  /** Desktop window ID owning the capture (`1` for the main window). */
+  windowId: number;
+  /** React tag passed to `PointerDrag.start`, or `null` when omitted. */
   tag: number | null;
   /** Pointer X in window/surface coordinates (same space as `pageX` / `measureInWindow`). */
   x: number;
@@ -46,104 +47,135 @@ export interface PointerDragHandlers {
   onCancel?: (event: PointerDragCancelEvent) => void;
 }
 
-export interface PointerDragSubscription {
-  remove(): void;
+export interface PointerDragStartOptions {
+  /** React tag of the view starting the drag, when known. */
+  tag?: number | null;
+  /** Desktop window ID owning the press, when known. */
+  windowId?: number;
 }
 
-/**
- * Starts native pointer-drag capture for an active primary-button press.
- *
- * Returns a positive monotonic session ID synchronously (`> 0`), or `0` when
- * the native `GpuiPointerDrag` module is unavailable.
- */
-export function startPointerDrag(tag?: number | null): number {
-  if (NativeGpuiPointerDrag == null) {
-    return 0;
-  }
-  const normalizedTag =
-    tag != null && Number.isInteger(tag) && tag >= 0 ? tag : undefined;
-  return NativeGpuiPointerDrag.startPointerDrag(normalizedTag);
+export interface PointerDragHandle {
+  readonly sessionId: number;
+  /** Ends this capture session without emitting `onUp` or `onCancel`. */
+  stop(): void;
 }
 
-/**
- * Releases an active pointer-drag capture without emitting an up or cancel
- * event. Pass `sessionId` so a late cleanup cannot disrupt a newer drag.
- */
-export function stopPointerDrag(sessionId?: number): void {
-  NativeGpuiPointerDrag?.stopPointerDrag(sessionId);
+function normalizeInt(
+  value: number | null | undefined,
+  min: number,
+): number | undefined {
+  return value != null && Number.isInteger(value) && value >= min
+    ? value
+    : undefined;
 }
 
-/**
- * Subscribes to native pointer-drag capture events. When `sessionId` is
- * provided, only events matching that session are delivered.
- */
-export function subscribePointerDrag(
-  handlers: PointerDragHandlers,
-  sessionId?: number,
-): PointerDragSubscription {
-  const subscriptions: Array<{ remove(): void }> = [];
-  const matches = (event: PointerDragEvent) =>
-    sessionId == null || event.sessionId === sessionId;
+type BufferedEvent =
+  | { kind: 'move'; event: PointerDragEvent }
+  | { kind: 'up'; event: PointerDragEvent }
+  | { kind: 'cancel'; event: PointerDragCancelEvent };
 
-  if (handlers.onMove) {
-    const onMove = handlers.onMove;
-    subscriptions.push(
-      DeviceEventEmitter.addListener(
-        POINTER_DRAG_MOVE_EVENT,
-        (event: PointerDragEvent) => {
-          if (matches(event)) {
-            onMove(event);
-          }
-        },
-      ),
-    );
-  }
+export const PointerDrag = {
+  /**
+   * Atomically subscribes to capture events and starts native pointer-drag
+   * capture for an active primary-button press.
+   *
+   * Returns a handle whose `stop()` ends only this session without emitting
+   * `onUp` or `onCancel`, or `null` when the native module is unavailable.
+   * Listeners are attached before invoking native and auto-removed on `onUp`,
+   * `onCancel`, or `handle.stop()`.
+   */
+  start(
+    handlers: PointerDragHandlers,
+    options?: PointerDragStartOptions,
+  ): PointerDragHandle | null {
+    if (NativeGpuiPointerDrag == null) {
+      return null;
+    }
 
-  if (handlers.onUp) {
-    const onUp = handlers.onUp;
-    subscriptions.push(
-      DeviceEventEmitter.addListener(
-        POINTER_DRAG_UP_EVENT,
-        (event: PointerDragEvent) => {
-          if (matches(event)) {
-            onUp(event);
-          }
-        },
-      ),
-    );
-  }
+    let sessionId: number | null = null;
+    let active = true;
+    const buffered: BufferedEvent[] = [];
+    const subscriptions: Array<{ remove(): void }> = [];
 
-  if (handlers.onCancel) {
-    const onCancel = handlers.onCancel;
-    subscriptions.push(
-      DeviceEventEmitter.addListener(
-        POINTER_DRAG_CANCEL_EVENT,
-        (event: PointerDragCancelEvent) => {
-          if (matches(event)) {
-            onCancel(event);
-          }
-        },
-      ),
-    );
-  }
-
-  return {
-    remove() {
+    const cleanup = () => {
+      if (!active) {
+        return;
+      }
+      active = false;
       for (const subscription of subscriptions) {
         subscription.remove();
       }
       subscriptions.length = 0;
-    },
-  };
-}
+    };
 
-export const PointerDrag = {
-  start: startPointerDrag,
-  stop: stopPointerDrag,
-  subscribe: subscribePointerDrag,
-  events: {
-    move: POINTER_DRAG_MOVE_EVENT,
-    up: POINTER_DRAG_UP_EVENT,
-    cancel: POINTER_DRAG_CANCEL_EVENT,
+    const deliver = (item: BufferedEvent) => {
+      if (!active) {
+        return;
+      }
+      if (sessionId === null) {
+        buffered.push(item);
+        return;
+      }
+      if (item.event.sessionId !== sessionId) {
+        return;
+      }
+      if (item.kind === 'move') {
+        handlers.onMove?.(item.event);
+      } else if (item.kind === 'up') {
+        cleanup();
+        handlers.onUp?.(item.event);
+      } else {
+        cleanup();
+        handlers.onCancel?.(item.event);
+      }
+    };
+
+    subscriptions.push(
+      DeviceEventEmitter.addListener(
+        POINTER_DRAG_MOVE_EVENT,
+        (event: PointerDragEvent) => deliver({ kind: 'move', event }),
+      ),
+      DeviceEventEmitter.addListener(
+        POINTER_DRAG_UP_EVENT,
+        (event: PointerDragEvent) => deliver({ kind: 'up', event }),
+      ),
+      DeviceEventEmitter.addListener(
+        POINTER_DRAG_CANCEL_EVENT,
+        (event: PointerDragCancelEvent) => deliver({ kind: 'cancel', event }),
+      ),
+    );
+
+    const tag = normalizeInt(options?.tag, 0);
+    const windowId = normalizeInt(options?.windowId, 1);
+
+    let startedId: number;
+    try {
+      startedId = NativeGpuiPointerDrag.startPointerDrag(tag, windowId);
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+
+    if (!Number.isInteger(startedId) || startedId < 1) {
+      cleanup();
+      return null;
+    }
+
+    sessionId = startedId;
+    for (const item of buffered) {
+      deliver(item);
+    }
+    buffered.length = 0;
+
+    return {
+      sessionId: startedId,
+      stop() {
+        if (!active) {
+          return;
+        }
+        cleanup();
+        NativeGpuiPointerDrag?.stopPointerDrag(startedId);
+      },
+    };
   },
-} as const;
+};

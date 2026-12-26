@@ -124,6 +124,34 @@ pub(crate) fn release(tag: i32, cx: &mut gpui::App) {
     }
 }
 
+/// Cancels an in-progress text-selection drag (one with an active anchor) when
+/// pointer capture takes over the press, clearing the anchor and selection.
+pub(crate) fn cancel_drag(cx: &mut gpui::App) {
+    let Some(tag) = active_tag(cx) else {
+        return;
+    };
+    let Some(store) = store_from(cx) else {
+        return;
+    };
+    let tree = store.read(cx).tree.clone();
+    let cleared = {
+        let mut tree_mut = tree.borrow_mut();
+        let Some(node) = tree_mut.nodes.get_mut(&tag) else {
+            return;
+        };
+        if node.text_selection_anchor.take().is_some() {
+            node.text_selection = 0..0;
+            true
+        } else {
+            false
+        }
+    };
+    if cleared {
+        release(tag, cx);
+        notify_tag(&tree, tag, cx);
+    }
+}
+
 /// A press on selectable text: a caret for one click, a word for two, a line
 /// for three.
 pub(crate) fn begin(tag: i32, point: Point<Pixels>, click_count: usize, cx: &mut gpui::App) {

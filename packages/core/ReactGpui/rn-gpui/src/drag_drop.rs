@@ -24,12 +24,14 @@ pub(crate) const THRESHOLD: f32 = 4.0;
 
 struct Pending {
     source: i32,
+    window_id: gpui::WindowId,
     start: Point<Pixels>,
     origin: Target,
 }
 
 struct Active {
     source: i32,
+    window_id: gpui::WindowId,
     id: u64,
     origin: Target,
     target: Option<i32>,
@@ -42,6 +44,15 @@ enum Session {
     Active(Active),
 }
 
+impl Session {
+    fn window_id(&self) -> gpui::WindowId {
+        match self {
+            Self::Pending(pending) => pending.window_id,
+            Self::Active(active) => active.window_id,
+        }
+    }
+}
+
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
     static NEXT_ID: Cell<u64> = const { Cell::new(1) };
@@ -52,18 +63,28 @@ pub(crate) fn tracking() -> bool {
     SESSION.with_borrow(Option::is_some)
 }
 
+/// Whether an active view drag is currently running in `window`.
+pub(crate) fn active_in(window: &Window) -> bool {
+    let window_id = window.window_handle().window_id();
+    SESSION.with_borrow(
+        |session| matches!(session, Some(Session::Active(active)) if active.window_id == window_id),
+    )
+}
+
 /// A left press landed on `target`. The nearest draggable view on its path, the
 /// target first, becomes the source if the pointer moves.
-pub(crate) fn press(cx: &App, target: &Target, position: Point<Pixels>) {
+pub(crate) fn press(window: &Window, cx: &App, target: &Target, position: Point<Pixels>) {
     let source = target
         .chain
         .iter()
         .copied()
         .find(|tag| node_flag(cx, *tag, |node| node.draggable()));
+    let window_id = window.window_handle().window_id();
     SESSION.with_borrow_mut(|session| {
         *session = source.map(|source| {
             Session::Pending(Pending {
                 source,
+                window_id,
                 start: position,
                 origin: target.clone(),
             })
@@ -114,6 +135,7 @@ pub(crate) fn moved(
             let id = NEXT_ID.replace(NEXT_ID.get() + 1);
             let active = Active {
                 source: pending.source,
+                window_id: pending.window_id,
                 id,
                 origin: pending.origin.clone(),
                 target: None,
@@ -194,12 +216,20 @@ pub(crate) fn released(
     true
 }
 
-/// The drag ended without a drop.
+/// The drag in `window` ended without a drop.
 pub(crate) fn cancel(window: &mut Window, cx: &mut App) -> bool {
-    let Some(session) = SESSION.with_borrow_mut(Option::take) else {
-        return false;
-    };
-    let Session::Active(active) = session else {
+    let window_id = window.window_handle().window_id();
+    let session = SESSION.with_borrow_mut(|slot| {
+        let matches = slot
+            .as_ref()
+            .is_some_and(|session| session.window_id() == window_id);
+        if matches {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    let Some(Session::Active(active)) = session else {
         return false;
     };
     let position = active.position;
@@ -381,25 +411,12 @@ fn emit(cx: &App, name: &str, payload: Value) {
 
 #[cfg(test)]
 mod tests {
-    use crate::mount_harness::{apply_ops, op, store_with_root, Mouse};
+    use crate::mount_harness::{
+        apply_ops, store_with_root, take_device_json_events, take_events, view_op, Mouse,
+    };
     use crate::store::{ViewStore, APP_SURFACE_ID};
-    use gpui::{AppContext as _, Entity, TestAppContext};
-    use rn_gpui_sys::ffi::{MountKind, MountOp, RectF};
-
-    fn view(
-        tag: i32,
-        parent: i32,
-        index: i32,
-        [x, y, w, h]: [f32; 4],
-        change: impl FnOnce(&mut MountOp),
-    ) -> [MountOp; 2] {
-        let mut create = op(MountKind::Create, tag, -1, "View");
-        create.frame = RectF { x, y, w, h };
-        change(&mut create);
-        let mut insert = op(MountKind::Insert, tag, parent, "View");
-        insert.index = index;
-        [create, insert]
-    }
+    use gpui::{Entity, TestAppContext};
+    use rn_gpui_sys::ffi::MountOp;
 
     fn mount(cx: &mut TestAppContext, nodes: Vec<[MountOp; 2]>) -> (Entity<ViewStore>, Mouse) {
         let store = store_with_root(cx);
@@ -409,32 +426,16 @@ mod tests {
         (store, mouse)
     }
 
-    fn take_events(
-        cx: &mut TestAppContext,
-        store: &Entity<ViewStore>,
-    ) -> Vec<(i32, String, serde_json::Value)> {
-        cx.run_until_parked();
-        cx.read_entity(store, |store, _| store.host.take_dispatched_events())
-    }
-
-    fn take_device_events(
-        cx: &mut TestAppContext,
-        store: &Entity<ViewStore>,
-    ) -> Vec<(String, serde_json::Value)> {
-        cx.run_until_parked();
-        cx.read_entity(store, |store, _| store.host.take_device_json_events())
-    }
-
     #[gpui::test]
     fn window_blur_cancels_an_active_view_drag(cx: &mut TestAppContext) {
         let (store, mouse) = mount(
             cx,
             vec![
-                view(1, -1, 0, [0.0, 0.0, 200.0, 100.0], |_| {}),
-                view(2, 1, 0, [10.0, 10.0, 40.0, 40.0], |op| {
+                view_op(1, -1, 0, [0.0, 0.0, 200.0, 100.0], |_| {}),
+                view_op(2, 1, 0, [10.0, 10.0, 40.0, 40.0], |op| {
                     op.view.draggable = true;
                 }),
-                view(3, 1, 1, [80.0, 10.0, 100.0, 80.0], |op| {
+                view_op(3, 1, 1, [80.0, 10.0, 100.0, 80.0], |op| {
                     op.view.droppable = true;
                 }),
             ],
@@ -444,7 +445,7 @@ mod tests {
         mouse.press(cx, 20.0, 20.0);
         mouse.drag_to(cx, 100.0, 30.0);
         take_events(cx, &store);
-        take_device_events(cx, &store);
+        take_device_json_events(cx, &store);
         assert!(super::tracking());
 
         window
@@ -467,7 +468,7 @@ mod tests {
             }),
             "source should receive topDragEnd(dropped=false) on blur: {events:?}"
         );
-        let device_events = take_device_events(cx, &store);
+        let device_events = take_device_json_events(cx, &store);
         assert!(
             device_events
                 .iter()
@@ -494,16 +495,16 @@ mod tests {
         let (store, mouse) = mount(
             cx,
             vec![
-                view(1, -1, 0, [0.0, 0.0, 200.0, 100.0], |_| {}),
-                view(2, 1, 0, [10.0, 10.0, 40.0, 40.0], |op| {
+                view_op(1, -1, 0, [0.0, 0.0, 200.0, 100.0], |_| {}),
+                view_op(2, 1, 0, [10.0, 10.0, 40.0, 40.0], |op| {
                     op.view.draggable = true;
                 }),
                 // Droppable ancestor at (60, 20)
-                view(3, 1, 1, [60.0, 20.0, 120.0, 70.0], |op| {
+                view_op(3, 1, 1, [60.0, 20.0, 120.0, 70.0], |op| {
                     op.view.droppable = true;
                 }),
                 // Nested child inside droppable at relative (30, 15) -> window (90, 35)
-                view(4, 3, 0, [30.0, 15.0, 60.0, 40.0], |_| {}),
+                view_op(4, 3, 0, [30.0, 15.0, 60.0, 40.0], |_| {}),
             ],
         );
 
