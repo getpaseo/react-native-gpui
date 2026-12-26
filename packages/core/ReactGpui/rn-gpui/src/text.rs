@@ -13,7 +13,7 @@ mod shaping_tests;
 
 use cache::{Lru, ShaperPool};
 use clamp::{clamp_wrapped_lines, total_rows};
-use flow::{is_mixed, RunBox, Shaper};
+use flow::{needs_flow, AttachmentBox, RunBox, Shaper};
 use gpui::{
     canvas, font, point, prelude::*, px, App, ContentMask, Font, FontStyle, FontWeight,
     SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle,
@@ -22,7 +22,7 @@ use line::{
     content_extent, font_extent, natural_line_height, wrapped_line_bytes, ParagraphLine,
     WrappedRows,
 };
-use rn_gpui_sys::ffi::{LineFlat, MeasureResult, ParagraphFlat, TextFragmentFlat};
+use rn_gpui_sys::ffi::{AttachmentFlat, LineFlat, MeasureResult, ParagraphFlat, TextFragmentFlat};
 use std::{
     borrow::Cow,
     collections::{hash_map::DefaultHasher, HashMap},
@@ -50,6 +50,9 @@ struct FragmentKey {
     text_transform: u8,
     font_variant: u32,
     background_color: u32,
+    is_attachment: bool,
+    attachment_width: u32,
+    attachment_height: u32,
 }
 
 impl FragmentKey {
@@ -67,6 +70,9 @@ impl FragmentKey {
             && self.text_transform == fragment.text_transform
             && self.font_variant == fragment.font_variant
             && self.background_color == fragment.background_color
+            && self.is_attachment == fragment.is_attachment
+            && self.attachment_width == fragment.attachment_width.to_bits()
+            && self.attachment_height == fragment.attachment_height.to_bits()
     }
 
     fn approx_bytes(&self) -> usize {
@@ -88,6 +94,9 @@ fn hash_fragment_flat(fragment: &TextFragmentFlat, state: &mut impl Hasher) {
     fragment.text_transform.hash(state);
     fragment.font_variant.hash(state);
     fragment.background_color.hash(state);
+    fragment.is_attachment.hash(state);
+    fragment.attachment_width.to_bits().hash(state);
+    fragment.attachment_height.to_bits().hash(state);
 }
 
 impl From<&TextFragmentFlat> for FragmentKey {
@@ -106,6 +115,9 @@ impl From<&TextFragmentFlat> for FragmentKey {
             text_transform: fragment.text_transform,
             font_variant: fragment.font_variant,
             background_color: fragment.background_color,
+            is_attachment: fragment.is_attachment,
+            attachment_width: fragment.attachment_width.to_bits(),
+            attachment_height: fragment.attachment_height.to_bits(),
         }
     }
 }
@@ -247,6 +259,7 @@ impl<'a> ParagraphLookup<'a> {
 
 struct ShapedParagraph {
     lines: Vec<ParagraphLine>,
+    attachments: Vec<AttachmentFlat>,
     width: f32,
     height: f32,
     visual_lines: usize,
@@ -261,6 +274,7 @@ impl ShapedParagraph {
                 .iter()
                 .map(ParagraphLine::approx_bytes)
                 .sum::<usize>()
+            + self.attachments.capacity() * std::mem::size_of::<AttachmentFlat>()
     }
 }
 
@@ -685,6 +699,9 @@ fn variant_features(variant: u32) -> Vec<(String, u32)> {
 /// The fragment's text with its `textTransform` applied.
 pub(crate) fn fragment_text(fragment: &TextFragmentFlat) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
+    if fragment.is_attachment {
+        return Cow::Borrowed("\u{FFFC}");
+    }
     match fragment.text_transform {
         1 => Cow::Owned(fragment.text.to_uppercase()),
         2 => Cow::Owned(fragment.text.to_lowercase()),
@@ -867,14 +884,15 @@ impl TextGeometry {
     }
 }
 
-/// The paragraph's text, the run for each non-empty fragment, and what each
-/// asks for besides its font.
-fn make_runs(paragraph: &ParagraphFlat) -> (String, Vec<TextRun>, Vec<RunBox>) {
+/// The paragraph's text, the run for each non-empty fragment, what each asks
+/// for besides its font, and the number of inline attachment fragments.
+fn make_runs(paragraph: &ParagraphFlat) -> (String, Vec<TextRun>, Vec<RunBox>, usize) {
     let mut text = String::new();
     let mut runs = Vec::with_capacity(paragraph.fragments.len());
     let mut boxes = Vec::with_capacity(paragraph.fragments.len());
+    let mut attachment_count = 0usize;
     for fragment in &paragraph.fragments {
-        if fragment.text.is_empty() {
+        if !fragment.is_attachment && fragment.text.is_empty() {
             continue;
         }
         let color = crate::style::color(if fragment.color == 0 {
@@ -883,29 +901,51 @@ fn make_runs(paragraph: &ParagraphFlat) -> (String, Vec<TextRun>, Vec<RunBox>) {
             fragment.color
         });
         let shown = fragment_text(fragment);
+        let attachment = fragment.is_attachment.then(|| {
+            let index = attachment_count;
+            attachment_count += 1;
+            AttachmentBox {
+                index,
+                width: if fragment.attachment_width.is_finite() && fragment.attachment_width > 0.0 {
+                    fragment.attachment_width
+                } else {
+                    0.0
+                },
+                height: if fragment.attachment_height.is_finite()
+                    && fragment.attachment_height > 0.0
+                {
+                    fragment.attachment_height
+                } else {
+                    0.0
+                },
+            }
+        });
         runs.push(TextRun {
             len: shown.len(),
             font: font_of(fragment),
             color,
-            background_color: (fragment.background_color >> 24 != 0)
+            background_color: (!fragment.is_attachment && fragment.background_color >> 24 != 0)
                 .then(|| crate::style::color(fragment.background_color)),
-            underline: fragment.underline.then_some(UnderlineStyle {
+            underline: (!fragment.is_attachment && fragment.underline).then_some(UnderlineStyle {
                 thickness: px(1.0),
                 color: None,
                 wavy: false,
             }),
-            strikethrough: fragment.strikethrough.then_some(StrikethroughStyle {
-                thickness: px(1.0),
-                color: None,
-            }),
+            strikethrough: (!fragment.is_attachment && fragment.strikethrough).then_some(
+                StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: None,
+                },
+            ),
         });
         boxes.push(RunBox {
             size: font_size_of(fragment.font_size),
             line_height: fragment.line_height,
+            attachment,
         });
         text.push_str(&shown);
     }
-    (text, runs, boxes)
+    (text, runs, boxes, attachment_count)
 }
 
 /// `natural` and `start` follow the trailing edge's mirror in a right-to-left
@@ -1210,7 +1250,7 @@ impl TextService {
             return shaped;
         }
 
-        let (text, runs, boxes) = make_runs(paragraph);
+        let (text, runs, boxes, attachment_count) = make_runs(paragraph);
         let explicit_line_height = paragraph
             .fragments
             .iter()
@@ -1218,7 +1258,7 @@ impl TextService {
             .find(|height| height.is_finite() && *height > 0.0);
         let (lines, fills_width) = {
             let mut pool = self.shapers.lock().unwrap_or_else(PoisonError::into_inner);
-            if is_mixed(&boxes) {
+            if needs_flow(&boxes) {
                 let (lines, fills_width) =
                     pool.with_unclamped(lookup.unclamped_hash, |window_text| {
                         let shaper = Shaper {
@@ -1266,16 +1306,37 @@ impl TextService {
         }
 
         let visual_lines = lines.iter().map(ParagraphLine::row_count).sum();
+        let align = text_align(resolve_alignment(paragraph.text_align));
+        let final_width = if fills_width && width < f32::MAX {
+            width
+        } else {
+            measured_width.min(width)
+        };
+        let attachments = if attachment_count > 0 {
+            let mut slots = vec![
+                AttachmentFlat {
+                    clipped: true,
+                    ..Default::default()
+                };
+                attachment_count
+            ];
+            let container_width = if width < f32::MAX { width } else { final_width };
+            let mut line_top = 0.0f32;
+            for line in &lines {
+                line.collect_attachments(line_top, align, container_width, &mut slots);
+                line_top += line.height();
+            }
+            slots
+        } else {
+            Vec::new()
+        };
         let shaped = Arc::new(ShapedParagraph {
             lines,
-            width: if fills_width && width < f32::MAX {
-                width
-            } else {
-                measured_width.min(width)
-            },
+            attachments,
+            width: final_width,
             height: measured_height,
             visual_lines,
-            text_align: text_align(resolve_alignment(paragraph.text_align)),
+            text_align: align,
         });
         self.keep(&lookup, shaped.clone());
         shaped
@@ -1405,6 +1466,7 @@ pub fn install_measure_handler(cx: &mut App) {
             MeasureResult {
                 width: shaped.width,
                 height: (shaped.height * scale).round() / scale,
+                attachments: shaped.attachments.clone(),
             },
         )
     }));
@@ -1414,6 +1476,7 @@ pub fn install_measure_handler(cx: &mut App) {
         MeasureResult {
             width: shaped.width,
             height: (shaped.height * scale).round() / scale,
+            attachments: shaped.attachments.clone(),
         }
     }));
 }
@@ -1666,6 +1729,7 @@ impl ParagraphPainter {
             .unwrap_or_else(|| {
                 Arc::new(ShapedParagraph {
                     lines: Vec::new(),
+                    attachments: Vec::new(),
                     visual_lines: 0,
                     width,
                     height,
@@ -1846,6 +1910,42 @@ impl gpui::Element for ParagraphOverlay {
 /// The paragraph's text as the shaper sees it, fragments joined.
 pub(crate) fn paragraph_text(paragraph: &ParagraphFlat) -> String {
     paragraph.fragments.iter().map(fragment_text).collect()
+}
+
+/// The paragraph's plain text with inline attachment placeholders omitted.
+pub(crate) fn paragraph_plain_text(paragraph: &ParagraphFlat) -> String {
+    paragraph
+        .fragments
+        .iter()
+        .filter(|fragment| !fragment.is_attachment)
+        .map(|fragment| fragment.text.as_str())
+        .collect()
+}
+
+/// The copyable text covered by `range`, omitting inline attachment placeholders.
+pub(crate) fn selected_paragraph_text(
+    paragraph: &ParagraphFlat,
+    range: std::ops::Range<usize>,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut offset = 0usize;
+    for fragment in &paragraph.fragments {
+        let shown = fragment_text(fragment);
+        let end = offset + shown.len();
+        if !fragment.is_attachment {
+            let start = range.start.max(offset);
+            let stop = range.end.min(end);
+            if start < stop {
+                let local_start = start - offset;
+                let local_end = stop - offset;
+                if shown.is_char_boundary(local_start) && shown.is_char_boundary(local_end) {
+                    out.push_str(&shown[local_start..local_end]);
+                }
+            }
+        }
+        offset = end;
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// The byte offset in the paragraph's text closest to a point in its box. A

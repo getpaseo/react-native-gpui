@@ -54,17 +54,28 @@ TextMeasurement TextLayoutManager::measure(
 
   // Without a table (GpuiHost not started yet) measure to zero, the same
   // result the Rust side returns when no measure handler is registered.
-  rngpui::GpuiTextSize size{.width = 0, .height = 0};
+  rngpui::GpuiTextMeasurement measured{.width = 0, .height = 0};
   if (const auto* table = rngpui::gpuiTextMeasureTable()) {
-    size = table->measureParagraph(
+    measured = table->measureParagraph(
         attributedStringBox.getValue(),
         paragraphAttributes,
         layoutConstraints.maximumSize.width,
         layoutConstraints.maximumSize.height);
+    if (measured.attachments.size() == attachments.size()) {
+      for (size_t i = 0; i < attachments.size(); ++i) {
+        const auto& att = measured.attachments[i];
+        attachments[i] = TextMeasurement::Attachment{
+            .frame =
+                {.origin = {.x = att.x, .y = att.y},
+                 .size = {.width = att.width, .height = att.height}},
+            .isClipped = att.isClipped};
+      }
+    }
   }
 
   return TextMeasurement{
-      .size = layoutConstraints.clamp({.width = size.width, .height = size.height}),
+      .size = layoutConstraints.clamp(
+          {.width = measured.width, .height = measured.height}),
       .attachments = std::move(attachments)};
 }
 

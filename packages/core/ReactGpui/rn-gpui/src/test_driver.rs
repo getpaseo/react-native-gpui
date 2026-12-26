@@ -2934,13 +2934,7 @@ fn paragraph_text(node: &RNNode) -> String {
     }
     node.paragraph
         .as_ref()
-        .map(|paragraph| {
-            paragraph
-                .fragments
-                .iter()
-                .map(|fragment| fragment.text.as_str())
-                .collect()
-        })
+        .map(crate::text::paragraph_plain_text)
         .unwrap_or_default()
 }
 
@@ -3107,25 +3101,31 @@ fn query_label(tree: &crate::node_tree::NodeTree, node: &RNNode) -> String {
     if !node.view.accessibility_label.is_empty() {
         return node.view.accessibility_label.clone();
     }
-    let text = paragraph_text(node);
-    if !text.is_empty() {
-        return text;
-    }
     let mut parts = Vec::new();
-    let mut pending: Vec<i32> = node.children.clone();
+    let own_text = paragraph_text(node);
+    if !own_text.is_empty() {
+        if node.component == "TextInput" || node.children.is_empty() {
+            return own_text;
+        }
+        parts.push(own_text);
+    }
+    let mut pending: Vec<i32> = node.children.iter().rev().copied().collect();
     let mut visited = std::collections::HashSet::new();
     while let Some(tag) = pending.pop() {
         if !visited.insert(tag) {
             continue;
         }
         if let Some(child) = tree.nodes.get(&tag) {
-            let text = paragraph_text(child);
             if !child.view.accessibility_label.is_empty() {
                 parts.push(child.view.accessibility_label.clone());
-            } else if !text.is_empty() && child.component != "TextInput" {
-                parts.push(text);
             } else {
-                pending.extend(child.children.iter().rev().copied());
+                let text = paragraph_text(child);
+                if !text.is_empty() && child.component != "TextInput" {
+                    parts.push(text);
+                }
+                if child.component != "TextInput" {
+                    pending.extend(child.children.iter().rev().copied());
+                }
             }
         }
     }
@@ -3861,6 +3861,149 @@ mod tests {
         };
 
         assert!(intersect(frame, clip).is_none());
+    }
+
+    #[gpui::test]
+    fn inline_attachment_a11y_and_query_label_strip_placeholder_and_recurse_children(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{paragraph_text, query_label};
+        use crate::mount_harness::{apply_ops, op, store_with_root};
+        use rn_gpui_sys::ffi::{MountKind, TextFragmentFlat};
+
+        let store = store_with_root(cx);
+        let mut ops = Vec::new();
+
+        // 1. Attachment-only Button: View(10) -> Paragraph(11, [attachment]) -> View(12) -> Paragraph(13, "Switched from A to B")
+        let mut btn = op(MountKind::Create, 10, -1, "View");
+        btn.view.accessible = true;
+        ops.push(btn);
+        ops.push(op(MountKind::Insert, 10, 1, "View"));
+
+        let mut outer_p = op(MountKind::Create, 11, -1, "Paragraph");
+        outer_p.has_paragraph = true;
+        outer_p.view.accessibility_native_id = "marker-title".to_string();
+        outer_p.paragraph.fragments = vec![TextFragmentFlat {
+            text: "\u{FFFC}".to_string(),
+            is_attachment: true,
+            attachment_width: 180.0,
+            attachment_height: 16.0,
+            font_size: 13.0,
+            ..Default::default()
+        }];
+        ops.push(outer_p);
+        ops.push(op(MountKind::Insert, 11, 10, "Paragraph"));
+
+        ops.push(op(MountKind::Create, 12, -1, "View"));
+        ops.push(op(MountKind::Insert, 12, 11, "View"));
+
+        let mut inner_p = op(MountKind::Create, 13, -1, "Paragraph");
+        inner_p.has_paragraph = true;
+        inner_p.paragraph.fragments = vec![TextFragmentFlat {
+            text: "Switched from A to B".to_string(),
+            font_size: 13.0,
+            ..Default::default()
+        }];
+        ops.push(inner_p);
+        ops.push(op(MountKind::Insert, 13, 12, "Paragraph"));
+
+        // 2. Target referencing outer_p via accessibilityLabelledBy.
+        let mut labelled = op(MountKind::Create, 14, -1, "View");
+        labelled.view.accessibility_labelled_by = vec!["marker-title".to_string()];
+        ops.push(labelled);
+        ops.push(op(MountKind::Insert, 14, 1, "View"));
+
+        // 3. Mixed text + inline View containing nested text: View(20) -> Paragraph(21) -> View(22) -> Paragraph(23)
+        let mut mixed_btn = op(MountKind::Create, 20, -1, "View");
+        mixed_btn.view.accessible = true;
+        ops.push(mixed_btn);
+        ops.push(op(MountKind::Insert, 20, 1, "View"));
+
+        let mut mixed_p = op(MountKind::Create, 21, -1, "Paragraph");
+        mixed_p.has_paragraph = true;
+        mixed_p.paragraph.fragments = vec![
+            TextFragmentFlat {
+                text: "before ".to_string(),
+                font_size: 14.0,
+                ..Default::default()
+            },
+            TextFragmentFlat {
+                text: "\u{FFFC}".to_string(),
+                is_attachment: true,
+                attachment_width: 40.0,
+                attachment_height: 16.0,
+                font_size: 14.0,
+                ..Default::default()
+            },
+            TextFragmentFlat {
+                text: " after".to_string(),
+                font_size: 14.0,
+                ..Default::default()
+            },
+        ];
+        ops.push(mixed_p);
+        ops.push(op(MountKind::Insert, 21, 20, "Paragraph"));
+
+        ops.push(op(MountKind::Create, 22, -1, "View"));
+        ops.push(op(MountKind::Insert, 22, 21, "View"));
+
+        let mut badge_p = op(MountKind::Create, 23, -1, "Paragraph");
+        badge_p.has_paragraph = true;
+        badge_p.paragraph.fragments = vec![TextFragmentFlat {
+            text: "badge".to_string(),
+            font_size: 12.0,
+            ..Default::default()
+        }];
+        ops.push(badge_p);
+        ops.push(op(MountKind::Insert, 23, 22, "Paragraph"));
+
+        apply_ops(cx, &store, ops);
+
+        cx.read(|cx| {
+            let tree = store.read(cx).tree.borrow();
+
+            let marker_group = tree.accessible_group_text(10);
+            assert!(!marker_group.contains('\u{FFFC}'), "got {marker_group:?}");
+            assert_eq!(marker_group, "Switched from A to B");
+
+            let labelled_by = tree.accessibility_labelled_by_text(14);
+            assert!(!labelled_by.contains('\u{FFFC}'), "got {labelled_by:?}");
+            assert_eq!(labelled_by, "Switched from A to B");
+
+            let marker_btn_label = query_label(&tree, &tree.nodes[&10]);
+            assert!(
+                !marker_btn_label.contains('\u{FFFC}'),
+                "got {marker_btn_label:?}"
+            );
+            assert_eq!(marker_btn_label, "Switched from A to B");
+
+            let marker_outer_label = query_label(&tree, &tree.nodes[&11]);
+            assert!(
+                !marker_outer_label.contains('\u{FFFC}'),
+                "got {marker_outer_label:?}"
+            );
+            assert_eq!(marker_outer_label, "Switched from A to B");
+            assert_eq!(paragraph_text(&tree.nodes[&11]), "");
+
+            let mixed_group = tree.accessible_group_text(20);
+            assert!(!mixed_group.contains('\u{FFFC}'), "got {mixed_group:?}");
+            assert!(
+                mixed_group.contains("before ")
+                    && mixed_group.contains("after")
+                    && mixed_group.contains("badge"),
+                "got {mixed_group:?}"
+            );
+
+            let mixed_label = query_label(&tree, &tree.nodes[&20]);
+            assert!(!mixed_label.contains('\u{FFFC}'), "got {mixed_label:?}");
+            assert!(
+                mixed_label.contains("before ")
+                    && mixed_label.contains("after")
+                    && mixed_label.contains("badge"),
+                "got {mixed_label:?}"
+            );
+            assert_eq!(paragraph_text(&tree.nodes[&21]), "before  after");
+        });
     }
 }
 

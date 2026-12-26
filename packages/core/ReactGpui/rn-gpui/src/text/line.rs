@@ -6,6 +6,7 @@
 
 use super::{device_scale, flow::FlowLine};
 use gpui::{point, px, App, Bounds, Pixels, ShapedRun, TextAlign, WrappedLine};
+use rn_gpui_sys::ffi::AttachmentFlat;
 use std::ops::Range;
 
 /// A visual row of a hard line, as `onTextLayout` reports it.
@@ -176,6 +177,19 @@ impl ParagraphLine {
         match self {
             Self::Wrapped(line) => line.range_rects(from, to, newline, paragraph_width),
             Self::Flow(line) => line.range_rects(from, to, newline, paragraph_width),
+        }
+    }
+
+    /// Collects visible inline attachment frames on this line.
+    pub(super) fn collect_attachments(
+        &self,
+        line_top: f32,
+        align: TextAlign,
+        container_width: f32,
+        out: &mut [AttachmentFlat],
+    ) {
+        if let Self::Flow(line) = self {
+            line.collect_attachments(line_top, align, container_width, out);
         }
     }
 

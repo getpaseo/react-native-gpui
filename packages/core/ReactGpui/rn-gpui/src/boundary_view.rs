@@ -1194,6 +1194,10 @@ fn finish_node_render(
                 fragment.font_size = scaled_font_size(fragment.font_size, scale_y);
                 fragment.line_height *= scale_y;
                 fragment.letter_spacing *= scale_x;
+                if fragment.is_attachment {
+                    fragment.attachment_width *= scale_x;
+                    fragment.attachment_height *= scale_y;
+                }
                 if let Some(color) = node.animated_text_color.or(node.state_text_color) {
                     fragment.color = color;
                 }
@@ -1214,8 +1218,12 @@ fn finish_node_render(
                 });
                 let radii = node.view.border_radii;
                 let clip = decoration.clip || node.view.overflow_hidden;
-                let overlay = (!clip
-                    || (radii.tl <= 0.0 && radii.tr <= 0.0 && radii.br <= 0.0 && radii.bl <= 0.0))
+                let overlay = node.children.is_empty()
+                    && (!clip
+                        || (radii.tl <= 0.0
+                            && radii.tr <= 0.0
+                            && radii.br <= 0.0
+                            && radii.bl <= 0.0))
                     && element.style().display != Some(Display::None)
                     && element.style().opacity.is_none_or(|opacity| opacity >= 1.0);
                 let (with_text, overlay) = crate::builtins::textinput::render::plain_paragraph(
@@ -2492,11 +2500,7 @@ fn apply_accessibility_attributes(
     }
     if node.component == "Paragraph" && node.view.accessibility_label.is_empty() {
         if let Some(paragraph) = &node.paragraph {
-            let text = paragraph
-                .fragments
-                .iter()
-                .map(|fragment| fragment.text.as_str())
-                .collect::<String>();
+            let text = crate::text::paragraph_plain_text(paragraph);
             if !text.is_empty() {
                 element = element.aria_value(text);
             }

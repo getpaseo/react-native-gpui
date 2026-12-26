@@ -759,12 +759,16 @@ impl NodeTree {
                     return;
                 }
                 if let Some(paragraph) = &view.paragraph {
-                    if !output.is_empty() {
-                        output.push(' ');
+                    let text = crate::text::paragraph_plain_text(paragraph);
+                    if !text.is_empty() {
+                        if !output.is_empty() {
+                            output.push(' ');
+                        }
+                        output.push_str(&text);
                     }
-                    for fragment in &paragraph.fragments {
-                        output.push_str(&fragment.text);
-                    }
+                }
+                for &child_tag in &view.children {
+                    collect(child_tag, active_tag, tree, output);
                 }
                 return;
             }
@@ -804,9 +808,16 @@ impl NodeTree {
             }
             if view.component == "Paragraph" {
                 if let Some(paragraph) = &view.paragraph {
-                    for fragment in &paragraph.fragments {
-                        output.push_str(&fragment.text);
+                    let text = crate::text::paragraph_plain_text(paragraph);
+                    if !text.is_empty() {
+                        if !output.is_empty() {
+                            output.push(' ');
+                        }
+                        output.push_str(&text);
                     }
+                }
+                for &child_tag in &view.children {
+                    collect(child_tag, active_tag, tree, output);
                 }
                 return;
             }

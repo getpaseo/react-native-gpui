@@ -108,6 +108,12 @@ export const screens = [
     fixture: 'TextRowsFixture',
   },
   {
+    id: 'inline-view-in-text',
+    title: 'Inline Views inside Text',
+    group: 'Text',
+    fixture: 'InlineViewInTextFixture',
+  },
+  {
     id: 'text-raster',
     title: 'Text raster against a browser',
     group: 'Text',

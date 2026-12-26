@@ -2330,6 +2330,7 @@ impl RNNode {
                     text_transform: 0,
                     font_variant: 0,
                     background_color: 0,
+                    ..Default::default()
                 });
         } else {
             paragraph.fragments[0].text.clone_from(visible);

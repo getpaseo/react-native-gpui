@@ -151,6 +151,9 @@ pub mod ffi {
         pub text_transform: u8, // 0 none, 1 uppercase, 2 lowercase, 3 capitalize
         pub font_variant: u32,  // RN's FontVariant bitmask
         pub background_color: u32, // ARGB, 0 = none
+        pub is_attachment: bool,
+        pub attachment_width: f32,
+        pub attachment_height: f32,
     }
 
     #[derive(Clone, Debug, Default)]
@@ -299,10 +302,20 @@ pub mod ffi {
         pub height: f32,
     }
 
-    #[derive(Clone, Copy, Debug, Default)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct AttachmentFlat {
+        pub x: f32,
+        pub y: f32,
+        pub width: f32,
+        pub height: f32,
+        pub clipped: bool,
+    }
+
+    #[derive(Clone, Debug, Default)]
     pub struct MeasureResult {
         pub width: f32,
         pub height: f32,
+        pub attachments: Vec<AttachmentFlat>,
     }
 
     /// One laid-out row of a paragraph, for `onTextLayout`.
@@ -727,8 +740,8 @@ pub use rust_module::{
 use std::sync::OnceLock;
 
 pub use ffi::{
-    CornersF, EdgesF, LineFlat, MeasureResult, MountBatch, MountKind, MountOp, ParagraphFlat,
-    PreparedText, RectF, ShadowF, TextFragmentFlat, ViewPropsFlat,
+    AttachmentFlat, CornersF, EdgesF, LineFlat, MeasureResult, MountBatch, MountKind, MountOp,
+    ParagraphFlat, PreparedText, RectF, ShadowF, TextFragmentFlat, ViewPropsFlat,
 };
 
 /// Where JavaScript runs with the Loom renderer: the `jsThread` autolink
