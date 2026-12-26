@@ -249,6 +249,10 @@ mod tests {
     #[test]
     fn concurrent_requests_share_the_cookie_jar() {
         install();
+        // The default follows `http_proxy`, which would take the requests away
+        // from the local server.
+        let error = rn_gpui_sys::ffi::rn_gpui_network_configure("direct", "", "", "");
+        assert_eq!(error, "");
         let server = CookieServer::start();
         let url = server.url();
         let client = RnHttpClient::new();
