@@ -50,10 +50,18 @@ struct SharedCookies {
   }
 
   static void lock(CURL*, curl_lock_data kind, curl_lock_access, void* data) {
-    static_cast<SharedCookies*>(data)->mutexes[kind].lock();
+    mutexFor(kind, data).lock();
   }
   static void unlock(CURL*, curl_lock_data kind, void* data) {
-    static_cast<SharedCookies*>(data)->mutexes[kind].unlock();
+    mutexFor(kind, data).unlock();
+  }
+
+  // Aborts on an unknown kind: libcurl's C frames cannot unwind an exception.
+  static std::mutex& mutexFor(curl_lock_data kind, void* data) {
+    auto& mutexes = static_cast<SharedCookies*>(data)->mutexes;
+    const auto index = static_cast<std::size_t>(kind);
+    CHECK_LT(index, mutexes.size());
+    return mutexes[index];
   }
 };
 

@@ -302,14 +302,16 @@ set(CURL_USE_OPENSSL ON CACHE BOOL "" FORCE)
 set(CURL_DISABLE_LDAP ON CACHE BOOL "" FORCE)
 set(CURL_USE_LIBPSL OFF CACHE BOOL "" FORCE)
 set(CURL_USE_LIBSSH2 OFF CACHE BOOL "" FORCE)
-set(CURL_ZLIB OFF CACHE STRING "" FORCE)
 set(USE_NGHTTP2 OFF CACHE BOOL "" FORCE)
 set(USE_LIBIDN2 OFF CACHE BOOL "" FORCE)
-# Both default to AUTO, which links whatever the build host has installed.
+# These default to AUTO, which links whatever the build host has installed.
+set(CURL_ZLIB OFF CACHE STRING "" FORCE)
 set(CURL_BROTLI OFF CACHE STRING "" FORCE)
 set(CURL_ZSTD OFF CACHE STRING "" FORCE)
-set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+# A normal variable, so only curl's option() sees it and the cache keeps its value.
+set(BUILD_TESTING OFF)
 add_subdirectory("${RN_GPUI_CURL_SOURCE_DIR}" "${RN_GPUI_NATIVE_DEPS_BUILD}/curl")
+unset(BUILD_TESTING)
 
 include(${REACT_COMMON_DIR}/cmake-utils/react-native-flags.cmake)
 

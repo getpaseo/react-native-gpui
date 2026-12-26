@@ -146,13 +146,16 @@ impl HttpClient for RnHttpClient {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
 
     use futures::io::AsyncReadExt;
 
     use super::*;
 
-    const COOKIE_NAMES: [&str; 3] = ["first", "second", "third"];
+    const COOKIES: [&str; 3] = ["first=alpha", "second=bravo", "third=charlie"];
 
     /// Sets three cookies on every response and echoes back the `Cookie` header
     /// the request carried.
@@ -167,9 +170,9 @@ mod tests {
             line.clear();
         }
 
-        let set_cookies: String = COOKIE_NAMES
+        let set_cookies: String = COOKIES
             .iter()
-            .map(|name| format!("Set-Cookie: {name}={}; Path=/\r\n", "v".repeat(32)))
+            .map(|cookie| format!("Set-Cookie: {cookie}; Path=/\r\n"))
             .collect();
         let response = format!(
             "HTTP/1.1 200 OK\r\n{set_cookies}Content-Length: {}\r\nConnection: close\r\n\r\n{cookie}",
@@ -180,16 +183,50 @@ mod tests {
             .expect("write the response");
     }
 
-    fn cookie_server() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
-        let url = format!("http://{}/", listener.local_addr().expect("local address"));
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let stream = stream.expect("accept a connection");
-                std::thread::spawn(move || answer_with_cookies(stream));
+    /// Stops accepting and joins its threads when dropped.
+    struct CookieServer {
+        address: SocketAddr,
+        stopping: Arc<AtomicBool>,
+        acceptor: Option<JoinHandle<()>>,
+    }
+
+    impl CookieServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+            let address = listener.local_addr().expect("local address");
+            let stopping = Arc::new(AtomicBool::new(false));
+            let stop = stopping.clone();
+            let acceptor = std::thread::spawn(move || {
+                std::thread::scope(|scope| {
+                    for stream in listener.incoming() {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let stream = stream.expect("accept a connection");
+                        scope.spawn(move || answer_with_cookies(stream));
+                    }
+                });
+            });
+            Self {
+                address,
+                stopping,
+                acceptor: Some(acceptor),
             }
-        });
-        url
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}/", self.address)
+        }
+    }
+
+    impl Drop for CookieServer {
+        fn drop(&mut self) {
+            self.stopping.store(true, Ordering::SeqCst);
+            // Wakes the acceptor, which is blocked waiting for a connection.
+            let _ = TcpStream::connect(self.address);
+            // A panic in the server has already failed the request it was answering.
+            let _ = self.acceptor.take().map(JoinHandle::join);
+        }
     }
 
     fn get(client: &RnHttpClient, url: &str) -> String {
@@ -212,7 +249,8 @@ mod tests {
     #[test]
     fn concurrent_requests_share_the_cookie_jar() {
         install();
-        let url = cookie_server();
+        let server = CookieServer::start();
+        let url = server.url();
         let client = RnHttpClient::new();
         get(&client, &url);
 
@@ -221,9 +259,9 @@ mod tests {
                 scope.spawn(|| {
                     for _ in 0..200 {
                         let sent = get(&client, &url);
-                        for name in COOKIE_NAMES {
-                            assert!(sent.contains(name), "{name} is missing from {sent:?}");
-                        }
+                        let mut cookies: Vec<&str> = sent.split("; ").collect();
+                        cookies.sort_unstable();
+                        assert_eq!(cookies, COOKIES);
                     }
                 });
             }
