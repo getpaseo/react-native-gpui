@@ -278,9 +278,10 @@ fn hover_follows_a_scroll_only_once_it_settles(cx: &mut TestAppContext) {
         })
     });
 
-    // Past the first row and on, a frame apart, without settling in between.
-    for _ in 0..6 {
-        wheel(cx, &store, 20.0, 20.0, 20.0);
+    // Past the first row and on, a frame apart, without settling in between,
+    // staying below flick speed so the scroll stops where it ended.
+    for _ in 0..30 {
+        wheel(cx, &store, 20.0, 20.0, 4.0);
         cx.executor().advance_clock(Duration::from_millis(16));
         frame(cx, &store);
     }
@@ -394,8 +395,7 @@ fn flick_a_nested_list(cx: &mut TestAppContext, inside_row: fn(i32) -> Vec<[Moun
     events(cx, &store);
 
     for _ in 0..4 {
-        // The flick speed is read off the real clock.
-        std::thread::sleep(Duration::from_millis(15));
+        cx.executor().advance_clock(Duration::from_millis(15));
         wheel(cx, &store, 20.0, 20.0, 40.0);
         frame(cx, &store);
     }
@@ -440,9 +440,10 @@ fn a_flick_delivered_in_one_update_is_still_carried_on(cx: &mut TestAppContext) 
     let window = store.read_with(cx, |store, _| store.window);
     events(cx, &store);
 
+    let clock = cx.dispatcher.scheduler().clock();
     cx.update_window(window, |_, window, cx| {
         for _ in 0..4 {
-            std::thread::sleep(Duration::from_millis(15));
+            clock.advance(Duration::from_millis(15));
             window.dispatch_event(
                 PlatformInput::Scroll(ScrollEvent {
                     position: point(px(20.0), px(20.0)),
@@ -460,6 +461,68 @@ fn a_flick_delivered_in_one_update_is_still_carried_on(cx: &mut TestAppContext) 
     assert!(
         sent.contains(&(2, "topMomentumScrollBegin".into())),
         "{sent:?}"
+    );
+}
+
+/// Flicks a scroll view and wakes what carries it on after each of `wakes` in
+/// turn, in milliseconds. Returns how long it kept moving and how far.
+#[cfg(not(target_os = "macos"))]
+fn flick_woken_after(cx: &mut TestAppContext, wakes: &[u64]) -> (u64, f32) {
+    let mut nodes = scroll_view(16.0, |_| Vec::new());
+    // Without the rows: every draw counts toward the render benchmark's total,
+    // which is shared by the tests running at the same time.
+    nodes.truncate(2);
+    let store = mount(cx, nodes);
+    let offset = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y)
+    };
+    events(cx, &store);
+
+    for _ in 0..4 {
+        cx.executor().advance_clock(Duration::from_millis(10));
+        wheel(cx, &store, 20.0, 20.0, 20.0);
+    }
+    let began = (0..100).any(|_| {
+        cx.executor().advance_clock(Duration::from_millis(1));
+        frame(cx, &store);
+        events(cx, &store).contains(&(2, "topMomentumScrollBegin".into()))
+    });
+    assert!(began, "the flick was not carried on");
+
+    let clock = cx.dispatcher.scheduler().clock();
+    let from = offset(cx);
+    let (mut at, mut waited, mut moved_at) = (from, 0, 0);
+    for &wake in wakes.iter().cycle() {
+        // Moves the clock past the timer before anything can run it.
+        clock.advance(Duration::from_millis(wake));
+        frame(cx, &store);
+        waited += wake;
+        let now = offset(cx);
+        if now != at {
+            (at, moved_at) = (now, waited);
+        } else if waited - moved_at > 1000 {
+            break;
+        }
+    }
+    (moved_at, at - from)
+}
+
+/// What carries a flick on can be woken late, by a coarse system timer or a
+/// busy machine. The flick still takes as long and goes as far.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn a_flick_woken_late_still_ends_on_time(cx: &mut TestAppContext) {
+    let (on_time_ms, on_time_went) = flick_woken_after(cx, &[16]);
+    // Windows wakes a 16 ms timer after 31, and a loaded machine later still.
+    let (late_ms, late_went) = flick_woken_after(cx, &[31, 31, 31, 200]);
+
+    assert!(
+        late_ms.abs_diff(on_time_ms) <= 200,
+        "moved for {late_ms} ms woken late, {on_time_ms} ms on time"
+    );
+    assert!(
+        (late_went - on_time_went).abs() <= 2.0,
+        "went {late_went} points woken late, {on_time_went} on time"
     );
 }
 
@@ -485,8 +548,7 @@ fn scrolls_parted_by_a_wheel_tick_are_not_carried_on_as_a_flick(cx: &mut TestApp
     events(cx, &store);
 
     for _ in 0..4 {
-        // The flick speed is read off the real clock.
-        std::thread::sleep(Duration::from_millis(15));
+        cx.executor().advance_clock(Duration::from_millis(15));
         tick(cx);
         wheel(cx, &store, 20.0, 20.0, 40.0);
     }
@@ -1402,11 +1464,10 @@ fn input_before_the_repaint_keeps_the_place_when_content_grows_above(cx: &mut Te
     assert_eq!(reported["contentSize"]["height"], 80.0 * ROW_HEIGHT);
 }
 
-/// Wheel events close enough together to be a flick. Its speed is read off the
-/// real clock, so nothing else runs between them.
+/// Wheel events close enough together to be a flick.
 fn flick_wheel(cx: &mut TestAppContext, store: &Entity<ViewStore>, by: f32) {
     for _ in 0..3 {
-        std::thread::sleep(Duration::from_millis(13));
+        cx.executor().advance_clock(Duration::from_millis(13));
         wheel(cx, store, 20.0, 20.0, by);
     }
 }
@@ -1423,17 +1484,13 @@ fn momentum_keeps_the_place_when_content_grows_above(cx: &mut TestAppContext) {
     let offset = |cx: &mut TestAppContext| {
         store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y)
     };
-    // A stall between the wheel events makes them no flick: flick again.
-    let carried = (0..5).any(|_| {
-        flick_wheel(cx, &store, -40.0);
-        let lifted = offset(cx);
-        for _ in 0..5 {
-            carry(cx);
-        }
-        offset(cx) < lifted
-    });
-    assert!(carried, "no flick was carried on");
+    flick_wheel(cx, &store, -40.0);
+    let lifted = offset(cx);
+    for _ in 0..5 {
+        carry(cx);
+    }
     let before = offset(cx);
+    assert!(before < lifted, "no flick was carried on");
 
     cx.update(|cx| {
         store.update(cx, |store, cx| store.apply_batch(older_rows(60), cx));
@@ -1444,7 +1501,7 @@ fn momentum_keeps_the_place_when_content_grows_above(cx: &mut TestAppContext) {
 
     let after = offset(cx);
     let kept = before + 60.0 * ROW_HEIGHT;
-    // Two ticks of the fastest flick the sleeps allow go less than 100.
+    // Two ticks of the flick go less than 100.
     assert!(
         after < kept && after > kept - 100.0,
         "carried on from {before} should be just above {kept}, got {after}"
@@ -1695,8 +1752,7 @@ fn flickable_scroll_view(props: &str) -> Vec<[MountOp; 2]> {
 fn flick(cx: &mut TestAppContext, store: &Entity<ViewStore>) {
     events(cx, store);
     for _ in 0..4 {
-        // The flick speed is read off the real clock.
-        std::thread::sleep(Duration::from_millis(15));
+        cx.executor().advance_clock(Duration::from_millis(15));
         wheel(cx, store, 20.0, 20.0, 40.0);
         frame(cx, store);
     }
