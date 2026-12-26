@@ -4778,21 +4778,34 @@ mod test_app_context_tests {
     }
 
     #[gpui::test]
-    fn ctrl_tilde_emits_backquote_and_shift_key_without_preceding_modifiers_changed(
-        cx: &mut TestAppContext,
-    ) {
+    fn unshifted_symbols_without_window_shift_emit_shift_false(cx: &mut TestAppContext) {
         let (store, window) = focused_inner(cx);
+        modifiers_changed(cx, window, modifiers(false, false, false, false));
         let _ = key_payloads(cx, &store, "topKeyDown");
 
-        press_key(cx, window, "ctrl-~");
-
-        let payloads = key_payloads(cx, &store, "topKeyDown");
-        assert_eq!(payloads.len(), 1, "{payloads:?}");
-        let event = &payloads[0];
-        assert_eq!(event["key"], "~");
-        assert_eq!(event["code"], "Backquote");
-        assert_eq!(event["ctrlKey"], true);
-        assert_eq!(event["shiftKey"], true);
+        for (symbol, expected_code, expected_key_code) in [
+            ("+", "Equal", 61),
+            (":", "Semicolon", 59),
+            ("{", "BracketLeft", 91),
+            ("~", "Backquote", 96),
+        ] {
+            key_down(
+                cx,
+                window,
+                gpui::Keystroke {
+                    key: symbol.to_string(),
+                    key_char: None,
+                    modifiers: gpui::Modifiers::default(),
+                },
+            );
+            let payloads = key_payloads(cx, &store, "topKeyDown");
+            assert_eq!(payloads.len(), 1, "{symbol}: {payloads:?}");
+            let event = &payloads[0];
+            assert_eq!(event["key"], symbol, "{symbol}: {event}");
+            assert_eq!(event["code"], expected_code, "{symbol}: {event}");
+            assert_eq!(event["keyCode"], expected_key_code, "{symbol}: {event}");
+            assert_eq!(event["shiftKey"], false, "{symbol}: {event}");
+        }
     }
 
     #[gpui::test]
@@ -4810,6 +4823,7 @@ mod test_app_context_tests {
         let event = &payloads[0];
         assert_eq!(event["key"], "~");
         assert_eq!(event["code"], "Backquote");
+        assert_eq!(event["keyCode"], 96);
         assert_eq!(event["ctrlKey"], true);
         assert_eq!(event["shiftKey"], true);
     }
@@ -4817,6 +4831,7 @@ mod test_app_context_tests {
     #[gpui::test]
     fn sibling_shifted_punctuation_shortcuts_emit_dom_code_and_shift_key(cx: &mut TestAppContext) {
         let (store, window) = focused_inner(cx);
+        modifiers_changed(cx, window, modifiers(false, false, true, true));
         let _ = key_payloads(cx, &store, "topKeyDown");
 
         for (spec, expected_key, expected_code, expected_meta) in [
@@ -4876,8 +4891,9 @@ mod test_app_context_tests {
         assert_eq!(letter[0]["shiftKey"], false);
     }
 
-    #[gpui::test]
-    fn key_up_and_text_input_key_press_report_consistent_shift_and_code(cx: &mut TestAppContext) {
+    fn focused_text_input(
+        cx: &mut TestAppContext,
+    ) -> (gpui::Entity<ViewStore>, gpui::AnyWindowHandle) {
         let (store, _root) = store_with_root(cx);
         let window = cx.read_entity(&store, |store, _| store.window);
         activate(cx, window);
@@ -4894,7 +4910,14 @@ mod test_app_context_tests {
         draw(cx, window);
         focus_node(cx, &store, window, 2);
         let _ = key_payloads(cx, &store, "topKeyDown");
+        (store, window)
+    }
 
+    #[gpui::test]
+    fn text_input_ctrl_tilde_reports_shift_and_backquote_on_down_press_and_up(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, window) = focused_text_input(cx);
         modifiers_changed(cx, window, modifiers(true, false, true, false));
         press_key(cx, window, "ctrl-~");
         key_up(cx, window, gpui::Keystroke::parse("ctrl-~").unwrap());
@@ -4915,25 +4938,34 @@ mod test_app_context_tests {
 
         for (_, ty, payload) in [key_down_event, key_press_event, key_up_event] {
             assert_eq!(payload["code"], "Backquote", "{ty}: {payload}");
+            assert_eq!(payload["keyCode"], 96, "{ty}: {payload}");
             assert_eq!(payload["ctrlKey"], true, "{ty}: {payload}");
             assert_eq!(payload["shiftKey"], true, "{ty}: {payload}");
         }
+    }
 
-        // Release Shift before releasing backquote: OS reports unshifted "`".
+    #[gpui::test]
+    fn backquote_key_up_after_shift_release_reports_shift_false(cx: &mut TestAppContext) {
+        let (store, window) = focused_text_input(cx);
+        modifiers_changed(cx, window, modifiers(true, false, true, false));
         modifiers_changed(cx, window, modifiers(true, false, false, false));
+        let _ = key_payloads(cx, &store, "topKeyUp");
+
         key_up(cx, window, gpui::Keystroke::parse("ctrl-`").unwrap());
         let up_after_shift = key_payloads(cx, &store, "topKeyUp");
-        let backquote_up = up_after_shift
-            .iter()
-            .find(|p| p["key"] == "`")
-            .expect("expected topKeyUp for `");
-        assert_eq!(backquote_up["code"], "Backquote");
-        assert_eq!(backquote_up["ctrlKey"], true);
-        assert_eq!(backquote_up["shiftKey"], false);
+        assert_eq!(up_after_shift.len(), 1, "{up_after_shift:?}");
+        assert_eq!(up_after_shift[0]["key"], "`");
+        assert_eq!(up_after_shift[0]["code"], "Backquote");
+        assert_eq!(up_after_shift[0]["ctrlKey"], true);
+        assert_eq!(up_after_shift[0]["shiftKey"], false);
+    }
 
-        // Letter key-up while Shift is still held in window modifiers keeps key.modifiers.shift authoritative.
+    #[gpui::test]
+    fn letter_key_up_ignores_held_window_shift(cx: &mut TestAppContext) {
+        let (store, window) = focused_text_input(cx);
         modifiers_changed(cx, window, modifiers(false, false, true, false));
         let _ = key_payloads(cx, &store, "topKeyUp");
+
         key_up(
             cx,
             window,

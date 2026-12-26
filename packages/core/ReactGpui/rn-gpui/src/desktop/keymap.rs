@@ -273,7 +273,29 @@ pub fn gpui_key_name(key: &str) -> String {
     }
 }
 
-pub fn normalise_web_key(key: &str, shift: bool) -> String {
+pub(crate) struct WebKeyEvent {
+    pub key: String,
+    pub code: String,
+    pub key_code: u32,
+    pub shift: bool,
+}
+
+/// Translates a GPUI keystroke and the window's tracked modifiers into the DOM
+/// `key`, physical `code`, unshifted ASCII/legacy `keyCode`, and `shiftKey`.
+pub(crate) fn web_key_event(
+    key: &gpui::Keystroke,
+    window_modifiers: gpui::Modifiers,
+) -> WebKeyEvent {
+    let shift = key.modifiers.shift || (is_shift_folded_char(&key.key) && window_modifiers.shift);
+    WebKeyEvent {
+        key: normalise_web_key(&key.key, key.modifiers.shift),
+        code: web_code(&key.key),
+        key_code: key_code(&key.key),
+        shift,
+    }
+}
+
+fn normalise_web_key(key: &str, shift: bool) -> String {
     let named = match key {
         "enter" => "Enter",
         "escape" => "Escape",
@@ -347,21 +369,15 @@ fn unshifted_us_symbol(character: char) -> Option<char> {
     }
 }
 
-/// Whether `key` is a US shifted punctuation or digit symbol whose Shift
-/// modifier GPUI folds into the key name.
-pub fn implies_shift(key: &str) -> bool {
-    single_char(key).is_some_and(|character| unshifted_us_symbol(character).is_some())
-}
-
-/// Whether `key` is a single non-letter character for which GPUI clears
-/// `modifiers.shift` and leaves the raw Shift state on `window.modifiers()`.
-pub fn is_non_letter_char(key: &str) -> bool {
+/// Whether GPUI folds `Shift` into the key name and clears `modifiers.shift`
+/// for this key (every single character outside ASCII letters).
+fn is_shift_folded_char(key: &str) -> bool {
     single_char(key).is_some_and(|character| !character.is_ascii_alphabetic())
 }
 
 /// The DOM `code` for a GPUI key: the physical key, independent of layout and
 /// of Shift.
-pub fn web_code(key: &str) -> String {
+fn web_code(key: &str) -> String {
     match key {
         "enter" => "Enter".to_string(),
         "escape" => "Escape".to_string(),
@@ -412,8 +428,9 @@ pub fn web_code(key: &str) -> String {
     }
 }
 
-/// The legacy `keyCode` for a GPUI key, or 0 when the DOM has none.
-pub fn key_code(key: &str) -> u32 {
+/// The legacy `keyCode` for a GPUI key (or unshifted ASCII code for
+/// punctuation), or 0 when the key has none.
+fn key_code(key: &str) -> u32 {
     match key {
         "backspace" => 8,
         "tab" => 9,
@@ -452,14 +469,7 @@ pub fn key_code(key: &str) -> u32 {
                     }
                 }
             }
-            // Punctuation: the DOM's `keyCode` is the ASCII code for the
-            // unshifted character.
-            other
-                .chars()
-                .next()
-                .filter(|character| character.is_ascii())
-                .map(|character| u32::from(character as u8))
-                .unwrap_or(0)
+            0
         }
     }
 }
@@ -1305,22 +1315,48 @@ mod tests {
                 "shifted key for {shifted}"
             );
             assert_eq!(web_code(shifted), code, "code for {shifted}");
-            assert!(implies_shift(shifted), "implies_shift for {shifted}");
-            assert!(!implies_shift(unshifted), "implies_shift for {unshifted}");
             assert_eq!(
                 key_code(shifted),
                 key_code(unshifted),
                 "keyCode for {shifted} should match {unshifted}"
             );
+            let unshifted_event = web_key_event(
+                &Keystroke {
+                    key: shifted.to_string(),
+                    key_char: None,
+                    modifiers: gpui::Modifiers::default(),
+                },
+                gpui::Modifiers::default(),
+            );
+            assert!(
+                !unshifted_event.shift,
+                "unshifted {shifted} without window shift must keep shiftKey false"
+            );
+            let shifted_event = web_key_event(
+                &Keystroke {
+                    key: shifted.to_string(),
+                    key_char: None,
+                    modifiers: gpui::Modifiers::default(),
+                },
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                shifted_event.shift,
+                "folded {shifted} with window shift must restore shiftKey true"
+            );
+            assert_eq!(shifted_event.code, code, "code for {shifted}");
         }
-        assert!(!implies_shift("a"));
-        assert!(!implies_shift("A"));
-        assert!(!implies_shift("space"));
-        assert!(is_non_letter_char("/"));
-        assert!(is_non_letter_char("~"));
-        assert!(!is_non_letter_char("a"));
-        assert!(!is_non_letter_char("A"));
-        assert!(!is_non_letter_char("space"));
+        assert!(is_shift_folded_char("/"));
+        assert!(is_shift_folded_char("~"));
+        assert!(!is_shift_folded_char("a"));
+        assert!(!is_shift_folded_char("A"));
+        assert!(!is_shift_folded_char("space"));
+        for unknown in ["capslock", "back", "forward", "menu", "f25"] {
+            assert_eq!(key_code(unknown), 0, "keyCode for {unknown}");
+        }
     }
 
     #[test]

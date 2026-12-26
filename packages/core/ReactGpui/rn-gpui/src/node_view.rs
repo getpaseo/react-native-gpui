@@ -3515,21 +3515,19 @@ pub(crate) fn dispatch_key(
     window: &Window,
     cx: &App,
 ) {
-    let shift = key.modifiers.shift
-        || (crate::desktop::keymap::is_non_letter_char(&key.key) && window.modifiers().shift)
-        || crate::desktop::keymap::implies_shift(&key.key);
+    let web = crate::desktop::keymap::web_key_event(key, window.modifiers());
     let modifiers = gpui::Modifiers {
-        shift,
+        shift: web.shift,
         ..key.modifiers
     };
     report_key(
         tag,
         event_type,
         &KeyName {
-            key: crate::desktop::keymap::normalise_web_key(&key.key, key.modifiers.shift),
+            key: web.key,
             gpui_key: key.key.as_str(),
-            code: crate::desktop::keymap::web_code(&key.key),
-            key_code: crate::desktop::keymap::key_code(&key.key),
+            code: web.code,
+            key_code: web.key_code,
         },
         repeat,
         &modifiers,
