@@ -124,6 +124,22 @@ export type {
   DragPreviewProps,
   DragState,
 } from './src-gpui/src/private/desktop/dragDrop';
+export {
+  POINTER_DRAG_CANCEL_EVENT,
+  POINTER_DRAG_MOVE_EVENT,
+  POINTER_DRAG_UP_EVENT,
+  PointerDrag,
+  startPointerDrag,
+  stopPointerDrag,
+  subscribePointerDrag,
+} from './src-gpui/src/private/desktop/pointerDrag';
+export type {
+  PointerDragCancelEvent,
+  PointerDragCancelReason,
+  PointerDragEvent,
+  PointerDragHandlers,
+  PointerDragSubscription,
+} from './src-gpui/src/private/desktop/pointerDrag';
 export { App } from './src-gpui/src/private/desktop/app';
 export { Tray } from './src-gpui/src/private/desktop/tray';
 

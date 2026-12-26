@@ -393,6 +393,7 @@ impl ViewStore {
             self.accessibility_modal_tags.clear();
             self.hovered.borrow_mut().clear();
             self.active_touch_target = None;
+            crate::pointer_drag::clear();
             crate::interaction::clear();
             let roots: Vec<Entity<SurfaceRootView>> = self.roots.values().cloned().collect();
             for root in roots {

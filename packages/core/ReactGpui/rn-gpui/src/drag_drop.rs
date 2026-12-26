@@ -323,7 +323,12 @@ fn deliver(
         return;
     };
     let page = target.page(position);
-    let local = target.local_position(page);
+    let local = {
+        let store_ref = store.read(cx);
+        let tree = store_ref.tree.borrow();
+        crate::events::local_position_for(&tree, tag, page)
+    }
+    .unwrap_or_else(|| target.local_position(page));
     let payload = json!({
         "target": tag,
         "x": f32::from(local.x),
@@ -371,5 +376,157 @@ fn emit(cx: &App, name: &str, payload: Value) {
             .read(cx)
             .host
             .emit_device_event_json(name, &payload.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::mount_harness::{apply_ops, op, store_with_root, Mouse};
+    use crate::store::{ViewStore, APP_SURFACE_ID};
+    use gpui::{AppContext as _, Entity, TestAppContext};
+    use rn_gpui_sys::ffi::{MountKind, MountOp, RectF};
+
+    fn view(
+        tag: i32,
+        parent: i32,
+        index: i32,
+        [x, y, w, h]: [f32; 4],
+        change: impl FnOnce(&mut MountOp),
+    ) -> [MountOp; 2] {
+        let mut create = op(MountKind::Create, tag, -1, "View");
+        create.frame = RectF { x, y, w, h };
+        change(&mut create);
+        let mut insert = op(MountKind::Insert, tag, parent, "View");
+        insert.index = index;
+        [create, insert]
+    }
+
+    fn mount(cx: &mut TestAppContext, nodes: Vec<[MountOp; 2]>) -> (Entity<ViewStore>, Mouse) {
+        let store = store_with_root(cx);
+        crate::desktop::gpui_menu::set_menu_bar_visible(APP_SURFACE_ID as u32, false);
+        apply_ops(cx, &store, nodes.into_iter().flatten().collect());
+        let mouse = Mouse::new(cx, &store);
+        (store, mouse)
+    }
+
+    fn take_events(
+        cx: &mut TestAppContext,
+        store: &Entity<ViewStore>,
+    ) -> Vec<(i32, String, serde_json::Value)> {
+        cx.run_until_parked();
+        cx.read_entity(store, |store, _| store.host.take_dispatched_events())
+    }
+
+    fn take_device_events(
+        cx: &mut TestAppContext,
+        store: &Entity<ViewStore>,
+    ) -> Vec<(String, serde_json::Value)> {
+        cx.run_until_parked();
+        cx.read_entity(store, |store, _| store.host.take_device_json_events())
+    }
+
+    #[gpui::test]
+    fn window_blur_cancels_an_active_view_drag(cx: &mut TestAppContext) {
+        let (store, mouse) = mount(
+            cx,
+            vec![
+                view(1, -1, 0, [0.0, 0.0, 200.0, 100.0], |_| {}),
+                view(2, 1, 0, [10.0, 10.0, 40.0, 40.0], |op| {
+                    op.view.draggable = true;
+                }),
+                view(3, 1, 1, [80.0, 10.0, 100.0, 80.0], |op| {
+                    op.view.droppable = true;
+                }),
+            ],
+        );
+        let window = store.read_with(cx, |store, _| store.window);
+
+        mouse.press(cx, 20.0, 20.0);
+        mouse.drag_to(cx, 100.0, 30.0);
+        take_events(cx, &store);
+        take_device_events(cx, &store);
+        assert!(super::tracking());
+
+        window
+            .update(cx, |_, window, app| {
+                crate::events::cancel_presses(window, app)
+            })
+            .unwrap();
+
+        assert!(!super::tracking(), "blur must end the active drag session");
+        let events = take_events(cx, &store);
+        assert!(
+            events
+                .iter()
+                .any(|(tag, name, _)| *tag == 3 && name == "topDragLeave"),
+            "droppable should receive topDragLeave on blur: {events:?}"
+        );
+        assert!(
+            events.iter().any(|(tag, name, payload)| {
+                *tag == 2 && name == "topDragEnd" && payload["dropped"] == false
+            }),
+            "source should receive topDragEnd(dropped=false) on blur: {events:?}"
+        );
+        let device_events = take_device_events(cx, &store);
+        assert!(
+            device_events
+                .iter()
+                .any(|(name, payload)| name == "gpuiDesktop:dragEnd" && payload["dropped"] == false),
+            "blur should emit gpuiDesktop:dragEnd(dropped=false): {device_events:?}"
+        );
+
+        // Further moves and release must not keep driving the cancelled drag.
+        mouse.drag_to(cx, 120.0, 35.0);
+        mouse.release(cx, 120.0, 35.0);
+        let after = take_events(cx, &store);
+        assert!(
+            !after
+                .iter()
+                .any(|(_, name, _)| name == "topDrop" || name == "topDragOver"),
+            "no drag events after blur cancel: {after:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn droppable_events_report_local_coordinates_relative_to_droppable_ancestor(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, mouse) = mount(
+            cx,
+            vec![
+                view(1, -1, 0, [0.0, 0.0, 200.0, 100.0], |_| {}),
+                view(2, 1, 0, [10.0, 10.0, 40.0, 40.0], |op| {
+                    op.view.draggable = true;
+                }),
+                // Droppable ancestor at (60, 20)
+                view(3, 1, 1, [60.0, 20.0, 120.0, 70.0], |op| {
+                    op.view.droppable = true;
+                }),
+                // Nested child inside droppable at relative (30, 15) -> window (90, 35)
+                view(4, 3, 0, [30.0, 15.0, 60.0, 40.0], |_| {}),
+            ],
+        );
+
+        mouse.press(cx, 20.0, 20.0);
+        // Move over the nested child at window (105, 50).
+        // Relative to child 4 this is (15, 15); relative to droppable 3 this is (45, 30).
+        mouse.drag_to(cx, 105.0, 50.0);
+        mouse.release(cx, 105.0, 50.0);
+
+        let events = take_events(cx, &store);
+        for expected_name in ["topDragEnter", "topDragOver", "topDrop"] {
+            let found = events
+                .iter()
+                .find(|(tag, name, _)| *tag == 3 && name == expected_name)
+                .unwrap_or_else(|| {
+                    panic!("missing {expected_name} on droppable tag 3: {events:?}")
+                });
+            let x = found.2["x"].as_f64().unwrap();
+            let y = found.2["y"].as_f64().unwrap();
+            assert!(
+                (x - 45.0).abs() < 0.01 && (y - 30.0).abs() < 0.01,
+                "{expected_name} should be relative to droppable 3 (45, 30), got ({x}, {y})"
+            );
+        }
     }
 }

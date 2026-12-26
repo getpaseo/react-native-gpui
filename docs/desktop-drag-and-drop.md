@@ -68,4 +68,38 @@ const ref = useRef<ScrollView>(null);
 
 ## Details
 
-The drag ends on the release, or when Escape is pressed: the target gets `onDragLeave`, nothing drops, and the source's `onDragEnd` has `dropped` false. The rest of the press is ignored. A release over no view ends the drag without a drop. Device events `gpuiDesktop:dragStart`, `gpuiDesktop:dragMove` and `gpuiDesktop:dragEnd` carry the same stream. A move without a button held is ignored.
+The drag ends on the release, when Escape is pressed, or when the window loses focus: the target gets `onDragLeave`, nothing drops, and the source's `onDragEnd` has `dropped` false. The rest of the press is ignored. A release over no view ends the drag without a drop. Device events `gpuiDesktop:dragStart`, `gpuiDesktop:dragMove` and `gpuiDesktop:dragEnd` carry the same stream. A move without a button held is ignored.
+
+## Pointer-drag capture
+
+For JavaScript-driven drag engines that own collision detection, previews, and sortable layout in JS, `@react-native-gpui/core/desktop` exports a lower-level pointer capture primitive (`PointerDrag`, `startPointerDrag`, `stopPointerDrag`, `subscribePointerDrag`) matching DOM `setPointerCapture`:
+
+```ts
+import {
+  startPointerDrag,
+  stopPointerDrag,
+  subscribePointerDrag,
+} from '@react-native-gpui/core/desktop';
+
+const sessionId = startPointerDrag(tag);
+const subscription = subscribePointerDrag(
+  {
+    onMove: event => {
+      // event.x, event.y are in window/surface coordinates (even outside the window)
+    },
+    onUp: event => {
+      subscription.remove();
+    },
+    onCancel: event => {
+      // event.reason is 'escape' | 'blur' | 'lost' | 'replaced'
+      subscription.remove();
+    },
+  },
+  sessionId,
+);
+
+// Optional manual release without emitting up/cancel:
+stopPointerDrag(sessionId);
+```
+
+Starting capture cancels the active `Pressable` touch responder so releasing never triggers a click, suppresses hover enter/leave updates on crossed views, continues delivering move and release events outside window bounds, and uses the dedicated `gpuiDesktop:pointerDragMove`, `gpuiDesktop:pointerDragUp`, and `gpuiDesktop:pointerDragCancel` device-event channel so it never collides with OS `acceptsFiles` drop events.

@@ -19,6 +19,7 @@ pub mod native_root;
 pub mod native_slot;
 pub mod network;
 pub mod perf_monitor;
+pub mod pointer_drag;
 pub mod scrollview;
 pub mod settings;
 pub mod share;
@@ -50,6 +51,7 @@ pub fn register() {
     native_slot::register();
     network::register();
     perf_monitor::register();
+    pointer_drag::register();
     scrollview::register();
     settings::register();
     share::register();
