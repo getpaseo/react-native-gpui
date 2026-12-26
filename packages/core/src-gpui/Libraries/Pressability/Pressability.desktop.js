@@ -1,7 +1,7 @@
 // Components spread these handlers after their own props
 // (`<View {...props} {...handlers}>`), so a key set to `undefined` here, as
-// `onPointerEnter` is for a Pressable without `onHoverIn`, erases the
-// component's own handler. Only the handlers that exist are returned.
+// `onPointerEnter` is without `onHoverIn`, erases the component's own handler.
+// Only the handlers that exist are returned; Pressable.desktop.js relies on it.
 import UpstreamPressability from './Pressability';
 
 export default class Pressability extends UpstreamPressability {

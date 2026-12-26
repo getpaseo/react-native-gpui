@@ -1,27 +1,77 @@
-import React, { forwardRef, memo, useCallback, useState } from 'react';
+import React, {
+  forwardRef,
+  memo,
+  useCallback,
+  useInsertionEffect,
+  useRef,
+  useState,
+} from 'react';
 import NativePressable from './Pressable';
 
-// Keep RN's press, focus, accessibility and delayed-hover handling. Desktop
-// also exposes hover state to style/children render props, as RN Web does.
+// Keep RN's press, focus and accessibility handling. Desktop also exposes hover
+// state to style/children render props, as RN Web does.
+//
+// Hover is tracked here, from the pointer events. React Native spreads
+// Pressability's handlers over the props, so the onPointerEnter/onPointerLeave
+// passed below survive only while Pressability returns no key for them: pass it
+// no onHoverIn/onHoverOut, and keep Pressability.desktop.js dropping the keys it
+// leaves undefined.
 const Pressable = forwardRef(function DesktopPressable(
-  { style, children, onHoverIn, onHoverOut, disabled, ...props },
+  {
+    style,
+    children,
+    disabled,
+    delayHoverIn,
+    delayHoverOut,
+    onHoverIn,
+    onHoverOut,
+    onPointerEnter,
+    onPointerLeave,
+    ...props
+  },
   ref,
 ) {
   const [pointerInside, setPointerInside] = useState(false);
   const hovered = pointerInside && !disabled;
-  const handleHoverIn = useCallback(
+  // Follows the pointer at once; pointerInside waits for the hover delays.
+  const entered = useRef(false);
+  // Read when a delay ends, so the latest render's callbacks are called.
+  const hoverCallbacks = useRef(null);
+  useInsertionEffect(() => {
+    hoverCallbacks.current = { onHoverIn, onHoverOut };
+  });
+  const afterHoverDelay = useHoverDelay();
+  const handlePointerEnter = useCallback(
     event => {
-      setPointerInside(true);
-      onHoverIn?.(event);
+      try {
+        onPointerEnter?.(event);
+      } finally {
+        entered.current = true;
+        const mouseEvent = toMouseEvent(event);
+        afterHoverDelay(delayHoverIn, () => {
+          setPointerInside(true);
+          hoverCallbacks.current.onHoverIn?.(mouseEvent);
+        });
+      }
     },
-    [onHoverIn],
+    [onPointerEnter, delayHoverIn, afterHoverDelay],
   );
-  const handleHoverOut = useCallback(
+  const handlePointerLeave = useCallback(
     event => {
-      setPointerInside(false);
-      onHoverOut?.(event);
+      try {
+        onPointerLeave?.(event);
+      } finally {
+        if (entered.current) {
+          entered.current = false;
+          const mouseEvent = toMouseEvent(event);
+          afterHoverDelay(delayHoverOut, () => {
+            setPointerInside(false);
+            hoverCallbacks.current.onHoverOut?.(mouseEvent);
+          });
+        }
+      }
     },
-    [onHoverOut],
+    [onPointerLeave, delayHoverOut, afterHoverDelay],
   );
   const renderStyle = useCallback(
     state => style({ ...state, hovered }),
@@ -36,13 +86,45 @@ const Pressable = forwardRef(function DesktopPressable(
       {...props}
       ref={ref}
       disabled={disabled}
-      onHoverIn={handleHoverIn}
-      onHoverOut={handleHoverOut}
+      onPointerEnter={handlePointerEnter}
+      onPointerLeave={handlePointerLeave}
       style={typeof style === 'function' ? renderStyle : style}
     >
       {typeof children === 'function' ? renderChildren : children}
     </NativePressable>
   );
 });
+
+// One hover change can be pending: entering cancels a delayed hover out, and
+// leaving cancels a delayed hover in.
+function useHoverDelay() {
+  const timer = useRef(null);
+  // As usePressability does, clear during the unmounting commit: a passive
+  // effect would leave time for a due timer to run.
+  useInsertionEffect(() => () => clearTimeout(timer.current), []);
+  return useCallback((delay, change) => {
+    clearTimeout(timer.current);
+    if (delay > 0) {
+      timer.current = setTimeout(change, delay);
+    } else {
+      change();
+    }
+  }, []);
+}
+
+// onHoverIn/onHoverOut take a mouse event, shaped as Pressability shapes it.
+function toMouseEvent(event) {
+  const { clientX, clientY } = event.nativeEvent;
+  return {
+    ...event,
+    nativeEvent: {
+      clientX,
+      clientY,
+      pageX: clientX,
+      pageY: clientY,
+      timestamp: event.timeStamp,
+    },
+  };
+}
 
 export default memo(Pressable);

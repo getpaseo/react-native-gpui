@@ -19,13 +19,21 @@ beforeAll(async () => {
       RN_GPUI_TEST_FAKE_NATIVE_UI: '1',
     },
     disableAnimations: true,
+    // Lets a test move the pointer while a hover delay is still pending.
+    idleOptions: { ignore: ['timers'] },
     offscreen: true,
   });
-  await app.setWindowSize(800, 600);
+  await app.setWindowSize(800, 1200);
   await desktopExpect(app.getByTestId('pressable-hover-fixture')).toBeVisible();
 });
 
 afterAll(() => app?.close());
+
+async function centerOf(testID: string) {
+  const [{ frame }] = await app.query('testID', testID, true);
+  const point = `${frame.x + frame.width / 2}x${frame.y + frame.height / 2}`;
+  return `${point} ${point}`;
+}
 
 async function backgroundOf(testID: string) {
   const [node] = await app.query('testID', testID, true);
@@ -92,4 +100,96 @@ test('parent row stays hovered when pointer moves onto a nested Pressable', asyn
     'row idle',
   );
   expect(await backgroundOf('pressable-parent-row')).toBe(0xff3b82f6);
+});
+
+test('Pressable delivers its pointer enter and leave handlers', async () => {
+  const log = app.getByTestId('pressable-pointer-only-log');
+
+  await app.getByTestId('pressable-pointer-only').hover();
+  await desktopExpect(log).toHaveText('enter:mouse,');
+
+  await app.getByTestId('pressable-outside').hover();
+  await desktopExpect(log).toHaveText('enter:mouse,leave:mouse,');
+});
+
+test('pointer handlers fire once alongside render props that read hovered', async () => {
+  const label = app.getByTestId('pressable-pointer-state-label');
+  const log = app.getByTestId('pressable-pointer-state-log');
+
+  await app.getByTestId('pressable-pointer-state').hover();
+  await desktopExpect(label).toHaveText('state hovered');
+  await desktopExpect(log).toHaveText('enter:mouse,');
+
+  await app.getByTestId('pressable-outside').hover();
+  await desktopExpect(label).toHaveText('state idle');
+  await desktopExpect(log).toHaveText('enter:mouse,leave:mouse,');
+});
+
+test('pointer handlers are called on enter and leave without waiting for the hover delays', async () => {
+  const log = app.getByTestId('pressable-pointer-hover-log');
+
+  await app.getByTestId('pressable-pointer-hover').hover();
+  await desktopExpect(log).toHaveText('enter:mouse,');
+
+  await app.getByTestId('pressable-outside').hover();
+  await desktopExpect(log).toHaveText('enter:mouse,leave:mouse,');
+});
+
+test('delayed onHoverIn and onHoverOut call the functions from the latest render', async () => {
+  const log = app.getByTestId('pressable-latest-callback-log');
+
+  await app.getByTestId('pressable-latest-callback').hover();
+  await desktopExpect(log).toHaveText('in:2,');
+
+  await app.getByTestId('pressable-outside').hover();
+  await desktopExpect(log).toHaveText('in:2,out:3,');
+});
+
+test('unmounting before delayHoverIn ends cancels onHoverIn', async () => {
+  await app.getByTestId('pressable-unmounting').hover();
+  await desktopExpect(app.getByTestId('pressable-unmounting-log')).toHaveText(
+    'unmounted,delay over,',
+  );
+});
+
+test('delayHoverIn and delayHoverOut are cancelled by leaving or returning early', async () => {
+  const target = app.getByTestId('pressable-hover-delays');
+  const outside = app.getByTestId('pressable-outside');
+  const log = app.getByTestId('pressable-hover-delays-log');
+
+  const entered = `in:${await centerOf('pressable-hover-delays')},`;
+  const left = `out:${await centerOf('pressable-outside')},`;
+
+  await target.hover();
+  await outside.hover();
+  await desktopExpect(log).toHaveText(left);
+
+  await target.hover();
+  await desktopExpect(log).toHaveText(left + entered);
+  await outside.hover();
+  await target.hover();
+  await desktopExpect(log).toHaveText(left + entered + entered);
+
+  await outside.hover();
+  await desktopExpect(log).toHaveText(left + entered + entered + left);
+});
+
+test('hover callbacks still run when the pointer handlers throw', async () => {
+  // Kept last because allowErrors persists for the rest of the file.
+  // On macOS, RuntimeScheduler catches the JSError via std::exception and
+  // prefixes the message with "Non-js exception: ".
+  const thrownHandlerError =
+    process.platform === 'darwin'
+      ? /ERROR rn_gpui_sys\] \[?Error: (?:Non-js exception: )?pointer (enter|leave) handler failed\]?\s*$|ERROR rn_gpui_sys\]\s+at .+ \(.*test-e2e\.bundle(:\d+){0,2}\)/u
+      : /ERROR rn_gpui_sys\] (\[?Error: )?pointer (enter|leave) handler failed\]?\s*$|ERROR rn_gpui_sys\]\s+at .+ \(.*test-e2e\.bundle(:\d+){0,2}\)/u;
+  app.allowErrors(thrownHandlerError);
+  const log = app.getByTestId('pressable-throwing-handlers-log');
+
+  await app.getByTestId('pressable-throwing-handlers').hover();
+  await desktopExpect(log).toHaveText('hover-in,');
+
+  await app.getByTestId('pressable-outside').hover();
+  await desktopExpect(log).toHaveText('hover-in,hover-out,');
+  expect(app.readLogs()).toContain('pointer enter handler failed');
+  expect(app.readLogs()).toContain('pointer leave handler failed');
 });
