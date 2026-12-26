@@ -99,10 +99,10 @@ test('inline View truncated past numberOfLines is clipped while earlier inline V
   expect(kept.frame.height).toBeLessThanOrEqual(17);
 
   const matches = await app.query('testID', 'trunc-box', true);
-  if (matches.length > 0) {
-    expect(matches[0].frame.width).toBe(0);
-    expect(matches[0].frame.height).toBe(0);
-  }
+  expect(matches).toHaveLength(1);
+  expect(matches[0].visible).toBe(false);
+  expect(matches[0].frame.width).toBe(0);
+  expect(matches[0].frame.height).toBe(0);
 });
 
 test('centered Text shifts its inline View horizontally', async () => {

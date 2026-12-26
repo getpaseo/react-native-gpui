@@ -1149,3 +1149,99 @@ fn inline_attachment_adjacent_boxes_wrap_and_ellipsis_after_attachment_does_not_
         rows[0].text
     );
 }
+
+#[gpui::test]
+fn inline_attachment_tight_explicit_line_height_stays_tight_until_attachment_overflows(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(super::install_measure_handler);
+    let service = super::TEXT_SERVICE.get().expect("text service installed");
+
+    // Explicit lineHeight 16 is tighter than the natural line height of 18px text.
+    let mut small_icon_text = text_frag("alpha ", 18.0);
+    small_icon_text.line_height = 16.0;
+    let mut small_icon = attachment_frag(12.0, 12.0, 18.0);
+    small_icon.line_height = 16.0;
+    let mut tail = text_frag(" beta gamma delta epsilon", 18.0);
+    tail.line_height = 16.0;
+
+    let small_p = ParagraphFlat {
+        fragments: vec![small_icon_text.clone(), small_icon, tail.clone()],
+        ..Default::default()
+    };
+    let small_rows = measure_lines(service, &small_p, 110.0);
+    assert!(
+        small_rows.len() >= 2,
+        "expected wrapped rows, got {}",
+        small_rows.len()
+    );
+    assert!(
+        (small_rows[0].height - 16.0).abs() < 0.01,
+        "row with small 12x12 attachment should keep tight explicit lineHeight 16, got {} (sibling text row={})",
+        small_rows[0].height,
+        small_rows[1].height
+    );
+    assert!(
+        (small_rows[0].height - small_rows[1].height).abs() < 0.01,
+        "attachment row ({}) should match wrapped text-only sibling row ({})",
+        small_rows[0].height,
+        small_rows[1].height
+    );
+
+    // A taller 24px attachment must still expand its row while sibling text rows keep 16.
+    let mut tall_box = attachment_frag(24.0, 24.0, 18.0);
+    tall_box.line_height = 16.0;
+    let tall_p = ParagraphFlat {
+        fragments: vec![small_icon_text, tall_box, tail],
+        ..Default::default()
+    };
+    let tall_rows = measure_lines(service, &tall_p, 110.0);
+    assert!(tall_rows.len() >= 2);
+    assert!(
+        tall_rows[0].height > 24.0,
+        "row with 24px attachment should expand past 24, got {}",
+        tall_rows[0].height
+    );
+    assert!(
+        (tall_rows[1].height - 16.0).abs() < 0.01,
+        "wrapped text-only sibling row should keep explicit lineHeight 16, got {}",
+        tall_rows[1].height
+    );
+}
+
+#[gpui::test]
+fn inline_attachment_does_not_orphan_ascii_opening_punctuation(cx: &mut gpui::TestAppContext) {
+    cx.update(super::install_measure_handler);
+    let service = super::TEXT_SERVICE.get().expect("text service installed");
+
+    let p = ParagraphFlat {
+        fragments: vec![
+            text_frag("hello (", 14.0),
+            attachment_frag(40.0, 16.0, 14.0),
+            text_frag(")", 14.0),
+        ],
+        ..Default::default()
+    };
+    let hello_paren_w = service
+        .shape(
+            &ParagraphFlat {
+                fragments: vec![text_frag("hello (", 14.0)],
+                ..Default::default()
+            },
+            f32::MAX,
+        )
+        .width;
+    // Wide enough for "hello (" alone, too narrow for "hello (" + 40px box.
+    let rows = measure_lines(service, &p, hello_paren_w + 10.0);
+    assert_eq!(rows.len(), 2, "rows={:?}", row_texts(&rows));
+    assert!(
+        !rows[0].text.ends_with('('),
+        "opening '(' should stay attached to the inline view, got rows={:?}",
+        row_texts(&rows)
+    );
+    assert!(
+        rows[1].text.starts_with('('),
+        "second row should start with '(', got rows={:?}",
+        row_texts(&rows)
+    );
+}

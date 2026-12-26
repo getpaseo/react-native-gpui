@@ -1912,6 +1912,16 @@ pub(crate) fn paragraph_text(paragraph: &ParagraphFlat) -> String {
     paragraph.fragments.iter().map(fragment_text).collect()
 }
 
+/// The paragraph's plain text with inline attachment placeholders omitted.
+pub(crate) fn paragraph_plain_text(paragraph: &ParagraphFlat) -> String {
+    paragraph
+        .fragments
+        .iter()
+        .filter(|fragment| !fragment.is_attachment)
+        .map(|fragment| fragment.text.as_str())
+        .collect()
+}
+
 /// The copyable text covered by `range`, omitting inline attachment placeholders.
 pub(crate) fn selected_paragraph_text(
     paragraph: &ParagraphFlat,

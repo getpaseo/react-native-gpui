@@ -373,6 +373,7 @@ impl Shaper<'_> {
         let mut x = 0.0f32;
         let mut has_text = false;
         let mut has_attachment = false;
+        let mut has_explicit_line_height = false;
         let (mut text_ascent, mut text_descent) = (0.0f32, 0.0f32);
         let mut max_attachment_height = 0.0f32;
         let mut line_height = 0.0f32;
@@ -401,11 +402,14 @@ impl Shaper<'_> {
                     has_text = true;
                     text_ascent = text_ascent.max(*stretch_ascent);
                     text_descent = text_descent.max(*stretch_descent);
-                    line_height = line_height.max(self.line_height_with(
-                        *stretch_lh,
-                        *stretch_ascent,
-                        *stretch_descent,
-                    ));
+                    let explicit = self.explicit_line_height(*stretch_lh);
+                    if explicit.is_some() {
+                        has_explicit_line_height = true;
+                    }
+                    line_height =
+                        line_height.max(explicit.unwrap_or_else(|| {
+                            natural_line_height(*stretch_ascent, *stretch_descent)
+                        }));
                     pieces.push(Piece {
                         start,
                         x,
@@ -431,11 +435,8 @@ impl Shaper<'_> {
                     }
                     has_attachment = true;
                     max_attachment_height = max_attachment_height.max(*height);
-                    if let Some(explicit) = [Some(*stretch_lh), self.inherited_line_height]
-                        .into_iter()
-                        .flatten()
-                        .find(|lh| lh.is_finite() && *lh > 0.0)
-                    {
+                    if let Some(explicit) = self.explicit_line_height(*stretch_lh) {
+                        has_explicit_line_height = true;
                         line_height = line_height.max(explicit);
                     }
                     pieces.push(Piece {
@@ -456,8 +457,16 @@ impl Shaper<'_> {
             let ascent = text_ascent.max(max_attachment_height);
             let descent = if has_text { text_descent } else { 0.0 };
             if has_attachment {
-                let needed =
-                    natural_line_height(ascent, descent).max(max_attachment_height + descent);
+                let attachment_needed = max_attachment_height + descent;
+                let needed = if has_explicit_line_height {
+                    if max_attachment_height > line_height {
+                        attachment_needed
+                    } else {
+                        line_height
+                    }
+                } else {
+                    natural_line_height(ascent, descent).max(attachment_needed)
+                };
                 line_height = line_height.max(needed);
             }
             (ascent, descent)
@@ -482,12 +491,16 @@ impl Shaper<'_> {
         }
     }
 
-    fn line_height_with(&self, own: f32, ascent: f32, descent: f32) -> f32 {
-        let explicit = [Some(own), self.inherited_line_height]
+    fn explicit_line_height(&self, own: f32) -> Option<f32> {
+        [Some(own), self.inherited_line_height]
             .into_iter()
             .flatten()
-            .find(|height| height.is_finite() && *height > 0.0);
-        explicit.unwrap_or_else(|| natural_line_height(ascent, descent))
+            .find(|height| height.is_finite() && *height > 0.0)
+    }
+
+    fn line_height_with(&self, own: f32, ascent: f32, descent: f32) -> f32 {
+        self.explicit_line_height(own)
+            .unwrap_or_else(|| natural_line_height(ascent, descent))
     }
 }
 
@@ -642,7 +655,7 @@ fn is_closing_punctuation(ch: char) -> bool {
 }
 
 fn is_opening_punctuation(ch: char) -> bool {
-    "（［｛〈《「『【〔“‘".contains(ch)
+    "（［｛〈《「『【〔“‘".contains(ch) || "([{".contains(ch)
 }
 
 /// The rows a line breaks into at `wrap_width`, as ranges of unit indices.

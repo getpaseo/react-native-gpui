@@ -2500,11 +2500,7 @@ fn apply_accessibility_attributes(
     }
     if node.component == "Paragraph" && node.view.accessibility_label.is_empty() {
         if let Some(paragraph) = &node.paragraph {
-            let text = paragraph
-                .fragments
-                .iter()
-                .map(|fragment| fragment.text.as_str())
-                .collect::<String>();
+            let text = crate::text::paragraph_plain_text(paragraph);
             if !text.is_empty() {
                 element = element.aria_value(text);
             }
