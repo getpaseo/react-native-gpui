@@ -4736,4 +4736,239 @@ mod test_app_context_tests {
         assert_eq!(drawn, vec![77]);
         assert_eq!(hit_tested, vec![77]);
     }
+
+    fn key_payloads(
+        cx: &mut TestAppContext,
+        store: &gpui::Entity<ViewStore>,
+        event_type: &str,
+    ) -> Vec<serde_json::Value> {
+        cx.read_entity(store, |store, _| store.host.take_dispatched_events())
+            .into_iter()
+            .filter(|(_, ty, _)| ty == event_type)
+            .map(|(_, _, payload)| payload)
+            .collect()
+    }
+
+    fn key_up(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, keystroke: gpui::Keystroke) {
+        cx.update_window(window, |_, window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                app,
+            );
+        })
+        .unwrap();
+    }
+
+    fn key_down(
+        cx: &mut TestAppContext,
+        window: gpui::AnyWindowHandle,
+        keystroke: gpui::Keystroke,
+    ) {
+        cx.update_window(window, |_, window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke,
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                app,
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn ctrl_tilde_emits_backquote_and_shift_key_without_preceding_modifiers_changed(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, window) = focused_inner(cx);
+        let _ = key_payloads(cx, &store, "topKeyDown");
+
+        press_key(cx, window, "ctrl-~");
+
+        let payloads = key_payloads(cx, &store, "topKeyDown");
+        assert_eq!(payloads.len(), 1, "{payloads:?}");
+        let event = &payloads[0];
+        assert_eq!(event["key"], "~");
+        assert_eq!(event["code"], "Backquote");
+        assert_eq!(event["ctrlKey"], true);
+        assert_eq!(event["shiftKey"], true);
+    }
+
+    #[gpui::test]
+    fn ctrl_tilde_emits_backquote_and_shift_key_with_preceding_modifiers_changed(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, window) = focused_inner(cx);
+        modifiers_changed(cx, window, modifiers(true, false, true, false));
+        let _ = key_payloads(cx, &store, "topKeyDown");
+
+        press_key(cx, window, "ctrl-~");
+
+        let payloads = key_payloads(cx, &store, "topKeyDown");
+        assert_eq!(payloads.len(), 1, "{payloads:?}");
+        let event = &payloads[0];
+        assert_eq!(event["key"], "~");
+        assert_eq!(event["code"], "Backquote");
+        assert_eq!(event["ctrlKey"], true);
+        assert_eq!(event["shiftKey"], true);
+    }
+
+    #[gpui::test]
+    fn sibling_shifted_punctuation_shortcuts_emit_dom_code_and_shift_key(cx: &mut TestAppContext) {
+        let (store, window) = focused_inner(cx);
+        let _ = key_payloads(cx, &store, "topKeyDown");
+
+        for (spec, expected_key, expected_code, expected_meta) in [
+            ("cmd-{", "{", "BracketLeft", true),
+            ("cmd-}", "}", "BracketRight", true),
+            ("cmd-|", "|", "Backslash", true),
+            ("?", "?", "Slash", false),
+            ("cmd-?", "?", "Slash", true),
+        ] {
+            press_key(cx, window, spec);
+            let payloads = key_payloads(cx, &store, "topKeyDown");
+            assert_eq!(payloads.len(), 1, "{spec}: {payloads:?}");
+            let event = &payloads[0];
+            assert_eq!(event["key"], expected_key, "{spec}: {event}");
+            assert_eq!(event["code"], expected_code, "{spec}: {event}");
+            assert_eq!(event["shiftKey"], true, "{spec}: {event}");
+            assert_eq!(event["metaKey"], expected_meta, "{spec}: {event}");
+        }
+    }
+
+    #[gpui::test]
+    fn non_us_shifted_punctuation_falls_back_to_window_shift_while_letters_do_not(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, window) = focused_inner(cx);
+        modifiers_changed(cx, window, modifiers(false, false, true, false));
+        let _ = key_payloads(cx, &store, "topKeyDown");
+
+        key_down(
+            cx,
+            window,
+            gpui::Keystroke {
+                key: "/".to_string(),
+                key_char: None,
+                modifiers: gpui::Modifiers::default(),
+            },
+        );
+        let slash = key_payloads(cx, &store, "topKeyDown");
+        assert_eq!(slash.len(), 1, "{slash:?}");
+        assert_eq!(slash[0]["key"], "/");
+        assert_eq!(slash[0]["code"], "Slash");
+        assert_eq!(slash[0]["shiftKey"], true);
+
+        key_down(
+            cx,
+            window,
+            gpui::Keystroke {
+                key: "a".to_string(),
+                key_char: None,
+                modifiers: gpui::Modifiers::default(),
+            },
+        );
+        let letter = key_payloads(cx, &store, "topKeyDown");
+        assert_eq!(letter.len(), 1, "{letter:?}");
+        assert_eq!(letter[0]["key"], "a");
+        assert_eq!(letter[0]["code"], "KeyA");
+        assert_eq!(letter[0]["shiftKey"], false);
+    }
+
+    #[gpui::test]
+    fn key_up_and_text_input_key_press_report_consistent_shift_and_code(cx: &mut TestAppContext) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        apply(
+            cx,
+            &store,
+            vec![
+                focusable(create(1, "View")),
+                insert(1, -1),
+                create(2, "TextInput"),
+                insert(2, 1),
+            ],
+        );
+        draw(cx, window);
+        focus_node(cx, &store, window, 2);
+        let _ = key_payloads(cx, &store, "topKeyDown");
+
+        modifiers_changed(cx, window, modifiers(true, false, true, false));
+        press_key(cx, window, "ctrl-~");
+        key_up(cx, window, gpui::Keystroke::parse("ctrl-~").unwrap());
+
+        let events = cx.read_entity(&store, |store, _| store.host.take_dispatched_events());
+        let key_down_event = events
+            .iter()
+            .find(|(_, ty, p)| ty == "topKeyDown" && p["key"] == "~")
+            .expect("expected topKeyDown for ~");
+        let key_press_event = events
+            .iter()
+            .find(|(_, ty, p)| ty == "topKeyPress" && p["key"] == "~")
+            .expect("expected topKeyPress for ~");
+        let key_up_event = events
+            .iter()
+            .find(|(_, ty, p)| ty == "topKeyUp" && p["key"] == "~")
+            .expect("expected topKeyUp for ~");
+
+        for (_, ty, payload) in [key_down_event, key_press_event, key_up_event] {
+            assert_eq!(payload["code"], "Backquote", "{ty}: {payload}");
+            assert_eq!(payload["ctrlKey"], true, "{ty}: {payload}");
+            assert_eq!(payload["shiftKey"], true, "{ty}: {payload}");
+        }
+
+        // Release Shift before releasing backquote: OS reports unshifted "`".
+        modifiers_changed(cx, window, modifiers(true, false, false, false));
+        key_up(cx, window, gpui::Keystroke::parse("ctrl-`").unwrap());
+        let up_after_shift = key_payloads(cx, &store, "topKeyUp");
+        let backquote_up = up_after_shift
+            .iter()
+            .find(|p| p["key"] == "`")
+            .expect("expected topKeyUp for `");
+        assert_eq!(backquote_up["code"], "Backquote");
+        assert_eq!(backquote_up["ctrlKey"], true);
+        assert_eq!(backquote_up["shiftKey"], false);
+
+        // Letter key-up while Shift is still held in window modifiers keeps key.modifiers.shift authoritative.
+        modifiers_changed(cx, window, modifiers(false, false, true, false));
+        let _ = key_payloads(cx, &store, "topKeyUp");
+        key_up(
+            cx,
+            window,
+            gpui::Keystroke {
+                key: "a".to_string(),
+                key_char: None,
+                modifiers: gpui::Modifiers::default(),
+            },
+        );
+        let letter_up = key_payloads(cx, &store, "topKeyUp");
+        assert_eq!(letter_up.len(), 1, "{letter_up:?}");
+        assert_eq!(letter_up[0]["key"], "a");
+        assert_eq!(letter_up[0]["code"], "KeyA");
+        assert_eq!(letter_up[0]["shiftKey"], false);
+    }
+
+    #[gpui::test]
+    fn unshifted_backquote_and_shifted_letter_stay_unchanged(cx: &mut TestAppContext) {
+        let (store, window) = focused_inner(cx);
+        let _ = key_payloads(cx, &store, "topKeyDown");
+
+        press_key(cx, window, "ctrl-`");
+        let backquote = key_payloads(cx, &store, "topKeyDown");
+        assert_eq!(backquote.len(), 1, "{backquote:?}");
+        assert_eq!(backquote[0]["key"], "`");
+        assert_eq!(backquote[0]["code"], "Backquote");
+        assert_eq!(backquote[0]["ctrlKey"], true);
+        assert_eq!(backquote[0]["shiftKey"], false);
+
+        press_key(cx, window, "cmd-shift-w");
+        let letter = key_payloads(cx, &store, "topKeyDown");
+        assert_eq!(letter.len(), 1, "{letter:?}");
+        assert_eq!(letter[0]["key"], "W");
+        assert_eq!(letter[0]["code"], "KeyW");
+        assert_eq!(letter[0]["metaKey"], true);
+        assert_eq!(letter[0]["shiftKey"], true);
+    }
 }

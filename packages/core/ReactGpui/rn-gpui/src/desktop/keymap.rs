@@ -311,6 +311,54 @@ pub fn normalise_web_key(key: &str, shift: bool) -> String {
     named.to_string()
 }
 
+fn single_char(key: &str) -> Option<char> {
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(character), None) => Some(character),
+        _ => None,
+    }
+}
+
+/// The unshifted US QWERTY character for a shifted punctuation or digit symbol.
+fn unshifted_us_symbol(character: char) -> Option<char> {
+    match character {
+        '~' => Some('`'),
+        '!' => Some('1'),
+        '@' => Some('2'),
+        '#' => Some('3'),
+        '$' => Some('4'),
+        '%' => Some('5'),
+        '^' => Some('6'),
+        '&' => Some('7'),
+        '*' => Some('8'),
+        '(' => Some('9'),
+        ')' => Some('0'),
+        '_' => Some('-'),
+        '+' => Some('='),
+        '{' => Some('['),
+        '}' => Some(']'),
+        '|' => Some('\\'),
+        ':' => Some(';'),
+        '"' => Some('\''),
+        '<' => Some(','),
+        '>' => Some('.'),
+        '?' => Some('/'),
+        _ => None,
+    }
+}
+
+/// Whether `key` is a US shifted punctuation or digit symbol whose Shift
+/// modifier GPUI folds into the key name.
+pub fn implies_shift(key: &str) -> bool {
+    single_char(key).is_some_and(|character| unshifted_us_symbol(character).is_some())
+}
+
+/// Whether `key` is a single non-letter character for which GPUI clears
+/// `modifiers.shift` and leaves the raw Shift state on `window.modifiers()`.
+pub fn is_non_letter_char(key: &str) -> bool {
+    single_char(key).is_some_and(|character| !character.is_ascii_alphabetic())
+}
+
 /// The DOM `code` for a GPUI key: the physical key, independent of layout and
 /// of Shift.
 pub fn web_code(key: &str) -> String {
@@ -331,8 +379,8 @@ pub fn web_code(key: &str) -> String {
         "pageup" => "PageUp".to_string(),
         "pagedown" => "PageDown".to_string(),
         other => {
-            if other.chars().count() == 1 {
-                let character = other.chars().next().unwrap_or_default();
+            if let Some(character) = single_char(other) {
+                let character = unshifted_us_symbol(character).unwrap_or(character);
                 return match character {
                     'a'..='z' => format!("Key{}", character.to_ascii_uppercase()),
                     'A'..='Z' => format!("Key{}", character.to_ascii_uppercase()),
@@ -383,14 +431,19 @@ pub fn key_code(key: &str) -> u32 {
         "insert" => 45,
         "delete" => 46,
         other => {
-            if key.len() == 1 {
-                let character = key.as_bytes()[0];
+            if let Some(character) = single_char(other) {
+                let character = unshifted_us_symbol(character).unwrap_or(character);
                 if character.is_ascii_lowercase() {
-                    return u32::from(character.to_ascii_uppercase());
+                    return u32::from(character.to_ascii_uppercase() as u8);
                 }
                 if character.is_ascii_digit() {
-                    return u32::from(character);
+                    return u32::from(character as u8);
                 }
+                return if character.is_ascii() {
+                    u32::from(character as u8)
+                } else {
+                    0
+                };
             }
             if let Some(number) = other.strip_prefix('f') {
                 if let Ok(number) = number.parse::<u32>() {
@@ -400,7 +453,7 @@ pub fn key_code(key: &str) -> u32 {
                 }
             }
             // Punctuation: the DOM's `keyCode` is the ASCII code for the
-            // unshifted character, which is what we already have.
+            // unshifted character.
             other
                 .chars()
                 .next()
@@ -1214,6 +1267,60 @@ mod tests {
         assert_eq!(key_code("delete"), 46);
         assert_eq!(key_code("f1"), 112);
         assert_eq!(key_code("f12"), 123);
+    }
+
+    #[test]
+    fn shifted_us_symbols_map_to_physical_codes_and_unshifted_key_codes() {
+        for (shifted, unshifted, code) in [
+            ("~", "`", "Backquote"),
+            ("{", "[", "BracketLeft"),
+            ("}", "]", "BracketRight"),
+            ("|", "\\", "Backslash"),
+            ("?", "/", "Slash"),
+            ("!", "1", "Digit1"),
+            ("@", "2", "Digit2"),
+            ("#", "3", "Digit3"),
+            ("$", "4", "Digit4"),
+            ("%", "5", "Digit5"),
+            ("^", "6", "Digit6"),
+            ("&", "7", "Digit7"),
+            ("*", "8", "Digit8"),
+            ("(", "9", "Digit9"),
+            (")", "0", "Digit0"),
+            ("_", "-", "Minus"),
+            ("+", "=", "Equal"),
+            (":", ";", "Semicolon"),
+            ("\"", "'", "Quote"),
+            ("<", ",", "Comma"),
+            (">", ".", "Period"),
+        ] {
+            assert_eq!(
+                normalise_web_key(shifted, false),
+                shifted,
+                "key for {shifted}"
+            );
+            assert_eq!(
+                normalise_web_key(shifted, true),
+                shifted,
+                "shifted key for {shifted}"
+            );
+            assert_eq!(web_code(shifted), code, "code for {shifted}");
+            assert!(implies_shift(shifted), "implies_shift for {shifted}");
+            assert!(!implies_shift(unshifted), "implies_shift for {unshifted}");
+            assert_eq!(
+                key_code(shifted),
+                key_code(unshifted),
+                "keyCode for {shifted} should match {unshifted}"
+            );
+        }
+        assert!(!implies_shift("a"));
+        assert!(!implies_shift("A"));
+        assert!(!implies_shift("space"));
+        assert!(is_non_letter_char("/"));
+        assert!(is_non_letter_char("~"));
+        assert!(!is_non_letter_char("a"));
+        assert!(!is_non_letter_char("A"));
+        assert!(!is_non_letter_char("space"));
     }
 
     #[test]

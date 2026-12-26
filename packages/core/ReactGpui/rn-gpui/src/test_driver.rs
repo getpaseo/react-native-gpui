@@ -1301,9 +1301,10 @@ async fn serve_commands(
                             .and_then(Value::as_u64)
                             .unwrap_or(1)
                             .clamp(1, 3) as usize;
+                        let held = input_state.held_modifiers;
                         let modifiers = merge_modifiers(
                             modifiers_from_value(&params.get("modifiers").cloned().unwrap_or(Value::Null)),
-                            input_state.held_modifiers,
+                            held,
                         );
                         let moved = cx.update_window(window, move |_root, window, app| {
                             draw_frame(window, app);
@@ -1360,6 +1361,17 @@ async fn serve_commands(
                                             }),
                                             app,
                                         );
+                                        if modifiers != held {
+                                            window.dispatch_event(
+                                                gpui::PlatformInput::ModifiersChanged(
+                                                    gpui::ModifiersChangedEvent {
+                                                        modifiers: held,
+                                                        capslock: Default::default(),
+                                                    },
+                                                ),
+                                                app,
+                                            );
+                                        }
                                     });
                                 match dispatched {
                                     Ok(()) => json!({"clicked": true}),
