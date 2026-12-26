@@ -1464,11 +1464,10 @@ fn input_before_the_repaint_keeps_the_place_when_content_grows_above(cx: &mut Te
     assert_eq!(reported["contentSize"]["height"], 80.0 * ROW_HEIGHT);
 }
 
-/// Wheel events close enough together to be a flick. Its speed is read off the
-/// real clock, so nothing else runs between them.
+/// Wheel events close enough together to be a flick.
 fn flick_wheel(cx: &mut TestAppContext, store: &Entity<ViewStore>, by: f32) {
     for _ in 0..3 {
-        std::thread::sleep(Duration::from_millis(13));
+        cx.executor().advance_clock(Duration::from_millis(13));
         wheel(cx, store, 20.0, 20.0, by);
     }
 }
@@ -1485,17 +1484,13 @@ fn momentum_keeps_the_place_when_content_grows_above(cx: &mut TestAppContext) {
     let offset = |cx: &mut TestAppContext| {
         store.read_with(cx, |store, cx| store.node_scroll_offset(2, cx).y)
     };
-    // A stall between the wheel events makes them no flick: flick again.
-    let carried = (0..5).any(|_| {
-        flick_wheel(cx, &store, -40.0);
-        let lifted = offset(cx);
-        for _ in 0..5 {
-            carry(cx);
-        }
-        offset(cx) < lifted
-    });
-    assert!(carried, "no flick was carried on");
+    flick_wheel(cx, &store, -40.0);
+    let lifted = offset(cx);
+    for _ in 0..5 {
+        carry(cx);
+    }
     let before = offset(cx);
+    assert!(before < lifted, "no flick was carried on");
 
     cx.update(|cx| {
         store.update(cx, |store, cx| store.apply_batch(older_rows(60), cx));
@@ -1506,7 +1501,7 @@ fn momentum_keeps_the_place_when_content_grows_above(cx: &mut TestAppContext) {
 
     let after = offset(cx);
     let kept = before + 60.0 * ROW_HEIGHT;
-    // Two ticks of the fastest flick the sleeps allow go less than 100.
+    // Two ticks of the flick go less than 100.
     assert!(
         after < kept && after > kept - 100.0,
         "carried on from {before} should be just above {kept}, got {after}"
@@ -1757,8 +1752,7 @@ fn flickable_scroll_view(props: &str) -> Vec<[MountOp; 2]> {
 fn flick(cx: &mut TestAppContext, store: &Entity<ViewStore>) {
     events(cx, store);
     for _ in 0..4 {
-        // The flick speed is read off the real clock.
-        std::thread::sleep(Duration::from_millis(15));
+        cx.executor().advance_clock(Duration::from_millis(15));
         wheel(cx, store, 20.0, 20.0, 40.0);
         frame(cx, store);
     }
