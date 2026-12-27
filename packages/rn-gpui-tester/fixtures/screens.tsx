@@ -482,6 +482,11 @@ export const renderScreen: Record<
     ),
   errors: props =>
     React.createElement(require('./components/ErrorFixture').default, props),
+  'console-error': props =>
+    React.createElement(
+      require('./components/ConsoleErrorFixture').default,
+      props,
+    ),
   logbox: props =>
     React.createElement(require('./components/LogBoxFixture').default, props),
   'benchmark-idle': props =>

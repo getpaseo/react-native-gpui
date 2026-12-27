@@ -8,11 +8,11 @@
 #pragma once
 
 #include <FBReactNativeSpec/FBReactNativeSpecJSI.h>
+#include <folly/dynamic.h>
 #include <jserrorhandler/JsErrorHandler.h>
 #include <react/bridging/Base.h>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -29,6 +29,9 @@ using StackFrame = NativeExceptionsManagerStackFrame<
 template <>
 struct Bridging<StackFrame> : NativeExceptionsManagerStackFrameBridging<StackFrame> {};
 
+// extraData is `?Object` on the JS side: ExceptionsManager adds jsEngine
+// (undefined on non-Hermes runtimes such as V8) and rawStack, and callers may
+// attach numbers, arrays, or nested objects via RN$ErrorExtraDataKey.
 using ExceptionData = NativeExceptionsManagerExceptionData<
     std::string,
     std::optional<std::string>,
@@ -37,7 +40,7 @@ using ExceptionData = NativeExceptionsManagerExceptionData<
     std::vector<StackFrame>,
     int32_t,
     bool,
-    std::optional<std::unordered_map<std::string, std::string>>>;
+    std::optional<folly::dynamic>>;
 
 template <>
 struct Bridging<ExceptionData> : NativeExceptionsManagerExceptionDataBridging<ExceptionData> {};

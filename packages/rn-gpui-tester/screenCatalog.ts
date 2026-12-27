@@ -666,6 +666,12 @@ export const screens = [
     fixture: 'ErrorFixture',
   },
   {
+    id: 'console-error',
+    title: 'Console error reporting',
+    group: 'Diagnostics',
+    fixture: 'ConsoleErrorFixture',
+  },
+  {
     id: 'logbox',
     title: 'LogBox notifications',
     group: 'Diagnostics',
