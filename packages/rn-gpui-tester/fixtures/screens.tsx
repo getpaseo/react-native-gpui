@@ -167,6 +167,11 @@ export const renderScreen: Record<
       require('./components/DesktopShellFixture').default,
       props,
     ),
+  'dev-settings-release': props =>
+    React.createElement(
+      require('./components/DevSettingsReleaseFixture').default,
+      props,
+    ),
   'window-control': props =>
     React.createElement(
       require('./components/WindowControlFixture').default,
