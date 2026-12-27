@@ -24,7 +24,8 @@ class DevSettingsModule : public NativeDevSettingsCxxSpec<DevSettingsModule> {
       LiveReloadCallback liveReloadCallback)
       : NativeDevSettingsCxxSpec(jsInvoker),
         devServerHelper_(std::move(devServerHelper)),
-        liveReloadCallback_(std::move(liveReloadCallback))
+        liveReloadCallback_(std::move(liveReloadCallback)),
+        devSupportEnabled_(!devServerHelper_.expired())
   {
   }
 
@@ -55,6 +56,8 @@ class DevSettingsModule : public NativeDevSettingsCxxSpec<DevSettingsModule> {
  private:
   std::weak_ptr<DevServerHelper> devServerHelper_;
   LiveReloadCallback liveReloadCallback_;
+  // False in release builds, where every method stays a no-op (iOS parity).
+  bool devSupportEnabled_;
 };
 
 } // namespace facebook::react

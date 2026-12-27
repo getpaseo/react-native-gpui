@@ -618,6 +618,12 @@ export const screens = [
     fixture: 'DesktopShellFixture',
   },
   {
+    id: 'dev-settings-release',
+    title: 'DevSettings in release mode',
+    group: 'Platform',
+    fixture: 'DevSettingsReleaseFixture',
+  },
+  {
     id: 'window-control',
     title: 'Window control',
     group: 'Platform',

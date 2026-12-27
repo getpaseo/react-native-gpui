@@ -106,9 +106,11 @@ std::shared_ptr<TurboModule> ReactCxxTurboModuleProvider::create(
   } else if (
       devUIDelegate_ != nullptr && name == DevLoadingViewModule::kModuleName) {
     return std::make_shared<DevLoadingViewModule>(jsInvoker_, devUIDelegate_);
-  } else if (devServerHelper_ && name == DevSettingsModule::kModuleName) {
+  } else if (name == DevSettingsModule::kModuleName) {
     return std::make_shared<DevSettingsModule>(
-        jsInvoker_, devServerHelper_, liveReloadCallback_);
+        jsInvoker_,
+        devServerHelper_,
+        devServerHelper_ ? liveReloadCallback_ : nullptr);
   } else if (name == PlatformConstantsModule::kModuleName) {
     return std::make_shared<PlatformConstantsModule>(jsInvoker_);
   } else if (name == ImageLoaderModule::kModuleName) {

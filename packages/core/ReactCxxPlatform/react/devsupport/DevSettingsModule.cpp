@@ -16,6 +16,9 @@ extern "C" void rn_gpui_dev_settings_changed(const char* name, bool enabled);
 namespace facebook::react {
 
 void DevSettingsModule::reload(jsi::Runtime& /*rt*/) {
+  if (!devSupportEnabled_) {
+    return;
+  }
   LOG(INFO) << "DevSettingsModule::reload";
   if (liveReloadCallback_) {
     liveReloadCallback_();
@@ -25,6 +28,9 @@ void DevSettingsModule::reload(jsi::Runtime& /*rt*/) {
 void DevSettingsModule::reloadWithReason(
     jsi::Runtime& /*rt*/,
     const std::string& reason) {
+  if (!devSupportEnabled_) {
+    return;
+  }
   LOG(INFO) << "DevSettingsModule::reloadWithReason: " << reason;
   if (liveReloadCallback_) {
     liveReloadCallback_();
@@ -32,12 +38,18 @@ void DevSettingsModule::reloadWithReason(
 }
 
 void DevSettingsModule::onFastRefresh(jsi::Runtime& /*rt*/) {
+  if (!devSupportEnabled_) {
+    return;
+  }
   LOG(INFO) << "DevSettingsModule::onFastRefresh";
 }
 
 void DevSettingsModule::setHotLoadingEnabled(
     jsi::Runtime& /*rt*/,
     bool isHotLoadingEnabled) {
+  if (!devSupportEnabled_) {
+    return;
+  }
   LOG(INFO) << "DevSettingsModule::setHotLoadingEnabled: "
             << (int)isHotLoadingEnabled;
   rn_gpui_dev_settings_changed("hotLoading", isHotLoadingEnabled);
@@ -50,17 +62,26 @@ void DevSettingsModule::setIsDebuggingRemotely(
 void DevSettingsModule::setProfilingEnabled(
     jsi::Runtime& /*rt*/,
     bool isProfilingEnabled) {
+  if (!devSupportEnabled_) {
+    return;
+  }
   // The Perf Monitor is the desktop's profiling surface (plan 7.6).
   rn_gpui_dev_settings_changed("profiling", isProfilingEnabled);
 }
 
 void DevSettingsModule::toggleElementInspector(jsi::Runtime& /*rt*/) {
+  if (!devSupportEnabled_) {
+    return;
+  }
   rn_gpui_dev_settings_changed("inspectorToggle", true);
 }
 
 void DevSettingsModule::addMenuItem(
     jsi::Runtime& /*rt*/,
     const std::string& title) {
+  if (!devSupportEnabled_) {
+    return;
+  }
   // Carried on the same shim as the toggles: the name says which one.
   rn_gpui_dev_settings_changed(("menuItem:" + title).c_str(), true);
 }
@@ -70,6 +91,9 @@ void DevSettingsModule::setIsShakeToShowDevMenuEnabled(
     bool /*enabled*/) {}
 
 void DevSettingsModule::openDebugger(jsi::Runtime& /*rt*/) {
+  if (!devSupportEnabled_) {
+    return;
+  }
   if (auto devServerHelper = devServerHelper_.lock()) {
     devServerHelper->openDebugger();
   }
