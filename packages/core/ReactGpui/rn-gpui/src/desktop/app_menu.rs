@@ -110,6 +110,13 @@ pub(crate) fn consume_unhandled_edit_press(cx: &mut App) -> bool {
     true
 }
 
+fn in_app_context(window: &gpui::Window) -> bool {
+    let stack = window.context_stack();
+    gpui::KeyBindingContextPredicate::parse(crate::desktop::keymap::APP_CONTEXT)
+        .ok()
+        .is_some_and(|predicate| predicate.depth_of(&stack).is_some())
+}
+
 pub fn install(cx: &mut App, app_name: &str, dev_menu: bool) {
     cx.set_global(DevMenuEnabled(dev_menu));
     cx.set_global(AppMenuGlobal::new(app_name.to_string()));
@@ -221,7 +228,7 @@ pub fn handle_accelerator(
     match action {
         AcceleratorAction::Press(id) => emit_menu_press(cx, &id),
         AcceleratorAction::Edit(ref kind) if matches!(kind.as_str(), "undo" | "redo") => {
-            if !perform_edit_in_window(cx, window, kind) {
+            if !perform_edit_in_window(cx, window, kind) && in_app_context(window) {
                 cx.set_global(UnhandledEditPress(true));
                 cx.defer(|cx| cx.set_global(UnhandledEditPress(false)));
                 return false;
@@ -1845,5 +1852,46 @@ mod tests {
             events.iter().any(|(_, name, _)| name == "topKeyDown"),
             "read-only TextInput must let secondary-z fall through to topKeyDown; got {events:?}"
         );
+    }
+
+    #[gpui::test]
+    fn undo_and_redo_stop_propagation_when_nothing_is_focused(cx: &mut gpui::TestAppContext) {
+        use crate::store::test_support::{activate, draw, store_with_root};
+        use gpui::AppContext as _;
+
+        cx.update(|app| install(app, "Tester", false));
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        draw(cx, window);
+        cx.update_window(window, |_, window, app| window.blur(app))
+            .unwrap();
+        cx.run_until_parked();
+
+        for keys in ["secondary-z", "secondary-shift-z"] {
+            let stroke =
+                gpui::Keystroke::parse_with_os(keys, crate::desktop::keymap::host_os()).unwrap();
+            let result = cx
+                .update_window(window, |_, window, app| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                            keystroke: stroke,
+                            is_held: false,
+                            prefer_character_input: false,
+                        }),
+                        app,
+                    )
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(
+                !result.propagate,
+                "{keys} must stop propagation when nothing is focused so AppKit does not fall back to mainMenu"
+            );
+            assert!(
+                !cx.update(|app| unhandled_edit_press(app)),
+                "unhandled_edit_press must remain false when window_root is not on dispatch_path"
+            );
+        }
     }
 }

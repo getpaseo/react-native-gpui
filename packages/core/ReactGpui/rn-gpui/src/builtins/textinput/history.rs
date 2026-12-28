@@ -339,14 +339,22 @@ impl UndoHistory {
     /// Applies an undo step, returning `(restored_snapshot, pushed_to_redo)`.
     /// When cancelling an in-flight IME composition, `pushed_to_redo` is `None`.
     pub(crate) fn undo(&mut self, current: Snapshot) -> Option<(Snapshot, Option<Snapshot>)> {
-        self.active_group = None;
-        self.pending_native_ack = None;
-        if let Some(pre_comp) = self.pending_composition.take() {
-            if pre_comp.text != current.text {
-                return Some((pre_comp, None));
-            }
+        if self
+            .pending_composition
+            .as_ref()
+            .is_some_and(|pre_comp| pre_comp.text != current.text)
+        {
+            self.active_group = None;
+            self.pending_native_ack = None;
+            return self
+                .pending_composition
+                .take()
+                .map(|pre_comp| (pre_comp, None));
         }
         let prev = self.pop_undo()?;
+        self.active_group = None;
+        self.pending_composition = None;
+        self.pending_native_ack = None;
         self.push_redo(current.clone());
         Some((prev, Some(current)))
     }
@@ -684,6 +692,24 @@ mod tests {
         assert_eq!(
             history.redo(snap("a", 1..1)).map(|(s, _)| s),
             Some(snap("ab", 2..2))
+        );
+    }
+
+    #[test]
+    fn empty_stack_undo_preserves_pending_composition_when_text_is_unchanged() {
+        let mut history = UndoHistory::EMPTY;
+        history.begin_composition(snap("same", 4..4));
+
+        // Undo with empty stack and unchanged text returns None without
+        // discarding pending_composition.
+        assert_eq!(history.undo(snap("same", 4..4)), None);
+        assert!(
+            history.commit_composition("same漢"),
+            "pending_composition must remain intact so later commit records one undo step"
+        );
+        assert_eq!(
+            history.undo(snap("same漢", 7..7)).map(|(s, _)| s),
+            Some(snap("same", 4..4))
         );
     }
 
