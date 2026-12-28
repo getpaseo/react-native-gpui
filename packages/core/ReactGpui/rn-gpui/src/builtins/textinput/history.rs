@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 pub(crate) const MAX_UNDO_ENTRIES: usize = 200;
+pub(crate) const MAX_UNDO_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const COALESCE_WINDOW: Duration = Duration::from_millis(1000);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +33,12 @@ pub(crate) fn clamp_selection(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryDirection {
+    Undo,
+    Redo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GroupKind {
     Typing { ended_with_whitespace: bool },
     Deleting,
@@ -45,13 +52,31 @@ struct ActiveGroup {
 }
 
 #[derive(Clone, Debug)]
+enum PendingAckKind {
+    UserEdit,
+    HistoryStep {
+        direction: HistoryDirection,
+        pushed_to_opposite: Snapshot,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PendingAck {
+    event_count: i32,
+    kind: PendingAckKind,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct UndoHistory {
     undo: VecDeque<Snapshot>,
-    redo: Vec<Snapshot>,
+    undo_bytes: usize,
+    redo: VecDeque<Snapshot>,
+    redo_bytes: usize,
     active_group: Option<ActiveGroup>,
     pending_composition: Option<Snapshot>,
-    pending_native_ack: Option<i32>,
+    pending_native_ack: Option<PendingAck>,
     max_entries: usize,
+    max_bytes: usize,
     coalesce_window: Duration,
 }
 
@@ -64,18 +89,22 @@ impl Default for UndoHistory {
 impl UndoHistory {
     pub(crate) const EMPTY: Self = Self {
         undo: VecDeque::new(),
-        redo: Vec::new(),
+        undo_bytes: 0,
+        redo: VecDeque::new(),
+        redo_bytes: 0,
         active_group: None,
         pending_composition: None,
         pending_native_ack: None,
         max_entries: MAX_UNDO_ENTRIES,
+        max_bytes: MAX_UNDO_BYTES,
         coalesce_window: COALESCE_WINDOW,
     };
 
     #[cfg(test)]
-    fn with_limits(max_entries: usize, coalesce_window: Duration) -> Self {
+    fn with_limits(max_entries: usize, max_bytes: usize, coalesce_window: Duration) -> Self {
         Self {
             max_entries: max_entries.max(1),
+            max_bytes,
             coalesce_window,
             ..Self::EMPTY
         }
@@ -83,7 +112,9 @@ impl UndoHistory {
 
     pub(crate) fn clear(&mut self) {
         self.undo.clear();
+        self.undo_bytes = 0;
         self.redo.clear();
+        self.redo_bytes = 0;
         self.active_group = None;
         self.pending_composition = None;
         self.pending_native_ack = None;
@@ -100,43 +131,102 @@ impl UndoHistory {
     pub(crate) fn acknowledge_native_event(&mut self, event_count: i32) {
         if self
             .pending_native_ack
-            .is_some_and(|pending| event_count >= pending)
+            .as_ref()
+            .is_some_and(|pending| event_count >= pending.event_count)
         {
             self.pending_native_ack = None;
         }
     }
 
     pub(crate) fn mark_native_edit(&mut self, event_count: i32) {
-        self.pending_native_ack = Some(event_count);
+        self.pending_native_ack = Some(PendingAck {
+            event_count,
+            kind: PendingAckKind::UserEdit,
+        });
+    }
+
+    pub(crate) fn mark_history_step(
+        &mut self,
+        event_count: i32,
+        direction: HistoryDirection,
+        pushed_to_opposite: Snapshot,
+    ) {
+        self.pending_native_ack = Some(PendingAck {
+            event_count,
+            kind: PendingAckKind::HistoryStep {
+                direction,
+                pushed_to_opposite,
+            },
+        });
     }
 
     pub(crate) fn can_fold_controlled_transform(&self, event_count: i32) -> bool {
-        self.pending_native_ack == Some(event_count)
+        self.pending_native_ack
+            .as_ref()
+            .is_some_and(|pending| pending.event_count == event_count)
     }
 
-    /// Updates history metadata when a controlled input immediately normalizes
-    /// or rejects the just-emitted native edit (e.g. `.toUpperCase()` or
-    /// stripping invalid characters), preventing undo loops and redundant no-op
-    /// entries.
+    /// Reconciles history when a controlled input immediately normalizes or
+    /// rejects a just-emitted native edit or undo/redo step (e.g. `.toUpperCase()`,
+    /// stripping invalid characters, or rejecting empty text), preventing undo
+    /// loops, redundant no-op entries, and accidental redo wipes.
     pub(crate) fn fold_controlled_transform(
         &mut self,
         new_text: &str,
         new_selection: Range<usize>,
     ) {
-        self.pending_native_ack = None;
-        if self.undo.back().is_some_and(|top| top.text == new_text) {
-            self.undo.pop_back();
-            self.active_group = None;
+        let Some(pending) = self.pending_native_ack.take() else {
             return;
-        }
-        if let Some(group) = self.active_group.as_mut() {
-            group.caret = new_selection.end.min(new_text.len());
-            if let GroupKind::Typing {
-                ended_with_whitespace,
-            } = &mut group.kind
-            {
-                let prefix = &new_text[..group.caret];
-                *ended_with_whitespace = prefix.chars().last().is_some_and(char::is_whitespace);
+        };
+        let clamped = clamp_selection(new_text, new_selection);
+        match pending.kind {
+            PendingAckKind::UserEdit => {
+                if self.undo.back().is_some_and(|top| top.text == new_text) {
+                    self.pop_undo();
+                    self.active_group = None;
+                    return;
+                }
+                if let Some(group) = self.active_group.as_mut() {
+                    group.caret = clamped.end;
+                    if let GroupKind::Typing {
+                        ended_with_whitespace,
+                    } = &mut group.kind
+                    {
+                        let prefix = &new_text[..group.caret];
+                        *ended_with_whitespace =
+                            prefix.chars().last().is_some_and(char::is_whitespace);
+                    }
+                }
+            }
+            PendingAckKind::HistoryStep {
+                direction,
+                pushed_to_opposite,
+            } => {
+                if new_text == pushed_to_opposite.text {
+                    match direction {
+                        HistoryDirection::Undo => {
+                            if self
+                                .redo
+                                .back()
+                                .is_some_and(|top| top.text == pushed_to_opposite.text)
+                            {
+                                self.pop_redo();
+                            }
+                        }
+                        HistoryDirection::Redo => {
+                            if self
+                                .undo
+                                .back()
+                                .is_some_and(|top| top.text == pushed_to_opposite.text)
+                            {
+                                self.pop_undo();
+                            }
+                        }
+                    }
+                } else if self.undo.back().is_some_and(|top| top.text == new_text) {
+                    self.pop_undo();
+                }
+                self.active_group = None;
             }
         }
     }
@@ -149,7 +239,7 @@ impl UndoHistory {
         post_edit_caret: usize,
         now: Instant,
     ) {
-        self.redo.clear();
+        self.clear_redo();
         self.pending_composition = None;
 
         let starts_non_ws = inserted
@@ -191,7 +281,7 @@ impl UndoHistory {
         post_edit_caret: usize,
         now: Instant,
     ) {
-        self.redo.clear();
+        self.clear_redo();
         self.pending_composition = None;
 
         let coalesces = matches!(
@@ -216,7 +306,7 @@ impl UndoHistory {
     }
 
     pub(crate) fn record_standalone(&mut self, before: Snapshot) {
-        self.redo.clear();
+        self.clear_redo();
         self.active_group = None;
         self.pending_composition = None;
         self.pending_native_ack = None;
@@ -242,40 +332,74 @@ impl UndoHistory {
         true
     }
 
-    pub(crate) fn undo(&mut self, current: Snapshot) -> Option<Snapshot> {
+    pub(crate) fn discard_composition(&mut self) {
+        self.pending_composition = None;
+    }
+
+    /// Applies an undo step, returning `(restored_snapshot, pushed_to_redo)`.
+    /// When cancelling an in-flight IME composition, `pushed_to_redo` is `None`.
+    pub(crate) fn undo(&mut self, current: Snapshot) -> Option<(Snapshot, Option<Snapshot>)> {
         self.active_group = None;
         self.pending_native_ack = None;
         if let Some(pre_comp) = self.pending_composition.take() {
             if pre_comp.text != current.text {
-                return Some(pre_comp);
+                return Some((pre_comp, None));
             }
         }
-        let prev = self.undo.pop_back()?;
-        self.push_redo(current);
-        Some(prev)
+        let prev = self.pop_undo()?;
+        self.push_redo(current.clone());
+        Some((prev, Some(current)))
     }
 
-    pub(crate) fn redo(&mut self, current: Snapshot) -> Option<Snapshot> {
-        let next = self.redo.pop()?;
+    /// Applies a redo step, returning `(restored_snapshot, pushed_to_undo)`.
+    pub(crate) fn redo(&mut self, current: Snapshot) -> Option<(Snapshot, Snapshot)> {
+        let next = self.pop_redo()?;
         self.active_group = None;
         self.pending_composition = None;
         self.pending_native_ack = None;
-        self.push_undo(current);
-        Some(next)
+        self.push_undo(current.clone());
+        Some((next, current))
+    }
+
+    fn clear_redo(&mut self) {
+        self.redo.clear();
+        self.redo_bytes = 0;
     }
 
     fn push_undo(&mut self, snapshot: Snapshot) {
-        if self.undo.len() >= self.max_entries {
-            self.undo.pop_front();
-        }
+        self.undo_bytes = self.undo_bytes.saturating_add(snapshot.text.len());
         self.undo.push_back(snapshot);
+        while self.undo.len() > 1
+            && (self.undo.len() > self.max_entries || self.undo_bytes > self.max_bytes)
+        {
+            if let Some(evicted) = self.undo.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(evicted.text.len());
+            }
+        }
+    }
+
+    fn pop_undo(&mut self) -> Option<Snapshot> {
+        let popped = self.undo.pop_back()?;
+        self.undo_bytes = self.undo_bytes.saturating_sub(popped.text.len());
+        Some(popped)
     }
 
     fn push_redo(&mut self, snapshot: Snapshot) {
-        if self.redo.len() >= self.max_entries {
-            self.redo.remove(0);
+        self.redo_bytes = self.redo_bytes.saturating_add(snapshot.text.len());
+        self.redo.push_back(snapshot);
+        while self.redo.len() > 1
+            && (self.redo.len() > self.max_entries || self.redo_bytes > self.max_bytes)
+        {
+            if let Some(evicted) = self.redo.pop_front() {
+                self.redo_bytes = self.redo_bytes.saturating_sub(evicted.text.len());
+            }
         }
-        self.redo.push(snapshot);
+    }
+
+    fn pop_redo(&mut self) -> Option<Snapshot> {
+        let popped = self.redo.pop_back()?;
+        self.redo_bytes = self.redo_bytes.saturating_sub(popped.text.len());
+        Some(popped)
     }
 }
 
@@ -292,7 +416,6 @@ mod tests {
         let mut history = UndoHistory::EMPTY;
         let t0 = Instant::now();
 
-        // "hello" coalesces into a single entry.
         history.record_typing(snap("", 0..0), 0, "h", 1, t0);
         history.record_typing(snap("h", 1..1), 1, "e", 2, t0 + Duration::from_millis(50));
         history.record_typing(snap("he", 2..2), 2, "l", 3, t0 + Duration::from_millis(100));
@@ -310,7 +433,6 @@ mod tests {
             5,
             t0 + Duration::from_millis(200),
         );
-        // Trailing space stays in the same word burst.
         history.record_typing(
             snap("hello", 5..5),
             5,
@@ -318,7 +440,6 @@ mod tests {
             6,
             t0 + Duration::from_millis(250),
         );
-        // Next word starts after whitespace -> word boundary break.
         history.record_typing(
             snap("hello ", 6..6),
             6,
@@ -334,11 +455,9 @@ mod tests {
             t0 + Duration::from_millis(350),
         );
 
-        // Time gap > COALESCE_WINDOW -> new group.
         let t_later = t0 + Duration::from_millis(1500);
         history.record_typing(snap("hello wo", 8..8), 8, "!", 9, t_later);
 
-        // Cursor jump -> new group.
         history.record_typing(
             snap("hello wo!", 0..0),
             0,
@@ -348,18 +467,21 @@ mod tests {
         );
 
         assert_eq!(
-            history.undo(snap(">hello wo!", 1..1)),
+            history.undo(snap(">hello wo!", 1..1)).map(|(s, _)| s),
             Some(snap("hello wo!", 0..0))
         );
         assert_eq!(
-            history.undo(snap("hello wo!", 0..0)),
+            history.undo(snap("hello wo!", 0..0)).map(|(s, _)| s),
             Some(snap("hello wo", 8..8))
         );
         assert_eq!(
-            history.undo(snap("hello wo", 8..8)),
+            history.undo(snap("hello wo", 8..8)).map(|(s, _)| s),
             Some(snap("hello ", 6..6))
         );
-        assert_eq!(history.undo(snap("hello ", 6..6)), Some(snap("", 0..0)));
+        assert_eq!(
+            history.undo(snap("hello ", 6..6)).map(|(s, _)| s),
+            Some(snap("", 0..0))
+        );
         assert_eq!(history.undo(snap("", 0..0)), None);
     }
 
@@ -368,20 +490,26 @@ mod tests {
         let mut history = UndoHistory::EMPTY;
         let t0 = Instant::now();
 
-        // Contiguous backward deletes from 5 -> 4 -> 3 coalesce.
         history.record_deleting(snap("abcde", 5..5), 4..5, 4, t0);
         history.record_deleting(snap("abcd", 4..4), 3..4, 3, t0 + Duration::from_millis(80));
 
-        // Cursor jump to 0 -> new delete group (forward delete 0..1).
         history.record_deleting(snap("abc", 0..0), 0..1, 0, t0 + Duration::from_millis(120));
         history.record_deleting(snap("bc", 0..0), 0..1, 0, t0 + Duration::from_millis(160));
 
-        // Timeout -> new delete group.
         history.record_deleting(snap("c", 0..0), 0..1, 0, t0 + Duration::from_millis(1500));
 
-        assert_eq!(history.undo(snap("", 0..0)), Some(snap("c", 0..0)));
-        assert_eq!(history.undo(snap("c", 0..0)), Some(snap("abc", 0..0)));
-        assert_eq!(history.undo(snap("abc", 0..0)), Some(snap("abcde", 5..5)));
+        assert_eq!(
+            history.undo(snap("", 0..0)).map(|(s, _)| s),
+            Some(snap("c", 0..0))
+        );
+        assert_eq!(
+            history.undo(snap("c", 0..0)).map(|(s, _)| s),
+            Some(snap("abc", 0..0))
+        );
+        assert_eq!(
+            history.undo(snap("abc", 0..0)).map(|(s, _)| s),
+            Some(snap("abcde", 5..5))
+        );
         assert_eq!(history.undo(snap("abcde", 5..5)), None);
     }
 
@@ -392,46 +520,96 @@ mod tests {
 
         history.record_typing(snap("", 0..0), 0, "a", 1, t0);
         history.record_standalone(snap("a", 1..1));
-        assert_eq!(history.undo(snap("a pasted", 8..8)), Some(snap("a", 1..1)));
+        assert_eq!(
+            history.undo(snap("a pasted", 8..8)).map(|(s, _)| s),
+            Some(snap("a", 1..1))
+        );
 
-        // New edit clears redo stack.
         history.record_standalone(snap("a", 1..1));
         assert_eq!(history.redo(snap("a cut", 5..5)), None);
-        assert_eq!(history.undo(snap("a cut", 5..5)), Some(snap("a", 1..1)));
-        assert_eq!(history.redo(snap("a", 1..1)), Some(snap("a cut", 5..5)));
+        assert_eq!(
+            history.undo(snap("a cut", 5..5)).map(|(s, _)| s),
+            Some(snap("a", 1..1))
+        );
+        assert_eq!(
+            history.redo(snap("a", 1..1)).map(|(s, _)| s),
+            Some(snap("a cut", 5..5))
+        );
     }
 
     #[test]
     fn stack_depth_cap_evicts_oldest_entries() {
-        let mut history = UndoHistory::with_limits(3, COALESCE_WINDOW);
+        let mut history = UndoHistory::with_limits(3, MAX_UNDO_BYTES, COALESCE_WINDOW);
         history.record_standalone(snap("0", 1..1));
         history.record_standalone(snap("1", 1..1));
         history.record_standalone(snap("2", 1..1));
         history.record_standalone(snap("3", 1..1));
 
-        assert_eq!(history.undo(snap("4", 1..1)), Some(snap("3", 1..1)));
-        assert_eq!(history.undo(snap("3", 1..1)), Some(snap("2", 1..1)));
-        assert_eq!(history.undo(snap("2", 1..1)), Some(snap("1", 1..1)));
+        assert_eq!(
+            history.undo(snap("4", 1..1)).map(|(s, _)| s),
+            Some(snap("3", 1..1))
+        );
+        assert_eq!(
+            history.undo(snap("3", 1..1)).map(|(s, _)| s),
+            Some(snap("2", 1..1))
+        );
+        assert_eq!(
+            history.undo(snap("2", 1..1)).map(|(s, _)| s),
+            Some(snap("1", 1..1))
+        );
         assert_eq!(history.undo(snap("1", 1..1)), None);
+    }
+
+    #[test]
+    fn byte_cap_evicts_oldest_entries_but_always_keeps_latest_snapshot() {
+        let mut history = UndoHistory::with_limits(200, 10, COALESCE_WINDOW);
+        history.record_standalone(snap("12345", 5..5));
+        history.record_standalone(snap("67890", 5..5));
+        history.record_standalone(snap("abcde", 5..5));
+
+        // 15 bytes > 10 byte budget -> "12345" evicted, keeping "67890" and "abcde".
+        assert_eq!(
+            history.undo(snap("final", 5..5)).map(|(s, _)| s),
+            Some(snap("abcde", 5..5))
+        );
+        assert_eq!(
+            history.undo(snap("abcde", 5..5)).map(|(s, _)| s),
+            Some(snap("67890", 5..5))
+        );
+        assert_eq!(history.undo(snap("67890", 5..5)), None);
+
+        // A single entry larger than max_bytes is still retained so the latest edit is undoable.
+        let large = "x".repeat(32);
+        history.record_standalone(snap(&large, 32..32));
+        assert_eq!(
+            history.undo(snap("after", 5..5)).map(|(s, _)| s),
+            Some(snap(&large, 32..32))
+        );
     }
 
     #[test]
     fn ime_composition_commits_single_entry_and_cancel_preserves_redo() {
         let mut history = UndoHistory::EMPTY;
         history.record_standalone(snap("", 0..0));
-        assert_eq!(history.undo(snap("old", 3..3)), Some(snap("", 0..0)));
+        assert_eq!(
+            history.undo(snap("old", 3..3)).map(|(s, _)| s),
+            Some(snap("", 0..0))
+        );
 
-        // Begin composition, update marked text (ignored by history), then cancel back to "".
         history.begin_composition(snap("", 0..0));
-        history.begin_composition(snap("k", 1..1)); // ignored while pending
+        history.begin_composition(snap("k", 1..1));
         assert!(!history.commit_composition(""));
-        // Redo from prior undo must still exist!
-        assert_eq!(history.redo(snap("", 0..0)), Some(snap("old", 3..3)));
+        assert_eq!(
+            history.redo(snap("", 0..0)).map(|(s, _)| s),
+            Some(snap("old", 3..3))
+        );
 
-        // Begin composition and commit new text -> one standalone undo step.
         history.begin_composition(snap("old", 3..3));
         assert!(history.commit_composition("old漢"));
-        assert_eq!(history.undo(snap("old漢", 6..6)), Some(snap("old", 3..3)));
+        assert_eq!(
+            history.undo(snap("old漢", 6..6)).map(|(s, _)| s),
+            Some(snap("old", 3..3))
+        );
     }
 
     #[test]
@@ -450,23 +628,21 @@ mod tests {
     }
 
     #[test]
-    fn controlled_transform_folding_avoids_duplicate_entries() {
+    fn controlled_transform_folding_avoids_duplicate_entries_and_clamps_utf8() {
         let mut history = UndoHistory::EMPTY;
         let t0 = Instant::now();
 
         history.record_typing(snap("", 0..0), 0, "a", 1, t0);
         history.mark_native_edit(1);
         assert!(history.can_fold_controlled_transform(1));
-        history.fold_controlled_transform("A", 1..1);
+        // Non-char-boundary selection offset must clamp safely without panicking.
+        history.fold_controlled_transform("😀", 0..2);
         assert!(!history.can_fold_controlled_transform(1));
 
-        // Continuing to type within the window still coalesces.
-        history.record_typing(snap("A", 1..1), 1, "b", 2, t0 + Duration::from_millis(50));
+        history.record_typing(snap("😀", 0..0), 0, "b", 1, t0 + Duration::from_millis(50));
         history.mark_native_edit(2);
         history.fold_controlled_transform("AB", 2..2);
 
-        // After a pause, typing a rejected char pushes "AB", then folding back
-        // to "AB" pops the redundant top entry.
         history.record_typing(
             snap("AB", 2..2),
             2,
@@ -477,8 +653,38 @@ mod tests {
         history.mark_native_edit(3);
         history.fold_controlled_transform("AB", 2..2);
 
-        assert_eq!(history.undo(snap("AB", 2..2)), Some(snap("", 0..0)));
+        assert_eq!(
+            history.undo(snap("AB", 2..2)).map(|(s, _)| s),
+            Some(snap("", 0..0))
+        );
         assert_eq!(history.undo(snap("", 0..0)), None);
+    }
+
+    #[test]
+    fn rejected_undo_restores_redo_without_looping() {
+        let mut history = UndoHistory::EMPTY;
+        history.record_standalone(snap("", 0..0));
+        history.record_standalone(snap("a", 1..1));
+
+        // First undo: "ab" -> "a" (accepted by JS).
+        let (restored, pushed) = history.undo(snap("ab", 2..2)).unwrap();
+        assert_eq!(restored, snap("a", 1..1));
+        history.mark_history_step(1, HistoryDirection::Undo, pushed.unwrap());
+        history.acknowledge_native_event(1);
+
+        // Second undo: "a" -> "" (rejected by JS back to "a").
+        let (restored, pushed) = history.undo(snap("a", 1..1)).unwrap();
+        assert_eq!(restored, snap("", 0..0));
+        history.mark_history_step(2, HistoryDirection::Undo, pushed.unwrap());
+        assert!(history.can_fold_controlled_transform(2));
+        history.fold_controlled_transform("a", 1..1);
+
+        // No more undo entries (zero loop), and redo still points cleanly to "ab".
+        assert_eq!(history.undo(snap("a", 1..1)), None);
+        assert_eq!(
+            history.redo(snap("a", 1..1)).map(|(s, _)| s),
+            Some(snap("ab", 2..2))
+        );
     }
 
     #[test]

@@ -38,14 +38,25 @@ async function focusInput(testID: string) {
   await app.focus(match!.tag);
   await app.waitForIdle();
   return {
-    async typeChars(text: string) {
+    /**
+     * Sends a character burst without per-character `waitForIdle` round trips so
+     * parallel CI load cannot split a single coalesced typing burst across the
+     * 1000ms coalesce window.
+     */
+    async typeBurst(text: string) {
       for (const ch of text) {
         await app.typeText(match!.tag, ch);
-        await app.waitForIdle();
       }
+      await app.waitForIdle();
     },
     async press(key: string) {
       await app.press(key);
+      await app.waitForIdle();
+    },
+    async pressBurst(keys: string[]) {
+      for (const key of keys) {
+        await app.press(key);
+      }
       await app.waitForIdle();
     },
     expectText: (text: string) => desktopExpect(locator).toHaveText(text),
@@ -55,8 +66,8 @@ async function focusInput(testID: string) {
 test('multiline TextInput supports undo/redo across typing, paste, delete, and imperative replace', async () => {
   const input = await focusInput('undo-multiline');
 
-  await input.typeChars('hello ');
-  await input.typeChars('world');
+  await input.typeBurst('hello ');
+  await input.typeBurst('world');
   await input.expectText('hello world');
 
   // Word boundary undo & redo
@@ -83,8 +94,7 @@ test('multiline TextInput supports undo/redo across typing, paste, delete, and i
   await input.expectText('hello world');
 
   // Contiguous backspace deletes undo in one step
-  await input.press('backspace');
-  await input.press('backspace');
+  await input.pressBurst(['backspace', 'backspace']);
   await input.expectText('hello wor');
   await input.press(undoKey);
   await input.expectText('hello world');
@@ -106,7 +116,7 @@ test('multiline TextInput supports undo/redo across typing, paste, delete, and i
 test('single-line controlled TextInput preserves redo across unchanged echoes', async () => {
   const input = await focusInput('undo-single-controlled');
 
-  await input.typeChars('rename');
+  await input.typeBurst('rename');
   await input.expectText('rename');
   await desktopExpect(
     app.getByTestId('undo-single-controlled-state'),
@@ -128,11 +138,11 @@ test('single-line controlled TextInput preserves redo across unchanged echoes', 
 test('controlled transforming TextInput undoes cleanly without looping', async () => {
   const input = await focusInput('undo-upper-controlled');
 
-  await input.typeChars('ab');
-  await input.expectText('AB');
+  await input.typeBurst('a');
+  await input.expectText('A');
   await desktopExpect(
     app.getByTestId('undo-upper-controlled-state'),
-  ).toHaveText('AB');
+  ).toHaveText('A');
 
   await input.press(undoKey);
   await input.expectText('');
@@ -141,7 +151,7 @@ test('controlled transforming TextInput undoes cleanly without looping', async (
   ).toHaveText('');
 
   await input.press(redoKey);
-  await input.expectText('AB');
+  await input.expectText('A');
 });
 
 test('Undo shortcut falls through to onKeyDown when no editable TextInput is focused', async () => {

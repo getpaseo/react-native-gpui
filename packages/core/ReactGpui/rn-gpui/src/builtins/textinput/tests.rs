@@ -2488,3 +2488,205 @@ fn secure_text_and_readonly_guards(cx: &mut TestAppContext) {
         "read-only input must ignore undo"
     );
 }
+
+#[gpui::test]
+fn ime_composition_settles_on_navigation_edits_and_blur(cx: &mut TestAppContext) {
+    // 1. Compose -> Left -> Cmd+Z undoes the composed text cleanly.
+    let input = mount(
+        cx,
+        Spec {
+            text: "Hi ",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    input.compose(cx, "か");
+    assert!(input.marked_range(cx).is_some());
+    input.press(cx, "left");
+    assert_eq!(input.marked_range(cx), None);
+    assert_eq!(input.text(cx), "Hi か");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi ");
+
+    // 2. Compose -> Left -> type "x" -> two clean undo steps ("Hi xか" -> "Hi か" -> "Hi ").
+    input.select(3..3, cx);
+    input.compose(cx, "か");
+    input.press(cx, "left");
+    input.type_text(cx, "x");
+    assert_eq!(input.text(cx), "Hi xか");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi か");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi ");
+
+    // 3. Compose -> Left -> second compose + commit -> two distinct undo steps.
+    input.select(3..3, cx);
+    input.compose(cx, "か");
+    input.press(cx, "left");
+    input.compose(cx, "k");
+    input.type_text(cx, "漢");
+    assert_eq!(input.text(cx), "Hi 漢か");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi か");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi ");
+
+    // 4. Compose -> Enter / paste / cut / delete / clear settle composition without drift.
+    input.select(3..3, cx);
+    input.compose(cx, "か");
+    input.press(cx, "enter");
+    assert_eq!(input.marked_range(cx), None);
+    assert_eq!(input.text(cx), "Hi か\n");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi か");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi ");
+
+    input.select(3..3, cx);
+    input.compose(cx, "か");
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("!".to_string()));
+    input.press(cx, "secondary-v");
+    assert_eq!(input.marked_range(cx), None);
+    assert_eq!(input.text(cx), "Hi か!");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi か");
+
+    input.select(3..6, cx);
+    input.compose(cx, "漢");
+    input.select(3..6, cx);
+    input.press(cx, "secondary-x");
+    assert_eq!(input.marked_range(cx), None);
+    assert_eq!(input.text(cx), "Hi ");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi 漢");
+
+    input.select(6..6, cx);
+    input.compose(cx, "字");
+    input.press(cx, "backspace");
+    assert_eq!(input.marked_range(cx), None);
+    assert_eq!(input.text(cx), "Hi 漢");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi 漢字");
+
+    input.compose(cx, "!");
+    let tree = input.store.read_with(cx, |s, _| s.tree.clone());
+    cx.update_window(input.window, |_, window, app| {
+        super::input::clear_text_input_by_tag(&tree, 1, window, app);
+    })
+    .unwrap();
+    assert_eq!(input.marked_range(cx), None);
+    assert_eq!(input.text(cx), "");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi 漢字!");
+
+    // 5. Blur settles composition and breaks typing coalescing even within 1s.
+    let blur_input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    type_chars(&blur_input, cx, "ab");
+    cx.update_window(blur_input.window, |_, window, app| {
+        window.blur(app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    focus_node(cx, &blur_input.store, blur_input.window, 1);
+    type_chars(&blur_input, cx, "cd");
+    assert_eq!(blur_input.text(cx), "abcd");
+    blur_input.press(cx, "secondary-z");
+    assert_eq!(
+        blur_input.text(cx),
+        "ab",
+        "blurring within 1s must break typing coalescence"
+    );
+    blur_input.press(cx, "secondary-z");
+    assert_eq!(blur_input.text(cx), "");
+
+    // Blur mid-composition settles the composed text onto undo history.
+    blur_input.compose(cx, "漢");
+    assert!(blur_input.marked_range(cx).is_some());
+    cx.update_window(blur_input.window, |_, window, app| {
+        window.blur(app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(blur_input.marked_range(cx), None);
+    focus_node(cx, &blur_input.store, blur_input.window, 1);
+    blur_input.press(cx, "secondary-z");
+    assert_eq!(blur_input.text(cx), "");
+}
+
+#[gpui::test]
+fn controlled_input_rejecting_undone_value_does_not_loop_or_wipe_redo(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    // Type "a", settle, pause >1s, type "b", settle.
+    type_chars(&input, cx, "a");
+    let ec = event_count(&input, cx);
+    update_input_props(
+        &input,
+        cx,
+        serde_json::json!({"text": "a", "multiline": true, "eventCount": ec}),
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1500));
+    type_chars(&input, cx, "b");
+    let ec = event_count(&input, cx);
+    update_input_props(
+        &input,
+        cx,
+        serde_json::json!({"text": "ab", "multiline": true, "eventCount": ec}),
+    );
+
+    // First undo: "ab" -> "a" (accepted by controlled input).
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "a");
+    let ec = event_count(&input, cx);
+    update_input_props(
+        &input,
+        cx,
+        serde_json::json!({"text": "a", "multiline": true, "eventCount": ec}),
+    );
+
+    // Second undo: "a" -> "" (controlled input rejects empty text and bounces back to "a").
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "");
+    let ec = event_count(&input, cx);
+    let tree = input.store.read_with(cx, |s, _| s.tree.clone());
+    cx.update_window(input.window, |_, window, app| {
+        set_text_and_selection_by_tag(&tree, 1, ec, Some("a"), None, window, app);
+    })
+    .unwrap();
+    assert_eq!(input.text(cx), "a");
+
+    // Pressing undo again must be a clean no-op (not loop back to ""), and redo
+    // must still restore "ab".
+    input.take_events(cx);
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "a");
+    assert!(
+        !input
+            .take_events(cx)
+            .iter()
+            .any(|(name, _)| name == "topChange"),
+        "rejected undo must not re-push an undo step or loop"
+    );
+
+    input.press(cx, "secondary-shift-z");
+    assert_eq!(
+        input.text(cx),
+        "ab",
+        "rejected undo must preserve the prior redo stack"
+    );
+}

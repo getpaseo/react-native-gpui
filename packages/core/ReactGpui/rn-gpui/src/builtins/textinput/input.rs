@@ -1,4 +1,4 @@
-use super::history::{clamp_selection, Snapshot, UndoHistory};
+use super::history::{clamp_selection, HistoryDirection, Snapshot, UndoHistory};
 use super::keymap::{self, Direction, Edit, Motion, Platform};
 use super::layout::InputLayout;
 use super::text_nav::{
@@ -141,6 +141,7 @@ fn handle_enter_node(this: &mut RNNode, modifiers: gpui::Modifiers) -> (bool, In
         EnterOutcome::Ignore => (false, InputEffect::none()),
         EnterOutcome::InsertNewline => {
             let max_length = this.input().max_length;
+            this.input_mut().settle_composition();
             let before = Snapshot::new(this.input().text.clone(), selected_range(this));
             let input = this.input_mut();
             replace_plain_text(
@@ -238,7 +239,7 @@ fn move_caret_node(this: &mut RNNode, motion: Motion, extend: bool) -> InputEffe
         input.select_between(target.offset, target);
     }
     input.goal_x = matches!(motion, Motion::Row(_)).then_some(goal_x);
-    input.marked = None;
+    input.settle_composition();
     input.history.break_group();
     input.history.settle_native_event();
     build_selection_effect(this)
@@ -246,6 +247,7 @@ fn move_caret_node(this: &mut RNNode, motion: Motion, extend: bool) -> InputEffe
 
 /// Deletes the selection, or what `motion` crosses from the caret.
 fn delete_by_node(this: &mut RNNode, motion: Motion, now: std::time::Instant) -> InputEffect {
+    this.input_mut().settle_composition();
     let initial_selection = selected_range(this);
     let had_selection = !initial_selection.is_empty();
     let mut range = initial_selection.clone();
@@ -277,7 +279,6 @@ fn delete_by_node(this: &mut RNNode, motion: Motion, now: std::time::Instant) ->
     let input = this.input_mut();
     input.text.replace_range(range.clone(), "");
     input.selection = range.start..range.start;
-    input.marked = None;
     if !input.secure_text {
         if had_selection {
             input.history.record_standalone(before);
@@ -449,6 +450,7 @@ pub(crate) fn begin_selection_by_tag(
             .is_some_and(|until| std::time::Instant::now() < until);
         let input = this.input_mut();
         input.goal_x = None;
+        input.settle_composition();
         input.history.break_group();
         input.history.settle_native_event();
         if focusing_press {
@@ -536,6 +538,7 @@ fn select_around_point_by_tag(
         input.caret_upstream = false;
         input.goal_x = None;
         input.dragging = false;
+        input.settle_composition();
         input.history.break_group();
         input.history.settle_native_event();
         build_selection_effect(this)
@@ -548,10 +551,12 @@ pub(crate) fn select_all_node(this: &mut RNNode, window: &mut Window, cx: &mut A
         return false;
     }
     let len = this.input().text.len();
-    this.input_mut().selection = 0..len;
-    this.input_mut().selection_anchor = None;
-    this.input_mut().history.break_group();
-    this.input_mut().history.settle_native_event();
+    let input = this.input_mut();
+    input.selection = 0..len;
+    input.selection_anchor = None;
+    input.settle_composition();
+    input.history.break_group();
+    input.history.settle_native_event();
     let effect = build_selection_effect(this);
     let tag = this.tag;
     if let Some(store) = store_from(cx) {
@@ -582,10 +587,12 @@ pub(crate) fn select_all_by_tag(
             return;
         }
         let len = this.input().text.len();
-        this.input_mut().selection = 0..len;
-        this.input_mut().selection_anchor = None;
-        this.input_mut().history.break_group();
-        this.input_mut().history.settle_native_event();
+        let input = this.input_mut();
+        input.selection = 0..len;
+        input.selection_anchor = None;
+        input.settle_composition();
+        input.history.break_group();
+        input.history.settle_native_event();
         build_selection_effect(this)
     };
     finish_input_effect(tree, tag, effect, window, cx);
@@ -633,13 +640,13 @@ pub(crate) fn cut_selection_by_tag(
         let Some(this) = tree_mut.nodes.get_mut(&tag) else {
             return false;
         };
+        this.input_mut().settle_composition();
         let range = selected_range(this);
         let before = Snapshot::new(this.input().text.clone(), range.clone());
         let input = this.input_mut();
         input.text.replace_range(range.clone(), "");
         input.selection = range.start..range.start;
         input.selection_anchor = None;
-        input.marked = None;
         if !input.secure_text {
             input.history.record_standalone(before);
         }
@@ -709,6 +716,7 @@ fn insert_pasted_text(
             return false;
         }
         let max_length = this.input().max_length;
+        this.input_mut().settle_composition();
         let before = Snapshot::new(this.input().text.clone(), selected_range(this));
         let input = this.input_mut();
         replace_plain_text(
@@ -1073,12 +1081,6 @@ pub(crate) fn settle_native_event_by_tag(tree: &Rc<RefCell<NodeTree>>, tag: i32)
     }
 }
 
-#[derive(Clone, Copy)]
-enum HistoryDirection {
-    Undo,
-    Redo,
-}
-
 pub(crate) fn undo_by_tag(
     tree: &Rc<RefCell<NodeTree>>,
     tag: i32,
@@ -1115,18 +1117,29 @@ fn apply_history_step_by_tag(
         let current = Snapshot::new(this.input().text.clone(), selected_range(this));
         let restored = match direction {
             HistoryDirection::Undo => this.input_mut().history.undo(current),
-            HistoryDirection::Redo => this.input_mut().history.redo(current),
+            HistoryDirection::Redo => this
+                .input_mut()
+                .history
+                .redo(current)
+                .map(|(snapshot, pushed)| (snapshot, Some(pushed))),
         };
-        let Some(snapshot) = restored else {
+        let Some((snapshot, pushed_to_opposite)) = restored else {
             return false;
         };
         let selection = clamp_selection(&snapshot.text, snapshot.selection);
         let input = this.input_mut();
         input.text = snapshot.text;
-        input.marked = None;
+        input.clear_marked_without_commit();
         input.place_selection(selection);
         this.sync_input_paragraph();
-        build_change_effect(this)
+        let effect = build_change_effect(this);
+        if let Some(pushed) = pushed_to_opposite {
+            let event_count = this.input().event_count;
+            this.input_mut()
+                .history
+                .mark_history_step(event_count, direction, pushed);
+        }
+        effect
     };
     finish_input_effect(tree, tag, effect, window, cx);
     true
@@ -1146,6 +1159,7 @@ pub(crate) fn clear_text_input_by_tag(
         if this.component != "TextInput" {
             return;
         }
+        this.input_mut().settle_composition();
         let before = Snapshot::new(this.input().text.clone(), selected_range(this));
         let cleared = {
             let input = this.input_mut();
@@ -1188,12 +1202,7 @@ pub(crate) fn ime_marked_text_range(node: &RNNode) -> Option<Range<usize>> {
 }
 
 pub(crate) fn ime_unmark_text(node: &mut RNNode) {
-    let input = node.input_mut();
-    input.marked = None;
-    if !input.secure_text {
-        let after = input.text.clone();
-        input.history.commit_composition(&after);
-    }
+    node.input_mut().settle_composition();
 }
 
 pub(crate) fn ime_replace_text_in_range(
@@ -1231,13 +1240,12 @@ pub(crate) fn ime_replace_text_in_range(
     input.text.replace_range(range.clone(), &inserted);
     let cursor = range.start + inserted.len();
     input.selection = cursor..cursor;
-    input.marked = None;
 
-    if !input.secure_text {
-        if was_marked {
-            let after = input.text.clone();
-            input.history.commit_composition(&after);
-        } else if input.text != before.text {
+    if was_marked {
+        input.settle_composition();
+    } else {
+        input.clear_marked_without_commit();
+        if !input.secure_text && input.text != before.text {
             let is_typing = !had_selection
                 && range.is_empty()
                 && !inserted.is_empty()
@@ -1280,9 +1288,8 @@ pub(crate) fn ime_replace_and_mark_text_in_range(
         new_selected_range_utf16,
         max_length,
     );
-    if input.marked.is_none() && !input.secure_text {
-        let after = input.text.clone();
-        input.history.commit_composition(&after);
+    if input.marked.is_none() {
+        input.settle_composition();
     }
     node.sync_input_paragraph();
     build_change_effect(node)
@@ -1363,6 +1370,7 @@ pub(crate) fn ime_set_selected_text_range(
     input.selection_anchor = None;
     input.caret_upstream = false;
     input.goal_x = None;
+    input.settle_composition();
     input.history.break_group();
     input.history.settle_native_event();
     keep_caret_visible(node);
@@ -1563,6 +1571,29 @@ pub(crate) struct TextInputState {
 }
 
 impl TextInputState {
+    /// Finishes any active IME composition so `marked` and
+    /// `history.pending_composition` always transition together.
+    pub(crate) fn settle_composition(&mut self) {
+        self.marked = None;
+        if !self.secure_text {
+            let after = self.text.clone();
+            self.history.commit_composition(&after);
+        } else {
+            self.history.discard_composition();
+        }
+    }
+
+    fn clear_marked_without_commit(&mut self) {
+        self.marked = None;
+        self.history.discard_composition();
+    }
+
+    pub(crate) fn on_blur(&mut self) {
+        self.settle_composition();
+        self.history.break_group();
+        self.history.settle_native_event();
+    }
+
     /// Replaces the whole text on JavaScript's behalf. The caret keeps its
     /// distance from the end, so one at the end stays there.
     fn replace_text(&mut self, text: &str) {
@@ -1576,7 +1607,7 @@ impl TextInputState {
             utf16_at_byte(text, text.len()).saturating_sub(from_end),
         );
         self.text = text.to_owned();
-        self.marked = None;
+        self.clear_marked_without_commit();
         self.place_selection(caret..caret);
     }
 
@@ -1771,6 +1802,7 @@ pub(crate) fn apply_update(this: &mut RNNode, op: &rn_gpui_sys::ffi::MountOp) {
                     .history
                     .fold_controlled_transform(&new_text, new_selection);
             } else {
+                this.input_mut().settle_composition();
                 let before = Snapshot::new(this.input().text.clone(), selected_range(this));
                 let input = this.input_mut();
                 input.replace_text(&next.text);
@@ -1839,6 +1871,7 @@ pub(crate) fn set_text_and_selection_by_tag(
                     .history
                     .fold_controlled_transform(&new_text, new_selection);
             } else {
+                input.settle_composition();
                 let before = Snapshot::new(input.text.clone(), current_selection);
                 input.replace_text(value);
                 if !input.secure_text {

@@ -124,25 +124,21 @@ pub(crate) fn claimed_press(cx: &App) -> bool {
         .is_some_and(|claimed| claimed.0)
 }
 
-/// Gives an Edit command to the focused interactive node, returning whether it
-/// took it. Must not be called from inside a window update.
-pub(crate) fn edit_focused(
+/// Gives an Edit command to the focused interactive node in `window`, returning
+/// whether it took it.
+pub(crate) fn edit_focused_in_window(
     command: EditCommand,
-    window: gpui::AnyWindowHandle,
+    window: &mut Window,
     cx: &mut App,
 ) -> bool {
-    window
-        .update(cx, |_root, window, cx| {
-            let Some((tag, component)) = focused(window, cx) else {
-                return false;
-            };
-            let handled = component.on_edit_command(command, window, cx);
-            if handled {
-                repaint(tag, cx);
-            }
-            handled
-        })
-        .unwrap_or(false)
+    let Some((tag, component)) = focused(window, cx) else {
+        return false;
+    };
+    let handled = component.on_edit_command(command, window, cx);
+    if handled {
+        repaint(tag, cx);
+    }
+    handled
 }
 
 /// Builds and paints a node again after its component handled input.
