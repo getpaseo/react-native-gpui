@@ -3,7 +3,6 @@ use crate::frame::FrameHook;
 use crate::host::Host;
 use crate::node_tree::{notify_tag, DirtyBoundaries, FocusRegistry, NodeTree};
 use crate::node_view::{inherit, InheritInput, Inherited, RNNode};
-use gpui::deferred;
 use gpui::{
     div, point, prelude::*, px, AnyWindowHandle, App, Context, Entity, Global, IntoElement,
     MouseButton, NavigationDirection, Pixels, Point, Subscription, WeakEntity, Window,
@@ -2123,10 +2122,6 @@ impl OverlayHost {
         self.overlays.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.overlays.is_empty() && self.portals.is_empty()
-    }
-
     pub fn insert(&mut self, surface_id: i32, overlay: Entity<SurfaceRootView>) {
         if !self.overlays.iter().any(|(id, _)| *id == surface_id) {
             self.overlays.push((surface_id, overlay));
@@ -2165,11 +2160,13 @@ impl Render for OverlayHost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let host = div().absolute().top_0().left_0();
         if self.overlays.is_empty() && self.portals.is_empty() {
-            host
+            host.into_any_element()
         } else {
-            host.size_full()
+            let content = host
+                .size_full()
                 .children(self.portals.iter().map(|(_, portal)| portal.clone()))
-                .children(self.overlays.iter().map(|(_, overlay)| overlay.clone()))
+                .children(self.overlays.iter().map(|(_, overlay)| overlay.clone()));
+            crate::boundary_view::DeferredTransformed::new(content, 100, false).into_any_element()
         }
     }
 }
@@ -2464,7 +2461,6 @@ impl Render for SurfaceRootView {
                 .children(child_elements)
                 .into_any_element();
         }
-        let has_fabric_native_view = self.has_native_surface();
         let mut root = div()
             .size_full()
             .relative()
@@ -2543,28 +2539,7 @@ impl Render for SurfaceRootView {
             root = root.child(native_view_probe.clone());
         }
         if let Some(overlay_host) = &self.overlay_host {
-            let has_native_composition = has_fabric_native_view || {
-                #[cfg(all(target_os = "macos", feature = "visual-capture"))]
-                {
-                    self.native_view_probe.is_some()
-                }
-                #[cfg(not(all(target_os = "macos", feature = "visual-capture")))]
-                {
-                    false
-                }
-            };
-            if has_native_composition {
-                root = root.child(deferred(overlay_host.clone()).priority(100));
-            } else if !overlay_host.read(cx).is_empty() {
-                root = root.child(crate::boundary_view::DeferredTransformed::new(
-                    overlay_host.clone(),
-                    100,
-                    None,
-                    false,
-                ));
-            } else {
-                root = root.child(overlay_host.clone());
-            }
+            root = root.child(overlay_host.clone());
         }
         if let Some(monitor) = self.perf_monitor.clone() {
             root = root.child(monitor);
@@ -4895,9 +4870,6 @@ mod test_app_context_tests {
             );
         })
         .unwrap();
-        cx.read_entity(&store, |store, _| {
-            let _ = store;
-        });
         let tree = cx.read_entity(&store, |store, _| store.tree.clone());
         cx.update(|app| crate::node_tree::notify_tag(&tree, 3, app));
         let img_default = cx
@@ -5053,6 +5025,795 @@ mod test_app_context_tests {
         assert!(
             !focus_ring_shown(cx, &store, window, 1),
             "outlineStyle: none in focusVisibleStyle must suppress the default focus ring"
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    fn coherent_focus_portal_opened_after_mount_covers_background_ring_and_portal_ring_paints_above(
+        cx: &mut TestAppContext,
+    ) {
+        crate::builtins::modal::register();
+        cx.enable_rendering(gpui_platform::cpu_test_rendering());
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        cx.update_window(window, |_, window, _| {
+            window.resize(gpui::size(px(220.0), px(160.0)));
+        })
+        .unwrap();
+
+        let mut bg = create(1, "View");
+        bg.frame = rn_gpui_sys::ffi::RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 220.0,
+            h: 160.0,
+        };
+        bg.view.background_color = 0xffffffff;
+
+        let mut bg_btn = focusable_button(create(2, "View"));
+        bg_btn.frame = rn_gpui_sys::ffi::RectF {
+            x: 20.0,
+            y: 20.0,
+            w: 80.0,
+            h: 40.0,
+        };
+        bg_btn.view.background_color = 0xffdddddd;
+
+        let mut other_btn = focusable_button(create(3, "View"));
+        other_btn.frame = rn_gpui_sys::ffi::RectF {
+            x: 120.0,
+            y: 20.0,
+            w: 60.0,
+            h: 40.0,
+        };
+        other_btn.view.background_color = 0xffdddddd;
+
+        // Initial mount with empty OverlayHost (no portal yet).
+        apply(
+            cx,
+            &store,
+            vec![
+                bg,
+                insert(1, -1),
+                bg_btn,
+                insert(2, 1),
+                other_btn,
+                insert_at(3, 1, 1),
+            ],
+        );
+        draw(cx, window);
+
+        // Focus background button 2 via keyboard so its deferred ring (priority 50) paints.
+        focus_node(cx, &store, window, 3);
+        press_key(cx, window, "shift-tab");
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(2));
+
+        let img_before = cx
+            .update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            })
+            .unwrap()
+            .expect("render_to_image");
+        let scale = img_before.width() as f32 / 220.0;
+        let is_blue = |img: &image::RgbaImage, x: f32, y: f32| {
+            let p = img.get_pixel((x * scale).round() as u32, (y * scale).round() as u32);
+            p[0] < 140 && p[1] > 140 && p[2] > 220
+        };
+        assert!(
+            is_blue(&img_before, 60.0, 19.0),
+            "background button focus ring must be visible before portal opens"
+        );
+
+        // Open a visible portal AFTER initial mount covering the whole window with dark backdrop
+        // (priority 100) and containing a focusable portal button (ring priority 101).
+        let mut portal = create(10, "ModalHostView");
+        portal.frame = rn_gpui_sys::ffi::RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 220.0,
+            h: 160.0,
+        };
+        portal.view.background_color = 0xff222222;
+        portal.extension_props_json = r#"{"visible":true}"#.into();
+
+        let mut portal_btn = focusable_button(create(11, "View"));
+        portal_btn.frame = rn_gpui_sys::ffi::RectF {
+            x: 60.0,
+            y: 80.0,
+            w: 80.0,
+            h: 40.0,
+        };
+        portal_btn.view.background_color = 0xffcccccc;
+
+        apply(
+            cx,
+            &store,
+            vec![portal, insert_at(10, 1, 2), portal_btn, insert(11, 10)],
+        );
+        draw(cx, window);
+
+        // Background button 2 is still focused, but the newly opened portal (priority 100)
+        // must cover its priority-50 deferred focus ring.
+        let img_covered = cx
+            .update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            })
+            .unwrap()
+            .expect("render_to_image");
+        assert!(
+            !is_blue(&img_covered, 60.0, 19.0),
+            "portal opened after initial mount must cover background deferred focus ring"
+        );
+
+        // Now keyboard-focus button 11 inside the portal: its priority-101 ring must paint ABOVE the portal.
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        if focused_tag(cx, &store, window) != Some(11) {
+            press_key(cx, window, "tab");
+            draw(cx, window);
+        }
+        assert_eq!(focused_tag(cx, &store, window), Some(11));
+        let img_portal_ring = cx
+            .update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            })
+            .unwrap()
+            .expect("render_to_image");
+        assert!(
+            is_blue(&img_portal_ring, 100.0, 79.0),
+            "focused control inside portal (priority 101) must paint its focus ring above the portal backdrop"
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    fn coherent_focus_nested_scrollview_live_clip_mask_updates_when_outer_scrolls(
+        cx: &mut TestAppContext,
+    ) {
+        crate::builtins::scrollview::register();
+        cx.enable_rendering(gpui_platform::cpu_test_rendering());
+        // Open directly at 220x200 on surface_id 3 (no Linux main-window menu bar inset).
+        let overlay_host = cx.new(|_| OverlayHost::new());
+        let win_handle = cx.open_window(gpui::size(px(220.0), px(200.0)), {
+            let overlay_host = overlay_host.clone();
+            move |_, _| SurfaceRootView::new(3).with_overlay_host(overlay_host)
+        });
+        let root = win_handle.root(cx).unwrap();
+        let window: gpui::AnyWindowHandle = win_handle.into();
+        let host = Host::test_stub();
+        let frame_hook = FrameHook::new(host.clone());
+        let store = cx.new(|cx| {
+            ViewStore::new(
+                host,
+                window,
+                frame_hook,
+                overlay_host,
+                LayoutEventOwner::ShadowTree,
+                cx,
+            )
+        });
+        cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
+        store.update(cx, |store, _| store.register_root(3, root));
+        activate(cx, window);
+
+        let mut bg = create(1, "View");
+        bg.frame = rn_gpui_sys::ffi::RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 220.0,
+            h: 200.0,
+        };
+        bg.view.background_color = 0xffffffff;
+
+        // Outer ScrollView viewport: y = 30..150 (height 120), content height 300.
+        let mut outer = create(10, "ScrollView");
+        outer.frame = rn_gpui_sys::ffi::RectF {
+            x: 10.0,
+            y: 30.0,
+            w: 180.0,
+            h: 120.0,
+        };
+        outer.view.overflow_hidden = true;
+        outer.extension_props_json =
+            r#"{"contentWidth":180,"contentHeight":300,"enabled":true,"indicator":false}"#.into();
+
+        // Inner cached ScrollView at y = 50 inside Outer -> initial window y = 80..180.
+        let mut inner = create(20, "ScrollView");
+        inner.frame = rn_gpui_sys::ffi::RectF {
+            x: 10.0,
+            y: 50.0,
+            w: 160.0,
+            h: 100.0,
+        };
+        inner.view.overflow_hidden = true;
+        inner.extension_props_json =
+            r#"{"contentWidth":160,"contentHeight":200,"enabled":true,"indicator":false}"#.into();
+
+        // Button at y = 10 inside Inner -> initial window y = 90..120 (x = 30..110).
+        let mut btn = focusable_button(create(30, "View"));
+        btn.frame = rn_gpui_sys::ffi::RectF {
+            x: 10.0,
+            y: 10.0,
+            w: 80.0,
+            h: 30.0,
+        };
+        btn.view.background_color = 0xffdddddd;
+
+        let mut other = focusable_button(create(40, "View"));
+        other.frame = rn_gpui_sys::ffi::RectF {
+            x: 10.0,
+            y: 165.0,
+            w: 60.0,
+            h: 24.0,
+        };
+        other.view.background_color = 0xffdddddd;
+
+        store.update(cx, |store, cx| {
+            store.apply_batch(
+                MountBatch {
+                    surface_id: 3,
+                    ops: vec![
+                        bg,
+                        insert(1, -1),
+                        outer,
+                        insert(10, 1),
+                        inner,
+                        insert(20, 10),
+                        btn,
+                        insert(30, 20),
+                        other,
+                        insert_at(40, 1, 1),
+                    ],
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        draw(cx, window);
+
+        // Focus button 30 inside inner cached ScrollView via Shift+Tab.
+        focus_node(cx, &store, window, 40);
+        press_key(cx, window, "shift-tab");
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(30));
+
+        let render_img = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            })
+            .unwrap()
+            .expect("render_to_image")
+        };
+        let img0 = render_img(cx);
+        let scale = img0.width() as f32 / 220.0;
+        let is_blue = |img: &image::RgbaImage, x: f32, y: f32| {
+            let p = img.get_pixel((x * scale).round() as u32, (y * scale).round() as u32);
+            p[0] < 140 && p[1] > 140 && p[2] > 220
+        };
+        assert!(
+            is_blue(&img0, 70.0, 89.0) && is_blue(&img0, 70.0, 121.0),
+            "ring must paint at initial window y=89 and y=121 before outer scroll"
+        );
+
+        let (tree, host) = cx.read_entity(&store, |s, _| (s.tree.clone(), s.host.clone()));
+        // Scroll Outer to y = 50: Inner moves to window y = 30..130, Button to y = 40..70
+        // (completely above the old baked Inner top y = 80!).
+        cx.update(|app| {
+            crate::node_view::set_scroll_offset_by_tag(
+                &tree,
+                10,
+                gpui::point(0.0, 50.0),
+                &host,
+                app,
+            );
+        });
+        let img1 = render_img(cx);
+        assert!(
+            is_blue(&img1, 70.0, 39.0) && is_blue(&img1, 70.0, 71.0),
+            "ring must follow scrolled button and use live scroll clip (not stale baked y=80 clip)"
+        );
+
+        // Scroll Outer to y = 60: Button moves to window y = 30..60, so top outset ring at y = 29
+        // is above Outer's viewport top (y = 30) and must clip, while bottom ring at y = 61 stays visible.
+        cx.update(|app| {
+            crate::node_view::set_scroll_offset_by_tag(
+                &tree,
+                10,
+                gpui::point(0.0, 60.0),
+                &host,
+                app,
+            );
+        });
+        let img2 = render_img(cx);
+        assert!(
+            !is_blue(&img2, 70.0, 29.0),
+            "top ring edge at y=29 must stay clipped by outer ScrollView top edge y=30"
+        );
+        assert!(
+            is_blue(&img2, 70.0, 61.0),
+            "bottom ring edge at y=61 must remain visible inside moved viewport"
+        );
+    }
+
+    #[gpui::test]
+    fn coherent_focus_with_visibility_noop_and_pending_override_resync(cx: &mut TestAppContext) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        apply(
+            cx,
+            &store,
+            vec![
+                focusable_button(create(1, "View")),
+                insert(1, -1),
+                focusable_button(create(2, "View")),
+                insert_at(2, -1, 1),
+            ],
+        );
+        draw(cx, window);
+
+        // 1) Guard: focus_with_visibility on an already-focused handle must be a no-op
+        // and never leave a stale pending_override behind.
+        focus_node(cx, &store, window, 1);
+        let h1 = cx.read_entity(&store, |store, _| {
+            let tree = store.tree.borrow();
+            tree.nodes[&1].focus_handle.clone().unwrap()
+        });
+        cx.update_window(window, |_, window, app| {
+            crate::focus_modality::focus_with_visibility(window, &h1, true, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        assert!(!focus_ring_shown(cx, &store, window, 1));
+        // Now focus node 2 without keyboard nav -> must stay focus_visible == false.
+        focus_node(cx, &store, window, 2);
+        assert!(!focus_ring_shown(cx, &store, window, 2));
+
+        // 2) pending_override survives an intervening clear_keyboard_navigation before draw(),
+        // and restoring visible == true re-syncs keyboard_navigation = true.
+        cx.update_window(window, |_, window, app| {
+            crate::focus_modality::focus_with_visibility(window, &h1, true, app);
+            crate::focus_modality::clear_keyboard_navigation(window, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+        assert!(
+            focus_ring_shown(cx, &store, window, 1),
+            "pending_override(true) must survive clear_keyboard_navigation before draw()"
+        );
+        let kb_after_restore = cx
+            .update_window(window, |_, window, app| {
+                crate::focus_modality::is_keyboard_navigation(window, app)
+            })
+            .unwrap();
+        assert!(
+            kb_after_restore,
+            "restoring focus_visible == true must re-sync keyboard_navigation = true"
+        );
+
+        // 3) Tab -> Enter (open modal) -> Escape (close modal) -> Enter (re-open modal) stays coherent.
+        let open_modal = |cx: &mut TestAppContext, modal_tag: i32, btn_tag: i32| {
+            let mut modal = create(modal_tag, "View");
+            modal.view.accessibility_modal = true;
+            apply(
+                cx,
+                &store,
+                vec![
+                    modal,
+                    insert_at(modal_tag, -1, 2),
+                    focusable_button(create(btn_tag, "View")),
+                    insert(btn_tag, modal_tag),
+                ],
+            );
+            draw(cx, window);
+            cx.update_window(window, |_, window, app| {
+                crate::accessibility::sync_modal_focus(window, app);
+            })
+            .unwrap();
+            draw(cx, window);
+        };
+        let close_modal = |cx: &mut TestAppContext, modal_tag: i32, btn_tag: i32| {
+            press_key(cx, window, "escape");
+            apply(
+                cx,
+                &store,
+                vec![remove(modal_tag, -1), delete(btn_tag), delete(modal_tag)],
+            );
+            draw(cx, window);
+            cx.update_window(window, |_, window, app| {
+                crate::accessibility::sync_modal_focus(window, app);
+            })
+            .unwrap();
+            draw(cx, window);
+        };
+
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(2));
+        assert!(focus_ring_shown(cx, &store, window, 2));
+
+        press_key(cx, window, "enter");
+        open_modal(cx, 10, 11);
+        assert_eq!(focused_tag(cx, &store, window), Some(11));
+        assert!(focus_ring_shown(cx, &store, window, 11));
+
+        close_modal(cx, 10, 11);
+        assert_eq!(focused_tag(cx, &store, window), Some(2));
+        assert!(focus_ring_shown(cx, &store, window, 2));
+
+        // Pressing Enter again to re-open a modal must STILL show the focus ring in the modal!
+        press_key(cx, window, "enter");
+        open_modal(cx, 20, 21);
+        assert_eq!(focused_tag(cx, &store, window), Some(21));
+        assert!(
+            focus_ring_shown(cx, &store, window, 21),
+            "Tab -> Enter -> Escape -> Enter must keep keyboard navigation coherent on modal re-open"
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    fn coherent_focus_multi_window_set_focus_ring_color_updates_target_window(
+        cx: &mut TestAppContext,
+    ) {
+        crate::builtins::scrollview::register();
+        cx.enable_rendering(gpui_platform::cpu_test_rendering());
+        let overlay1 = cx.new(|_| OverlayHost::new());
+        let win1_handle = cx.open_window(gpui::size(px(200.0), px(120.0)), {
+            let overlay1 = overlay1.clone();
+            move |_, _| SurfaceRootView::new(3).with_overlay_host(overlay1)
+        });
+        let root1 = win1_handle.root(cx).unwrap();
+        let win1: gpui::AnyWindowHandle = win1_handle.into();
+        let host = Host::test_stub();
+        let frame_hook = FrameHook::new(host.clone());
+        let store = cx.new(|cx| {
+            ViewStore::new(
+                host,
+                win1,
+                frame_hook,
+                overlay1,
+                LayoutEventOwner::ShadowTree,
+                cx,
+            )
+        });
+        cx.update(|cx| cx.set_global(StoreGlobal(store.clone())));
+        store.update(cx, |store, _| store.register_root(3, root1));
+
+        let overlay2 = cx.new(|_| OverlayHost::new());
+        let win2_handle = cx.open_window(gpui::size(px(200.0), px(120.0)), {
+            let overlay2 = overlay2.clone();
+            move |_, _| SurfaceRootView::new(5).with_overlay_host(overlay2)
+        });
+        let root2 = win2_handle.root(cx).unwrap();
+        let win2: gpui::AnyWindowHandle = win2_handle.into();
+        store.update(cx, |store, _| store.register_root(5, root2));
+        cx.update(|app| {
+            let mut windows = crate::desktop::windows::DesktopWindows::new();
+            windows.adopt(
+                1,
+                win1,
+                3,
+                "Win1".into(),
+                serde_json::json!({}),
+                crate::desktop::windows::WindowRole::Main,
+            );
+            windows.adopt(
+                2,
+                win2,
+                5,
+                "Win2".into(),
+                serde_json::json!({}),
+                crate::desktop::windows::WindowRole::Secondary,
+            );
+            app.set_global(crate::desktop::windows::DesktopWindowsGlobal(windows));
+        });
+
+        // Mount a button inside a cached ScrollView boundary on Window 1 (surface 3).
+        let mut bg1 = create(1, "View");
+        bg1.frame = rn_gpui_sys::ffi::RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 120.0,
+        };
+        bg1.view.background_color = 0xffffffff;
+        let mut scroll1 = create(2, "ScrollView");
+        scroll1.frame = rn_gpui_sys::ffi::RectF {
+            x: 10.0,
+            y: 10.0,
+            w: 180.0,
+            h: 100.0,
+        };
+        scroll1.view.overflow_hidden = true;
+        scroll1.extension_props_json =
+            r#"{"contentWidth":180,"contentHeight":200,"enabled":true,"indicator":false}"#.into();
+        let mut btn1 = focusable_button(create(3, "View"));
+        btn1.frame = rn_gpui_sys::ffi::RectF {
+            x: 20.0,
+            y: 20.0,
+            w: 80.0,
+            h: 36.0,
+        };
+        btn1.view.background_color = 0xffdddddd;
+        let mut other1 = focusable_button(create(4, "View"));
+        other1.frame = rn_gpui_sys::ffi::RectF {
+            x: 20.0,
+            y: 65.0,
+            w: 80.0,
+            h: 24.0,
+        };
+        cx.update_entity(&store, |store, cx| {
+            store.apply_batch(
+                MountBatch {
+                    surface_id: 3,
+                    ops: vec![
+                        bg1,
+                        insert(1, -1),
+                        scroll1,
+                        insert(2, 1),
+                        btn1,
+                        insert(3, 2),
+                        other1,
+                        insert_at(4, 2, 1),
+                    ],
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+
+        // Mount a button on Window 2 (surface 5).
+        let mut btn2 = focusable_button(create(20, "View"));
+        btn2.frame = rn_gpui_sys::ffi::RectF {
+            x: 10.0,
+            y: 10.0,
+            w: 80.0,
+            h: 36.0,
+        };
+        cx.update_entity(&store, |store, cx| {
+            store.apply_batch(
+                MountBatch {
+                    surface_id: 5,
+                    ops: vec![btn2, insert(20, -1)],
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+
+        // Keyboard-focus btn1 on Window 1 and draw so its cached ScrollView boundary paints default blue.
+        activate(cx, win1);
+        draw(cx, win1);
+        focus_node(cx, &store, win1, 4);
+        press_key(cx, win1, "shift-tab");
+        draw(cx, win1);
+        assert_eq!(focused_tag(cx, &store, win1), Some(3));
+
+        // 1) Activate Window 2 and focus btn2 so global tree.focused_tag switches to 20.
+        activate(cx, win2);
+        draw(cx, win2);
+        focus_node(cx, &store, win2, 20);
+        assert_eq!(
+            cx.read_entity(&store, |s, _| s.tree.borrow().focused_tag.get()),
+            Some(20)
+        );
+        let scroll1_renders_before =
+            cx.read_entity(&store, |s, _| s.tree.borrow().nodes[&2].render_count);
+
+        // Update Window 1's focus ring color while Window 2 owns global focused_tag:
+        // must resolve Window 1's focused handle (tag 3) and notify Window 1's cached ScrollView boundary.
+        cx.update(|app| {
+            crate::desktop::windows::set_focus_ring_color(app, 1, Some(0xff20744a))
+                .expect("set_focus_ring_color on window 1");
+        });
+        draw(cx, win1);
+        let scroll1_renders_after =
+            cx.read_entity(&store, |s, _| s.tree.borrow().nodes[&2].render_count);
+        assert!(
+            scroll1_renders_after > scroll1_renders_before,
+            "set_focus_ring_color on Window 1 must notify Window 1's focused ScrollView boundary even when Window 2 owns global focused_tag"
+        );
+
+        // 2) Reactivate Window 1 -> btn1 repaints with the new green ring color #20744a,
+        // and changing color again while global focused_tag is overwritten repaints pixels immediately.
+        activate(cx, win1);
+        draw(cx, win1);
+        let img = cx
+            .update_window(win1, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            })
+            .unwrap()
+            .expect("render_to_image");
+        let scale = img.width() as f32 / 200.0;
+        let p = img.get_pixel((70.0 * scale).round() as u32, (29.0 * scale).round() as u32);
+        assert!(
+            (p[0] as i32 - 0x20).abs() <= 10
+                && (p[1] as i32 - 0x74).abs() <= 10
+                && (p[2] as i32 - 0x4a).abs() <= 10,
+            "Window 1's cached ScrollView button must paint green ring color #20744a (got {:?})",
+            p
+        );
+
+        // Overwrite global focused_tag to Window 2's tag while Window 1 is active and cached:
+        // resetting Window 1's ring color back to default blue must still repaint Window 1's pixels!
+        cx.read_entity(&store, |s, _| s.tree.borrow().focused_tag.set(Some(20)));
+        cx.update(|app| {
+            crate::desktop::windows::set_focus_ring_color(app, 1, None)
+                .expect("reset focus_ring_color on window 1");
+        });
+        let img2 = cx
+            .update_window(win1, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            })
+            .unwrap()
+            .expect("render_to_image");
+        let p2 = img2.get_pixel((70.0 * scale).round() as u32, (29.0 * scale).round() as u32);
+        assert!(
+            p2[0] < 140 && p2[1] > 140 && p2[2] > 220,
+            "Window 1's cached ScrollView button must immediately repaint default blue even when global focused_tag points to Window 2 (got {:?})",
+            p2
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    fn coherent_focus_outline_style_none_skips_explicit_outline_and_focus_visible_overrides_none(
+        cx: &mut TestAppContext,
+    ) {
+        cx.enable_rendering(gpui_platform::cpu_test_rendering());
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        cx.update_window(window, |_, window, _| {
+            window.resize(gpui::size(px(200.0), px(120.0)));
+        })
+        .unwrap();
+
+        let mut bg = create(1, "View");
+        bg.frame = rn_gpui_sys::ffi::RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 120.0,
+        };
+        bg.view.background_color = 0xffffffff;
+
+        // Button 2 has an explicit red base outline, suppressed via focusStyle: outlineStyle='none'.
+        let mut hide_outline = focusable_button(create(2, "View"));
+        hide_outline.frame = rn_gpui_sys::ffi::RectF {
+            x: 20.0,
+            y: 20.0,
+            w: 60.0,
+            h: 40.0,
+        };
+        hide_outline.view.background_color = 0xffdddddd;
+        hide_outline.view.outline_color = 0xffff0000;
+        hide_outline.view.outline_width = 4.0;
+        hide_outline.view.outline_set = true;
+        hide_outline.view.focus_style = r#"{"outlineStyle":"none"}"#.into();
+
+        // Button 3 suppresses default ring in focusStyle but restores solid in focusVisibleStyle.
+        let mut override_none = focusable_button(create(3, "View"));
+        override_none.frame = rn_gpui_sys::ffi::RectF {
+            x: 100.0,
+            y: 20.0,
+            w: 60.0,
+            h: 40.0,
+        };
+        override_none.view.background_color = 0xffdddddd;
+        override_none.view.focus_style = r#"{"outlineStyle":"none"}"#.into();
+        override_none.view.focus_visible_style = r#"{"outlineStyle":"solid"}"#.into();
+
+        apply(
+            cx,
+            &store,
+            vec![
+                bg,
+                insert(1, -1),
+                hide_outline,
+                insert(2, 1),
+                override_none,
+                insert_at(3, 1, 1),
+            ],
+        );
+        draw(cx, window);
+
+        // Focus button 2: focusStyle { outlineStyle: 'none' } must skip painting the red base outline.
+        focus_node(cx, &store, window, 2);
+        let img = cx
+            .update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            })
+            .unwrap()
+            .expect("render_to_image");
+        let scale = img.width() as f32 / 200.0;
+        let p = img.get_pixel((50.0 * scale).round() as u32, (18.0 * scale).round() as u32);
+        assert!(
+            p[0] > 230 && p[1] > 230 && p[2] > 230,
+            "focusStyle outlineStyle: 'none' must skip painting base red outline (got {:?})",
+            p
+        );
+
+        // Tab to button 3: focusVisibleStyle { outlineStyle: 'solid' } overrides focusStyle { outlineStyle: 'none' },
+        // so the default focus ring renders cleanly.
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(3));
+        assert!(
+            focus_ring_shown(cx, &store, window, 3),
+            "focusVisibleStyle outlineStyle: 'solid' must override focusStyle outlineStyle: 'none'"
+        );
+    }
+
+    #[gpui::test]
+    fn coherent_focus_interactive_component_claiming_tab_clears_keyboard_navigation(
+        cx: &mut TestAppContext,
+    ) {
+        struct TabClaimingInteractive;
+        impl crate::extensions::InteractiveComponent for TabClaimingInteractive {
+            fn claims_keystroke(&self, keystroke: &gpui::Keystroke, _cx: &gpui::App) -> bool {
+                keystroke.key == "tab"
+            }
+        }
+
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        apply(
+            cx,
+            &store,
+            vec![
+                focusable_button(create(1, "View")),
+                insert(1, -1),
+                focusable(create(2, "View")),
+                insert_at(2, -1, 1),
+                focusable_button(create(3, "View")),
+                insert_at(3, -1, 2),
+            ],
+        );
+        cx.read_entity(&store, |store, _| {
+            let mut tree = store.tree.borrow_mut();
+            tree.nodes
+                .get_mut(&2)
+                .unwrap()
+                .set_interactive(std::rc::Rc::new(TabClaimingInteractive));
+        });
+        draw(cx, window);
+        focus_node(cx, &store, window, 1);
+
+        // Tab onto the interactive component -> keyboard_navigation becomes true.
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(2));
+        assert!(cx
+            .update_window(window, |_, window, app| {
+                crate::focus_modality::is_keyboard_navigation(window, app)
+            })
+            .unwrap());
+
+        // Press Tab again: InteractiveComponent claims Tab (e.g. terminal autocomplete),
+        // keeping focus on node 2 and clearing keyboard_navigation.
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(2));
+        assert!(
+            !cx.update_window(window, |_, window, app| {
+                crate::focus_modality::is_keyboard_navigation(window, app)
+            })
+            .unwrap(),
+            "InteractiveComponent claiming Tab must clear keyboard_navigation"
         );
     }
 

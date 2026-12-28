@@ -942,6 +942,7 @@ pub(crate) fn set_scroll_offset_by_tag(
     };
     let (content, event, viewport, generation, position, sync_generation, pending) = info;
     notify_tag(tree, tag, cx);
+    notify_focused_ring_descendant_on_scroll(tree, tag, cx);
     if let Some(event_name) = &event {
         host.dispatch_event(
             tag,
@@ -4070,9 +4071,64 @@ fn send_once_a_frame(emit: &Rc<ScrollEmit>, send: Rc<dyn Fn()>, window: &mut Win
         .detach();
 }
 
+/// Invalidates a focused descendant's boundary when an ancestor `ScrollView`
+/// scrolls while a keyboard focus ring is visible, so a cached inner boundary
+/// re-prepaints with the moved offset and live scroll clip mask.
+fn notify_focused_ring_descendant_on_scroll(
+    tree: &Rc<RefCell<NodeTree>>,
+    scroll_tag: i32,
+    cx: &mut App,
+) {
+    let target = {
+        let tree_ref = tree.borrow();
+        let Some(scroll_surface) = tree_ref.nodes.get(&scroll_tag).map(|n| n.surface_id) else {
+            return;
+        };
+        let focused_tag = match tree_ref.focused_tag.get() {
+            None => return,
+            Some(tag) => match tree_ref.nodes.get(&tag) {
+                Some(node) if node.surface_id == scroll_surface => {
+                    if !node.focus_visible.get() {
+                        return;
+                    }
+                    tag
+                }
+                _ => {
+                    let Some(tag) = tree_ref
+                        .nodes
+                        .values()
+                        .find(|n| n.surface_id == scroll_surface && n.focus_visible.get())
+                        .map(|n| n.tag)
+                    else {
+                        return;
+                    };
+                    tag
+                }
+            },
+        };
+        let mut cursor = tree_ref.nodes.get(&focused_tag).and_then(|n| n.parent);
+        let mut is_descendant = false;
+        while let Some(ancestor) = cursor {
+            if ancestor == scroll_tag {
+                is_descendant = true;
+                break;
+            }
+            cursor = tree_ref.nodes.get(&ancestor).and_then(|n| n.parent);
+        }
+        if !is_descendant {
+            return;
+        }
+        tree_ref.notification_target(focused_tag)
+    };
+    if let Some(target) = target {
+        target.notify(cx);
+    }
+}
+
 fn follow_user_scroll(tree: &Rc<RefCell<NodeTree>>, tag: i32, offset: Point<f32>, cx: &mut App) {
     if tree.borrow().nodes.contains_key(&tag) {
         crate::live_scroll::publish(tag, offset.x, offset.y);
+        notify_focused_ring_descendant_on_scroll(tree, tag, cx);
     }
     crate::events::retarget_hover_after_scroll(cx);
 }

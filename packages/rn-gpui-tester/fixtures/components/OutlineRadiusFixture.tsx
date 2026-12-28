@@ -1,6 +1,9 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
-import { useDesktopWindow } from '@react-native-gpui/core/desktop';
+import {
+  useDesktopWindow,
+  type Subscription,
+} from '@react-native-gpui/core/desktop';
 
 const slot = {
   width: 100,
@@ -23,6 +26,9 @@ export default function OutlineRadiusFixture() {
   const desktopWindow = useDesktopWindow();
   const [tabLog, setTabLog] = useState('');
   const [status, setStatus] = useState('idle');
+  const tabSubRef = useRef<Subscription | null>(null);
+  const bothSubRef = useRef<Subscription | null>(null);
+  const shiftTabSubRef = useRef<Subscription | null>(null);
 
   const logTab = (event: {
     nativeEvent?: { key?: string; shiftKey?: boolean; ctrlKey?: boolean };
@@ -157,8 +163,11 @@ export default function OutlineRadiusFixture() {
         <Pressable
           testID="btn-suppress-tab"
           focusable={false}
-          onPress={async () => {
-            await desktopWindow.setTabNavigationSuppressed({ tab: true });
+          onPress={() => {
+            tabSubRef.current?.remove();
+            tabSubRef.current = desktopWindow.suppressTabNavigation({
+              tab: true,
+            });
             setStatus('suppress-tab');
           }}
           style={{ padding: 6, backgroundColor: '#e5e7eb' }}
@@ -166,10 +175,41 @@ export default function OutlineRadiusFixture() {
           <Text>Suppress Tab</Text>
         </Pressable>
         <Pressable
+          testID="btn-suppress-both"
+          focusable={false}
+          onPress={() => {
+            bothSubRef.current?.remove();
+            bothSubRef.current = desktopWindow.suppressTabNavigation({
+              tab: true,
+              shiftTab: true,
+            });
+            setStatus('suppress-both');
+          }}
+          style={{ padding: 6, backgroundColor: '#e5e7eb' }}
+        >
+          <Text>Suppress Both</Text>
+        </Pressable>
+        <Pressable
+          testID="btn-release-tab"
+          focusable={false}
+          onPress={() => {
+            tabSubRef.current?.remove();
+            tabSubRef.current?.remove();
+            tabSubRef.current = null;
+            setStatus('release-tab');
+          }}
+          style={{ padding: 6, backgroundColor: '#e5e7eb' }}
+        >
+          <Text>Release Tab</Text>
+        </Pressable>
+        <Pressable
           testID="btn-suppress-shift-tab"
           focusable={false}
-          onPress={async () => {
-            await desktopWindow.setTabNavigationSuppressed({ shiftTab: true });
+          onPress={() => {
+            shiftTabSubRef.current?.remove();
+            shiftTabSubRef.current = desktopWindow.suppressTabNavigation({
+              shiftTab: true,
+            });
             setStatus('suppress-shift-tab');
           }}
           style={{ padding: 6, backgroundColor: '#e5e7eb' }}
@@ -179,8 +219,13 @@ export default function OutlineRadiusFixture() {
         <Pressable
           testID="btn-suppress-none"
           focusable={false}
-          onPress={async () => {
-            await desktopWindow.setTabNavigationSuppressed({});
+          onPress={() => {
+            tabSubRef.current?.remove();
+            tabSubRef.current = null;
+            bothSubRef.current?.remove();
+            bothSubRef.current = null;
+            shiftTabSubRef.current?.remove();
+            shiftTabSubRef.current = null;
             setStatus('suppress-none');
           }}
           style={{ padding: 6, backgroundColor: '#e5e7eb' }}

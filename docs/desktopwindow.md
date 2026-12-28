@@ -305,16 +305,16 @@ Moves keyboard focus to the next or previous focusable view of the window in tab
 
 ---
 
-### `setTabNavigationSuppressed()`
+### `suppressTabNavigation()`
 
 ```tsx
-setTabNavigationSuppressed(options: {
+suppressTabNavigation(options: {
   tab?: boolean;
   shiftTab?: boolean;
-}): Promise<void>;
+}): Subscription;
 ```
 
-Suppresses native unmodified `Tab` and/or `Shift+Tab` focus traversal in this window so JavaScript `onKeyDown` handlers can claim those keys without advancing focus or enabling keyboard focus-ring modality. Omitted fields default to `false`. Modified chords such as `Ctrl+Tab`, `Cmd+Tab`, and `Alt+Tab` never trigger native focus traversal.
+Suppresses native unmodified `Tab` and/or `Shift+Tab` focus traversal in this window until `subscription.remove()` is called, so JavaScript `onKeyDown` handlers can claim those keys without advancing focus or enabling keyboard focus-ring modality. Multiple callers can suppress keys independently on the same window; native traversal resumes once the last active subscription for that direction is removed. Modified chords such as `Ctrl+Tab`, `Cmd+Tab`, and `Alt+Tab` never trigger native focus traversal.
 
 ---
 

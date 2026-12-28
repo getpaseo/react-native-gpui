@@ -170,8 +170,7 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
             if focused_in_modal || has_pending_focus {
                 cx.global_mut::<ModalFocusState>().pending_focus = false;
             } else if let Some(target) = targets.first().cloned().or(fallback) {
-                let show_ring = crate::focus_modality::is_keyboard_navigation(window, cx);
-                crate::focus_modality::focus_with_visibility(window, &target, show_ring, cx);
+                target.focus(window, cx);
                 cx.global_mut::<ModalFocusState>().pending_focus = false;
             } else {
                 window.on_next_frame(sync_modal_focus);

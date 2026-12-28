@@ -119,10 +119,10 @@ pub(crate) fn clear_keyboard_navigation(window: &Window, cx: &mut App) {
     let window_id = window.window_handle().window_id();
     if let Some(state) = cx.global_mut::<FocusModalityState>().0.get_mut(&window_id) {
         state.keyboard_navigation = false;
-        state.pending_override = None;
     }
 }
 
+#[cfg(test)]
 pub(crate) fn is_keyboard_navigation(window: &Window, cx: &App) -> bool {
     let window_id = window.window_handle().window_id();
     cx.try_global::<FocusModalityState>()
@@ -138,6 +138,9 @@ pub(crate) fn focus_with_visibility(
     focus_visible: bool,
     cx: &mut App,
 ) {
+    if handle.is_focused(window) {
+        return;
+    }
     let state = state_for(cx, window.window_handle().window_id());
     state.pending_override = Some((handle.downgrade(), focus_visible));
     handle.focus(window, cx);
@@ -159,6 +162,9 @@ pub(crate) fn resolve_on_focus(
     if let Some((expected, visible)) = state.pending_override.take() {
         if let (Some(expected), Some(actual)) = (expected.upgrade(), handle) {
             if expected == *actual {
+                if visible {
+                    state.keyboard_navigation = true;
+                }
                 return visible;
             }
         }

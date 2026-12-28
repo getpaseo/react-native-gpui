@@ -72,6 +72,7 @@ const STATE_STYLE_PROPS = new Set([
   'outlineColor',
   'outlineWidth',
   'outlineOffset',
+  'outlineStyle',
   ...BORDER_SIDES.map(side => `border${side}Color`),
 ]);
 
@@ -223,6 +224,17 @@ function stateStyleObject(prop: string, style: unknown) {
       key === 'outlineOffset'
     ) {
       out[key] = value;
+    } else if (key === 'outlineStyle') {
+      if (
+        typeof value === 'string' &&
+        /^(solid|dotted|dashed|none)$/i.test(value)
+      ) {
+        out.outlineStyle = value;
+      } else {
+        warnOnce(
+          `${prop} supports 'solid', 'dotted', 'dashed', or 'none' in outlineStyle.`,
+        );
+      }
     } else {
       out.boxShadow = processBoxShadow(value).map(shadow => ({
         ...shadow,

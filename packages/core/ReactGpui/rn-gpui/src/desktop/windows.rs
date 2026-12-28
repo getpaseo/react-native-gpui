@@ -1015,14 +1015,21 @@ pub fn set_focus_ring_color(cx: &mut App, key: u32, color: Option<u32>) -> Deskt
     };
     let handle = entry.handle;
     crate::focus_modality::set_focus_ring_color(handle.window_id(), color, cx);
-    if let Some(store) = store_from(cx) {
-        let tree = store.read(cx).tree.clone();
-        let focused_tag = tree.borrow().focused_tag.get();
-        if let Some(focused_tag) = focused_tag {
-            crate::node_tree::notify_tag(&tree, focused_tag, cx);
+    let _ = handle.update(cx, |_root, window, cx| {
+        if let (Some(focused), Some(store)) = (window.focused(cx), store_from(cx)) {
+            let tree = store.read(cx).tree.clone();
+            let focused_tag = {
+                let tree_ref = tree.borrow();
+                tree_ref
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.focus_handle.as_ref() == Some(&focused))
+                    .map(|(&tag, _)| tag)
+            };
+            if let Some(focused_tag) = focused_tag {
+                crate::node_tree::notify_tag(&tree, focused_tag, cx);
+            }
         }
-    }
-    let _ = handle.update(cx, |_root, window, _cx| {
         window.refresh();
     });
     Ok(json!({"windowId": key}))

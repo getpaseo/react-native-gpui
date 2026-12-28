@@ -99,6 +99,39 @@ pub fn to_refinement(v: &ViewProps) -> StyleRefinement {
     s
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutlineStateStyle {
+    Solid,
+    Dotted,
+    Dashed,
+    None,
+}
+
+impl OutlineStateStyle {
+    fn from_str(style: &str) -> Option<Self> {
+        if style.eq_ignore_ascii_case("solid") {
+            Some(Self::Solid)
+        } else if style.eq_ignore_ascii_case("dotted") {
+            Some(Self::Dotted)
+        } else if style.eq_ignore_ascii_case("dashed") {
+            Some(Self::Dashed)
+        } else if style.eq_ignore_ascii_case("none") {
+            Some(Self::None)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn as_rule_style(self) -> Option<u8> {
+        match self {
+            Self::Solid => Some(0),
+            Self::Dotted => Some(1),
+            Self::Dashed => Some(2),
+            Self::None => None,
+        }
+    }
+}
+
 /// The properties a state style prop can change.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StateStyle {
@@ -112,7 +145,7 @@ pub struct StateStyle {
     outline_color: Option<u32>,
     outline_width: Option<f32>,
     outline_offset: Option<f32>,
-    outline_none: bool,
+    outline_style: Option<OutlineStateStyle>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -174,10 +207,10 @@ impl StateStyle {
             outline_color: argb(value, "outlineColor"),
             outline_width: number(value, "outlineWidth"),
             outline_offset: number(value, "outlineOffset"),
-            outline_none: value
+            outline_style: value
                 .get("outlineStyle")
                 .and_then(Value::as_str)
-                .is_some_and(|style| style.eq_ignore_ascii_case("none")),
+                .and_then(OutlineStateStyle::from_str),
             transform: value
                 .get("transform")
                 .and_then(Value::as_array)
@@ -207,11 +240,17 @@ impl StateStyle {
         self.outline_color = other.outline_color.or(self.outline_color);
         self.outline_width = other.outline_width.or(self.outline_width);
         self.outline_offset = other.outline_offset.or(self.outline_offset);
-        self.outline_none = self.outline_none || other.outline_none;
+        self.outline_style = other.outline_style.or(self.outline_style);
+    }
+
+    pub(crate) fn outline_style(&self) -> Option<OutlineStateStyle> {
+        self.outline_style
     }
 
     pub(crate) fn sets_outline(&self) -> bool {
-        self.outline_color.is_some() || self.outline_width.is_some() || self.outline_none
+        self.outline_color.is_some()
+            || self.outline_width.is_some()
+            || matches!(self.outline_style, Some(OutlineStateStyle::None))
     }
 
     /// The border colors this style leaves to `base`, left, top, right, bottom.
@@ -404,6 +443,17 @@ mod state_style_tests {
     fn an_outline_overrides_only_what_it_sets() {
         let style = state(json!({"outlineColor": 5, "outlineWidth": 2.0}));
         assert_eq!(style.outline((1, 9.0, 3.0)), (5, 2.0, 3.0));
+    }
+
+    #[test]
+    fn outline_style_merge_lets_higher_layer_override_none() {
+        let mut merged = state(json!({"outlineStyle": "none"}));
+        assert!(merged.sets_outline());
+        assert_eq!(merged.outline_style(), Some(OutlineStateStyle::None));
+
+        merged.merge(&state(json!({"outlineStyle": "solid"})));
+        assert_eq!(merged.outline_style(), Some(OutlineStateStyle::Solid));
+        assert!(!merged.sets_outline());
     }
 
     #[test]

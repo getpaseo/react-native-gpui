@@ -179,13 +179,23 @@ test('DesktopWindow.setFocusRingColor changes and resets the default focus ring 
   expect(await blue('focus-rounded', 50, 19)).toBe(true);
 });
 
-test('DesktopWindow.setTabNavigationSuppressed lets JS receive Tab/Shift+Tab without moving focus', async () => {
+test('DesktopWindow.suppressTabNavigation composes subscriptions and lets JS receive Tab/Shift+Tab without moving focus', async () => {
   const roundedTag = await tagOf('focus-rounded-box');
   const squareTag = await tagOf('focus-square-box');
 
   await app.getByTestId('btn-suppress-tab').click();
   expect(await waitForText('focus-api-status', 'suppress-tab')).toBe(
     'suppress-tab',
+  );
+
+  // Overlapping subscription: releasing the first subscription leaves the second active.
+  await app.getByTestId('btn-suppress-both').click();
+  expect(await waitForText('focus-api-status', 'suppress-both')).toBe(
+    'suppress-both',
+  );
+  await app.getByTestId('btn-release-tab').click();
+  expect(await waitForText('focus-api-status', 'release-tab')).toBe(
+    'release-tab',
   );
 
   await app.focus(roundedTag);

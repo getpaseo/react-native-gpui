@@ -27,6 +27,10 @@ function request<T>(
 /// first listener arrives and the last one goes. Keeping the count here, per
 /// window, is what lets two listeners coexist.
 const closeInterceptors = new Map<number, number>();
+const tabSuppressionCounts = new Map<
+  number,
+  { tab: number; shiftTab: number }
+>();
 
 export interface WindowBounds {
   x: number;
@@ -179,18 +183,63 @@ export class DesktopWindow {
 
   /**
    * Suppresses native `Tab` and/or `Shift+Tab` focus traversal for this window
-   * so JavaScript `onKeyDown` handlers can claim those keys without moving
-   * focus or enabling keyboard focus-ring modality. Omitted fields default to
-   * `false`.
+   * until the returned subscription is removed, so JavaScript `onKeyDown`
+   * handlers can claim those keys without moving focus or enabling keyboard
+   * focus-ring modality. Multiple callers can suppress keys independently on
+   * the same window; native traversal resumes once the last active
+   * subscription for that direction is removed.
    */
-  setTabNavigationSuppressed(options: TabNavigationSuppression): Promise<void> {
-    return request(native =>
-      native.windowSetTabNavigationSuppressed(
-        this.id,
-        options.tab ?? false,
-        options.shiftTab ?? false,
-      ),
-    );
+  suppressTabNavigation(options: TabNavigationSuppression): Subscription {
+    const suppressTab = Boolean(options.tab);
+    const suppressShiftTab = Boolean(options.shiftTab);
+    if (!suppressTab && !suppressShiftTab) {
+      return { remove: () => {} };
+    }
+    const counts = tabSuppressionCounts.get(this.id) ?? {
+      tab: 0,
+      shiftTab: 0,
+    };
+    const prevTab = counts.tab > 0;
+    const prevShiftTab = counts.shiftTab > 0;
+    if (suppressTab) counts.tab += 1;
+    if (suppressShiftTab) counts.shiftTab += 1;
+    tabSuppressionCounts.set(this.id, counts);
+    const nextTab = counts.tab > 0;
+    const nextShiftTab = counts.shiftTab > 0;
+    if (prevTab !== nextTab || prevShiftTab !== nextShiftTab) {
+      request(native =>
+        native.windowSetTabNavigationSuppressed(this.id, nextTab, nextShiftTab),
+      ).catch(() => {});
+    }
+    let removed = false;
+    return {
+      remove: () => {
+        if (removed) return;
+        removed = true;
+        const current = tabSuppressionCounts.get(this.id);
+        if (!current) return;
+        const beforeTab = current.tab > 0;
+        const beforeShiftTab = current.shiftTab > 0;
+        if (suppressTab) current.tab = Math.max(0, current.tab - 1);
+        if (suppressShiftTab) {
+          current.shiftTab = Math.max(0, current.shiftTab - 1);
+        }
+        const afterTab = current.tab > 0;
+        const afterShiftTab = current.shiftTab > 0;
+        if (current.tab === 0 && current.shiftTab === 0) {
+          tabSuppressionCounts.delete(this.id);
+        }
+        if (beforeTab !== afterTab || beforeShiftTab !== afterShiftTab) {
+          request(native =>
+            native.windowSetTabNavigationSuppressed(
+              this.id,
+              afterTab,
+              afterShiftTab,
+            ),
+          ).catch(() => {});
+        }
+      },
+    };
   }
 
   /**

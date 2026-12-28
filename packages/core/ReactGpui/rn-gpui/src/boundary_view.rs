@@ -1708,6 +1708,7 @@ fn finish_node_render(
         let tree_ref = tree.borrow();
         if let Some(node) = tree_ref.nodes.get(&tag) {
             element = append_borders_and_outlines(
+                tree,
                 &tree_ref,
                 node,
                 element,
@@ -2108,6 +2109,7 @@ fn handle_node_key_down(
         let claimant =
             interactive.filter(|component| component.claims_keystroke(&event.keystroke, cx));
         if let Some(component) = claimant {
+            crate::focus_modality::clear_keyboard_navigation(window, cx);
             component.on_key_down(event, window, cx);
             crate::extensions::interactive::repaint(tag, cx);
             frame_hook.arm(window);
@@ -2225,7 +2227,7 @@ fn handle_node_key_down(
         cx.stop_propagation();
     }
     frame_hook.arm(window);
-    if crate::focus_modality::handle_tab_navigation(event, window, cx) {
+    if is_target && crate::focus_modality::handle_tab_navigation(event, window, cx) {
         cx.stop_propagation();
     }
 }
@@ -2309,20 +2311,46 @@ impl Element for DynamicTransform {
     }
 }
 
+enum DeferredMask {
+    None,
+    LiveFocusRing {
+        tree: Rc<RefCell<NodeTree>>,
+        tag: i32,
+    },
+}
+
 /// Defers drawing of an element at `priority` while preserving the active
-/// `TransformationMatrix` and optional `ContentMask`.
+/// `TransformationMatrix` and optional live scroll `ClipMask`.
 pub(crate) struct DeferredTransformed {
     child: Option<AnyElement>,
     transform: Rc<Cell<TransformationMatrix>>,
     priority: usize,
-    content_mask: Option<ClipMask<Pixels>>,
+    mask: DeferredMask,
 }
 
 impl DeferredTransformed {
-    pub(crate) fn new(
+    pub(crate) fn new(child: impl IntoElement, priority: usize, suppress_hitboxes: bool) -> Self {
+        Self::with_mask(child, priority, DeferredMask::None, suppress_hitboxes)
+    }
+
+    fn for_focus_ring(
         child: impl IntoElement,
         priority: usize,
-        content_mask: Option<ClipMask<Pixels>>,
+        tree: Rc<RefCell<NodeTree>>,
+        tag: i32,
+    ) -> Self {
+        Self::with_mask(
+            child,
+            priority,
+            DeferredMask::LiveFocusRing { tree, tag },
+            true,
+        )
+    }
+
+    fn with_mask(
+        child: impl IntoElement,
+        priority: usize,
+        mask: DeferredMask,
         suppress_hitboxes: bool,
     ) -> Self {
         let transform = Rc::new(Cell::new(TransformationMatrix::unit()));
@@ -2335,7 +2363,7 @@ impl DeferredTransformed {
             child: Some(wrapped.into_any_element()),
             transform,
             priority,
-            content_mask,
+            mask,
         }
     }
 }
@@ -2390,7 +2418,17 @@ impl Element for DeferredTransformed {
             .take()
             .expect("deferred element exists during prepaint");
         let offset = window.element_offset();
-        window.defer_draw(child, offset, self.priority, self.content_mask);
+        let content_mask = match &self.mask {
+            DeferredMask::None => None,
+            DeferredMask::LiveFocusRing { tree, tag } => {
+                let tree_ref = tree.borrow();
+                tree_ref
+                    .nodes
+                    .get(tag)
+                    .and_then(|node| focus_ring_scroll_clip(&tree_ref, node))
+            }
+        };
+        window.defer_draw(child, offset, self.priority, content_mask);
     }
 
     fn paint(
@@ -2406,14 +2444,25 @@ impl Element for DeferredTransformed {
     }
 }
 
-/// Computes whether `node` renders inside a portal or overlay surface and the
-/// intersected window-space clip mask of any enclosing enabled `ScrollView`s.
-fn focus_ring_layer_and_scroll_clip(
-    tree: &NodeTree,
-    node: &RNNode,
-) -> (usize, Option<ClipMask<Pixels>>) {
-    let mut in_overlay =
-        tree.portal_tags.contains(&node.tag) || tree.overlay_surfaces.contains(&node.surface_id);
+/// Computes the deferred draw priority for `node`'s default focus ring
+/// (`101` inside portals/overlays, `50` in normal window content).
+fn focus_ring_priority(tree: &NodeTree, node: &RNNode) -> usize {
+    if tree.portal_tags.contains(&node.tag) || tree.overlay_surfaces.contains(&node.surface_id) {
+        return 101;
+    }
+    let mut cursor = node.parent;
+    while let Some(ancestor_tag) = cursor {
+        if tree.portal_tags.contains(&ancestor_tag) {
+            return 101;
+        }
+        cursor = tree.nodes.get(&ancestor_tag).and_then(|n| n.parent);
+    }
+    50
+}
+
+/// Computes the live intersected window-space clip mask of any enclosing
+/// enabled `ScrollView`s up to the nearest portal boundary.
+fn focus_ring_scroll_clip(tree: &NodeTree, node: &RNNode) -> Option<ClipMask<Pixels>> {
     let mut scroll_clip: Option<Bounds<Pixels>> = None;
     let mut cursor = node.parent;
     while let Some(ancestor_tag) = cursor {
@@ -2442,17 +2491,72 @@ fn focus_ring_layer_and_scroll_clip(
             });
         }
         if tree.portal_tags.contains(&ancestor_tag) {
-            in_overlay = true;
             break;
         }
         cursor = ancestor.parent;
     }
-    let priority = if in_overlay { 101 } else { 50 };
-    (priority, scroll_clip.map(ClipMask::new))
+    scroll_clip.map(ClipMask::new)
+}
+
+fn outline_edge_rules(
+    width: f32,
+    height: f32,
+    outline_offset: f32,
+    outline_width: f32,
+    scale: (f32, f32),
+    color: u32,
+    style: u8,
+) -> Vec<gpui::Div> {
+    let (scale_x, scale_y) = scale;
+    let owx = outline_width * scale_x;
+    let owy = outline_width * scale_y;
+    let ox = outline_offset * scale_x;
+    let oy = outline_offset * scale_y;
+    let x = -ox - owx;
+    let y = -oy - owy;
+    let mut rules = Vec::new();
+    rules.extend(rule_segments(
+        x,
+        y,
+        width + 2.0 * (ox + owx),
+        owy,
+        true,
+        color,
+        style,
+    ));
+    rules.extend(rule_segments(
+        x,
+        height + oy,
+        width + 2.0 * (ox + owx),
+        owy,
+        true,
+        color,
+        style,
+    ));
+    rules.extend(rule_segments(
+        x,
+        y + owy,
+        height + 2.0 * oy,
+        owx,
+        false,
+        color,
+        style,
+    ));
+    rules.extend(rule_segments(
+        width + ox,
+        y + owy,
+        height + 2.0 * oy,
+        owx,
+        false,
+        color,
+        style,
+    ));
+    rules
 }
 
 #[allow(clippy::too_many_arguments)]
 fn append_borders_and_outlines(
+    tree_rc: &Rc<RefCell<NodeTree>>,
     tree: &NodeTree,
     node: &RNNode,
     mut element: gpui::Div,
@@ -2616,65 +2720,38 @@ fn append_borders_and_outlines(
             ))
         },
     );
+    let outline_rule_style = match resolved.and_then(style::StateStyle::outline_style) {
+        Some(style) => style.as_rule_style(),
+        None => Some(node.view.outline_style),
+    };
     let mut outline_rules = Vec::new();
     let outline_radii = [radii.tl, radii.tr, radii.br, radii.bl];
-    let rounded_outline = node.view.outline_style == 0
-        && outline_color != 0
-        && outline_width > 0.0
-        && outline_radii.iter().any(|r| *r > 0.0);
-    if rounded_outline {
-        outline_rules.push(rounded_ring(
-            width,
-            height,
-            outline_offset,
-            outline_width,
-            outline_color,
-            outline_radii,
-            radius_scale,
-        ));
-    } else if outline_color != 0 && outline_width > 0.0 {
-        let owx = outline_width * scale_x;
-        let owy = outline_width * scale_y;
-        let ox = outline_offset * scale_x;
-        let oy = outline_offset * scale_y;
-        let x = -ox - owx;
-        let y = -oy - owy;
-        outline_rules.extend(rule_segments(
-            x,
-            y,
-            width + 2.0 * (ox + owx),
-            owy,
-            true,
-            outline_color,
-            node.view.outline_style,
-        ));
-        outline_rules.extend(rule_segments(
-            x,
-            height + oy,
-            width + 2.0 * (ox + owx),
-            owy,
-            true,
-            outline_color,
-            node.view.outline_style,
-        ));
-        outline_rules.extend(rule_segments(
-            x,
-            y + owy,
-            height + 2.0 * oy,
-            owx,
-            false,
-            outline_color,
-            node.view.outline_style,
-        ));
-        outline_rules.extend(rule_segments(
-            width + ox,
-            y + owy,
-            height + 2.0 * oy,
-            owx,
-            false,
-            outline_color,
-            node.view.outline_style,
-        ));
+    if let Some(rule_style) = outline_rule_style {
+        let rounded_outline = rule_style == 0
+            && outline_color != 0
+            && outline_width > 0.0
+            && outline_radii.iter().any(|r| *r > 0.0);
+        if rounded_outline {
+            outline_rules.push(rounded_ring(
+                width,
+                height,
+                outline_offset,
+                outline_width,
+                outline_color,
+                outline_radii,
+                radius_scale,
+            ));
+        } else if outline_color != 0 && outline_width > 0.0 {
+            outline_rules.extend(outline_edge_rules(
+                width,
+                height,
+                outline_offset,
+                outline_width,
+                scale,
+                outline_color,
+                rule_style,
+            ));
+        }
     }
     element = element.children(outline_rules);
     if node.shows_focus_ring(window, outline_color, outline_width, resolved) {
@@ -2692,57 +2769,22 @@ fn append_borders_and_outlines(
                 radius_scale,
             ));
         } else {
-            let owx = ring * scale_x;
-            let owy = ring * scale_y;
-            let ox = outline_offset * scale_x;
-            let oy = outline_offset * scale_y;
-            let x = -ox - owx;
-            let y = -oy - owy;
-            let mut ring_rules = Vec::new();
-            ring_rules.extend(rule_segments(
-                x,
-                y,
-                width + 2.0 * (ox + owx),
-                owy,
-                true,
+            ring_container = ring_container.children(outline_edge_rules(
+                width,
+                height,
+                outline_offset,
+                ring,
+                scale,
                 focus_color,
                 0,
             ));
-            ring_rules.extend(rule_segments(
-                x,
-                height + oy,
-                width + 2.0 * (ox + owx),
-                owy,
-                true,
-                focus_color,
-                0,
-            ));
-            ring_rules.extend(rule_segments(
-                x,
-                y + owy,
-                height + 2.0 * oy,
-                owx,
-                false,
-                focus_color,
-                0,
-            ));
-            ring_rules.extend(rule_segments(
-                width + ox,
-                y + owy,
-                height + 2.0 * oy,
-                owx,
-                false,
-                focus_color,
-                0,
-            ));
-            ring_container = ring_container.children(ring_rules);
         }
-        let (priority, scroll_clip) = focus_ring_layer_and_scroll_clip(tree, node);
-        element = element.child(DeferredTransformed::new(
+        let priority = focus_ring_priority(tree, node);
+        element = element.child(DeferredTransformed::for_focus_ring(
             ring_container,
             priority,
-            scroll_clip,
-            true,
+            tree_rc.clone(),
+            node.tag,
         ));
     }
     element
