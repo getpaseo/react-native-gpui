@@ -29,6 +29,7 @@ A multiline input wraps its text and moves, selects and measures by the wrapped 
 | Start or end of the text           | Cmd+Up/Down, Home, End                     | Ctrl+Home, Ctrl+End                    |
 | Start or end of the paragraph      | Option+Up/Down                             |                                        |
 | Row up or down, keeping the column | Up, Down                                   | Up, Down                               |
+| Undo, redo                         | Cmd+Z, Cmd+Shift+Z                         | Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y           |
 
 Shift with any movement extends the selection from the end that stays put, and the selection keeps its direction. Characters are whole grapheme clusters, so an emoji sequence or a letter with a combining mark moves and deletes as one.
 

@@ -177,7 +177,7 @@ impl EntityInputHandler for RNBoundaryView {
         let changed = {
             let mut tree = self.tree.borrow_mut();
             if let Some(node) = tree.nodes.get_mut(&self.tag) {
-                node.input_mut().marked = None;
+                crate::builtins::textinput::input::ime_unmark_text(node);
                 true
             } else {
                 false
@@ -196,12 +196,18 @@ impl EntityInputHandler for RNBoundaryView {
         cx: &mut Context<Self>,
     ) {
         crate::focus_modality::clear_keyboard_navigation(window, cx);
+        let now = cx.background_executor().now();
         let action = {
             let mut tree = self.tree.borrow_mut();
             let Some(node) = tree.nodes.get_mut(&self.tag) else {
                 return;
             };
-            crate::builtins::textinput::input::ime_replace_text_in_range(node, range_utf16, text)
+            crate::builtins::textinput::input::ime_replace_text_in_range(
+                node,
+                range_utf16,
+                text,
+                now,
+            )
         };
         crate::builtins::textinput::input::finish_ime_action(self, action, window, cx);
     }
@@ -2125,6 +2131,10 @@ fn handle_node_key_down(
             cx,
         );
         if component == "TextInput" {
+            let m = event.keystroke.modifiers;
+            if event.keystroke.key_char.is_none() || m.control || m.platform || m.alt {
+                crate::builtins::textinput::input::settle_native_event_by_tag(tree, tag);
+            }
             dispatch_key(
                 tag,
                 "topKeyPress",
@@ -2210,6 +2220,24 @@ fn handle_node_key_down(
             "v" => {
                 crate::builtins::textinput::input::paste_clipboard_by_tag(tree, tag, window, cx);
                 cx.stop_propagation();
+            }
+            "z" if !shift => {
+                if crate::builtins::textinput::input::is_editable_by_tag(tree, tag) {
+                    crate::builtins::textinput::input::undo_by_tag(tree, tag, window, cx);
+                    cx.stop_propagation();
+                }
+            }
+            "z" if shift => {
+                if crate::builtins::textinput::input::is_editable_by_tag(tree, tag) {
+                    crate::builtins::textinput::input::redo_by_tag(tree, tag, window, cx);
+                    cx.stop_propagation();
+                }
+            }
+            "y" if !shift && !cfg!(target_os = "macos") => {
+                if crate::builtins::textinput::input::is_editable_by_tag(tree, tag) {
+                    crate::builtins::textinput::input::redo_by_tag(tree, tag, window, cx);
+                    cx.stop_propagation();
+                }
             }
             _ => {}
         }

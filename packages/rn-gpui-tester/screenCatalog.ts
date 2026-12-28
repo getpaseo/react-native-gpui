@@ -312,6 +312,12 @@ export const screens = [
     fixture: 'TextInputProgrammaticWritesFixture',
   },
   {
+    id: 'textinput-undo-redo',
+    title: 'TextInput undo and redo',
+    group: 'Input',
+    fixture: 'TextInputUndoRedoFixture',
+  },
+  {
     id: 'scroll-reserve',
     title: 'Scroller width reserved in the layout',
     group: 'Views',
