@@ -763,6 +763,11 @@ pub struct DesktopAppConfig {
     /// Name of the installed JS engine package to run, e.g. `"hermes"`. Empty
     /// uses the only installed engine. `RN_GPUI_JS_ENGINE` overrides this.
     pub js_engine: String,
+    /// Where the JS engine keeps compiled code it can rebuild, such as V8's code
+    /// cache. The engine creates the directory and removes stale files from it.
+    /// By default the app's own folder in the user's cache; `None` turns it off.
+    /// Not used in dev mode, where the bundle changes on every edit.
+    pub code_cache_dir: Option<std::path::PathBuf>,
     pub width: f32,
     pub height: f32,
     pub title: Option<String>,
@@ -818,10 +823,14 @@ impl DesktopAppConfig {
     }
 
     pub fn from_env_with_defaults(module: &str, app_id: &str) -> Self {
+        let app_id = env_string("RN_GPUI_APP_ID", app_id);
+        let code_cache_dir =
+            crate::desktop::app_dir::app_cache_dir(&app_id).map(|dir| dir.join("js-code-cache"));
         let mut config = Self {
-            app_id: env_string("RN_GPUI_APP_ID", app_id),
+            app_id,
             module: env_string("RN_GPUI_MODULE", module),
             js_engine: String::new(),
+            code_cache_dir,
             width: env_f32("RN_GPUI_WIDTH", 800.0),
             height: env_f32("RN_GPUI_HEIGHT", 600.0),
             title: None,
@@ -925,6 +934,14 @@ impl DesktopAppConfig {
     #[must_use]
     pub fn js_engine(mut self, name: impl Into<String>) -> Self {
         self.js_engine = name.into();
+        self
+    }
+
+    /// Replaces the directory of [`code_cache_dir`](Self::code_cache_dir), or
+    /// turns the code cache off with `None`.
+    #[must_use]
+    pub fn code_cache_dir(mut self, dir: impl Into<Option<std::path::PathBuf>>) -> Self {
+        self.code_cache_dir = dir.into();
         self
     }
 
@@ -1582,13 +1599,21 @@ pub fn run_with(mut config: DesktopAppConfig) {
         // no space at all. The window's own size is authoritative once it opens.
         let surface_width = width.max(320.0);
         let surface_height = height.max(240.0);
+        let dev_mode = dev_mode();
+        let code_cache_dir = config
+            .code_cache_dir
+            .as_deref()
+            .filter(|_| !dev_mode)
+            .and_then(std::path::Path::to_str)
+            .unwrap_or_default();
         let host = Host::new(
             &app_id,
             &dev_host,
             dev_port,
             &js_engine,
             js_thread,
-            dev_mode(),
+            dev_mode,
+            code_cache_dir,
         );
         startup_trace("host created");
         host.set_window_metrics(surface_width, surface_height, estimated_scale);

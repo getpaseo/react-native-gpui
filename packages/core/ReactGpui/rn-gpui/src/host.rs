@@ -43,10 +43,19 @@ impl Host {
         js_engine: &str,
         js_thread: &str,
         dev_mode: bool,
+        code_cache_dir: &str,
     ) -> Self {
         #[cfg(test)]
         {
-            let _ = (app_id, dev_host, port, js_engine, js_thread, dev_mode);
+            let _ = (
+                app_id,
+                dev_host,
+                port,
+                js_engine,
+                js_thread,
+                dev_mode,
+                code_cache_dir,
+            );
             return Self::test_stub();
         }
         #[cfg(not(test))]
@@ -54,7 +63,13 @@ impl Host {
             crate::host_component::freeze();
             let host = Self {
                 inner: Arc::new(Mutex::new(ffi::new_gpui_host(
-                    app_id, dev_host, port, js_engine, js_thread, dev_mode,
+                    app_id,
+                    dev_host,
+                    port,
+                    js_engine,
+                    js_thread,
+                    dev_mode,
+                    code_cache_dir,
                 ))),
             };
             let _ = LIVE_HOST.set(host.clone());

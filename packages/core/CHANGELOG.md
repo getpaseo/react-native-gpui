@@ -4,6 +4,7 @@ All notable changes to `@react-native-gpui/core` are listed here. Each version's
 
 ## Unreleased
 
+- Added `DesktopAppConfig::code_cache_dir`, a directory where the JS engine keeps compiled code between launches, so an app on V8 no longer compiles its whole bundle every time it starts. It is on by default, in `js-code-cache` in the app's own cache folder (`~/Library/Caches/<id>`, `%LOCALAPPDATA%\<id>` or `$XDG_CACHE_HOME/<id>`, or under `$RN_GPUI_APP_DATA_DIR/cache/<id>`); `None` turns it off, and dev mode never uses it. Engine packages receive the directory through the new optional `GpuiJsEngine::setCodeCacheDirectory`; Hermes ships bytecode and ignores it. Needs a new prebuilt runtime release after merge because `rn-gpui-sys` changed.
 - Made keyboard `:focus-visible` modality, Tab traversal, and default focus-ring painting coherent across desktop windows:
   - Guarded native `Tab` / `Shift+Tab` focus traversal (including `NativeRoot`) and semantic sibling arrow-key traversal to unmodified keys only so `Ctrl+Tab`, `Cmd+Tab`, `Alt+Tab`, and modified arrow shortcuts never advance focus.
   - Added composable, ref-counted `DesktopWindow.suppressTabNavigation({ tab?, shiftTab? }): Subscription` so JavaScript key handlers can claim `Tab` or `Shift+Tab` independently without moving focus or activating keyboard focus-ring modality, and `DesktopWindow.setFocusRingColor(color | null)` to theme or reset the default focus ring color per window.

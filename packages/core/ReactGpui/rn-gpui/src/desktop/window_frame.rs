@@ -141,37 +141,15 @@ mod cache {
 
     const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 
-    static APP_DIRECTORY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static APP_DIRECTORY: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
-    /// The app's own folder in the cache: its id, with anything a file name should
-    /// not hold replaced, so each app keeps its own measurement.
+    /// Each app keeps its own measurement.
     pub fn name_for(app_id: &str) {
-        let name: String = app_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let _ = APP_DIRECTORY.set(if name.trim_matches('.').is_empty() {
-            "react-native-gpui".to_string()
-        } else {
-            name
-        });
+        let _ = APP_DIRECTORY.set(crate::desktop::app_dir::app_cache_dir(app_id));
     }
 
     fn path() -> Option<PathBuf> {
-        let base = crate::desktop::app_dir::data_dir_override()
-            .map(|dir| dir.join("cache"))
-            .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-        let directory = APP_DIRECTORY
-            .get()
-            .map_or("react-native-gpui", String::as_str);
-        Some(base.join(directory).join("window-frame.json"))
+        Some(APP_DIRECTORY.get()?.as_ref()?.join("window-frame.json"))
     }
 
     fn setting(schema: &str, key: &str) -> String {

@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 
 namespace rngpui::v8engine {
@@ -77,5 +78,21 @@ void enableIdleCompaction(
     std::function<void(std::function<void()>)> dispatch,
     int64_t idleDelayMs,
     ActivePressureConfig activePressure = {});
+
+// When a new code cache is saved. Creating it blocks JavaScript for a moment,
+// so it waits until startup is over and JavaScript has nothing to do.
+struct CodeCacheTiming {
+  int64_t startupDelayMs = 5000;
+  int64_t quietMs = 500;
+};
+
+// Keeps V8's code cache for the app bundle in `directory`, one file for each
+// bundle and V8 build. `dispatch` runs a task on the JS thread. Call it before
+// the bundle is evaluated.
+void enableCodeCache(
+    facebook::jsi::Runtime& runtime,
+    std::filesystem::path directory,
+    std::function<void(std::function<void()>)> dispatch,
+    CodeCacheTiming timing = {});
 
 } // namespace rngpui::v8engine

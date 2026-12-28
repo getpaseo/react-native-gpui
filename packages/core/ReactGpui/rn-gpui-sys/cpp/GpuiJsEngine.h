@@ -110,6 +110,12 @@ struct GpuiJsEngine {
   // invoked on the JS thread when the app backgrounds, a surface stops, or OS
   // memory pressure fires.
   std::function<void(facebook::jsi::Runtime&, bool critical)> onMemoryPressure;
+
+  // Optional. Names the app's own directory for compiled code the engine can
+  // rebuild, such as V8's code cache. Called at most once, before
+  // makeRuntimeFactory; never called when the app turned the cache off. The
+  // directory may not exist yet, and the engine must run without it.
+  std::function<void(const std::string& directory)> setCodeCacheDirectory;
 };
 
 // Called by engine packages from their registration function. Throws

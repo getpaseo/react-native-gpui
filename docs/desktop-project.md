@@ -60,6 +60,7 @@ fn main() {
 | `dev_menu(bool)`                   | Whether the [dev menu](debugging) is available. On in debug builds by default.                                                    |
 | `font_smoothing(bool)`             | Overrides canvas font smoothing (`None` by default; `false` disables macOS glyph dilation without changing `AppleFontSmoothing`). |
 | `js_engine(name)`                  | The [JavaScript engine](js-engines) to use when several are installed.                                                            |
+| `code_cache_dir(dir)`              | Where the engine keeps its [code cache](js-engines#code-cache). The app's own cache folder by default; `None` turns it off.       |
 | `configure_window(callback)`       | Changes GPUI's public `WindowOptions` before the window opens.                                                                    |
 | `on_app_ready(callback)`           | Runs with the GPUI `App` once it is ready, to install your own services.                                                          |
 | `on_window_opened(callback)`       | Runs with the live window after it opens.                                                                                         |

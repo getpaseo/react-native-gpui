@@ -46,7 +46,8 @@ class GpuiHost {
       uint32_t devPort,
       rust::Str jsEngine,
       rust::Str jsThread,
-      bool devMode);
+      bool devMode,
+      rust::Str codeCacheDir);
   ~GpuiHost();
 
   bool load_script(rust::Str bundlePath, rust::Str sourceUrl);
@@ -166,7 +167,8 @@ std::unique_ptr<GpuiHost> new_gpui_host(
     uint32_t devPort,
     rust::Str jsEngine,
     rust::Str jsThread,
-    bool devMode);
+    bool devMode,
+    rust::Str codeCacheDir);
 std::shared_ptr<facebook::react::UIManager> get_gpui_ui_manager();
 void gpui_synchronously_update_props(int32_t tag, const folly::dynamic& props);
 void register_gpui_event_listener(

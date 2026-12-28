@@ -2,6 +2,7 @@
 // bridgeless runtime; no inspector, no Node-API, no serialization.
 
 #include "V8Runtime.h"
+#include "V8CodeCache.h"
 #include "V8RuntimeInternal.h"
 
 #include <libplatform/libplatform.h>
@@ -12,7 +13,11 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -526,9 +531,11 @@ class V8Runtime final : public jsi::Runtime {
 
   ~V8Runtime() override {
     stopIdleCompaction();
+    codeCacheWriter_.reset();
     {
       v8::Locker locker(isolate_);
       v8::Isolate::Scope isolateScope(isolate_);
+      codeCacheScript_.Reset();
       if (beforeDisposeHook_) {
         v8::HandleScope scope(isolate_);
         v8::Local<v8::Context> ctx = context_.Get(isolate_);
@@ -700,7 +707,19 @@ class V8Runtime final : public jsi::Runtime {
     }
   }
 
+  void enableCodeCache(
+      std::filesystem::path directory,
+      std::function<void(std::function<void()>)> dispatch,
+      CodeCacheTiming timing) {
+    codeCacheDirectory_ = std::move(directory);
+    codeCacheDispatch_ = std::move(dispatch);
+    codeCacheTiming_ = timing;
+  }
+
   void markJsActivity() {
+    if (codeCacheWriter_) {
+      codeCacheWriter_->noteJsActivity();
+    }
     const auto& state = idleState_;
     if (!state) {
       return;
@@ -1000,62 +1019,93 @@ class V8Runtime final : public jsi::Runtime {
     v8::Local<v8::String> source = sourceString(buffer, tc);
     v8::ScriptOrigin origin(
         v8::String::NewFromUtf8(isolate_, sourceURL.c_str()).ToLocalChecked());
-    // RN_GPUI_V8_CODE_CACHE=<file>: compile with V8's code cache, the analogue
-    // of shipping bytecode. A missing or rejected cache is written after the
-    // bundle has run, so it also holds the functions compiled during startup.
-    const char* cachePath = buffer->size() > (1 << 20)
-        ? std::getenv("RN_GPUI_V8_CODE_CACHE")
-        : nullptr;
-    std::string cacheBytes;
-    if (cachePath) {
-      if (FILE* f = std::fopen(cachePath, "rb")) {
-        std::fseek(f, 0, SEEK_END);
-        cacheBytes.resize(static_cast<size_t>(std::ftell(f)));
-        std::fseek(f, 0, SEEK_SET);
-        cacheBytes.resize(
-            std::fread(cacheBytes.data(), 1, cacheBytes.size(), f));
-        std::fclose(f);
-      }
+    const std::optional<CodeCacheFile> cacheFile = codeCacheFileFor(*buffer);
+    CodeCacheFile::Contents cache;
+    if (cacheFile) {
+      cache = cacheFile->read();
     }
-    v8::ScriptCompiler::CachedData* cached = cacheBytes.empty()
-        ? nullptr
-        : new v8::ScriptCompiler::CachedData(
-              reinterpret_cast<const uint8_t*>(cacheBytes.data()),
-              static_cast<int>(cacheBytes.size()));
-    v8::ScriptCompiler::Source compileSource(source, origin, cached);
+    const size_t cacheSize = cache.data ? cache.data->length : 0;
+    const auto compileOptions = cache.data
+        ? v8::ScriptCompiler::kConsumeCodeCache
+        : v8::ScriptCompiler::kNoCompileOptions;
+    // The source owns the cached data it is given.
+    v8::ScriptCompiler::Source compileSource(
+        source, origin, cache.data.release());
     v8::Local<v8::Script> script = check(
-        v8::ScriptCompiler::Compile(
-            ctx,
-            &compileSource,
-            cached ? v8::ScriptCompiler::kConsumeCodeCache
-                   : v8::ScriptCompiler::kNoCompileOptions),
-        tc);
-    const bool rejected = cached && compileSource.GetCachedData()->rejected;
-    if (cachePath) {
+        v8::ScriptCompiler::Compile(ctx, &compileSource, compileOptions), tc);
+    const v8::ScriptCompiler::CachedData* consumed =
+        compileSource.GetCachedData();
+    const bool accepted = consumed && !consumed->rejected;
+    if (cacheFile) {
       std::fprintf(
           stderr,
           "[v8] code cache %s: %s (%zu bytes)\n",
-          cachePath,
-          !cached        ? "none"
-              : rejected ? "rejected"
-                         : "accepted",
-          cacheBytes.size());
+          cacheFile->path().c_str(),
+          !cache.exists  ? "none"
+              : accepted ? "accepted"
+                         : "rejected",
+          cacheSize);
     }
     v8::Local<v8::Value> result = check(script->Run(ctx), tc);
-    if (cachePath && (!cached || rejected)) {
-      std::unique_ptr<v8::ScriptCompiler::CachedData> data(
-          v8::ScriptCompiler::CreateCodeCache(script->GetUnboundScript()));
-      if (data) {
-        if (FILE* f = std::fopen(cachePath, "wb")) {
-          std::fwrite(data->data, 1, static_cast<size_t>(data->length), f);
-          std::fclose(f);
-          std::fprintf(
-              stderr, "[v8] code cache written: %d bytes\n", data->length);
-        }
-      }
+    // Made after the bundle has run, so the cache also holds the functions
+    // compiled during startup.
+    if (cacheFile && !accepted) {
+      saveCodeCache(*cacheFile, script->GetUnboundScript());
     }
     markJsActivity();
     return toJsi(result);
+  }
+
+  // The code cache of `bundle`, when it is large enough to be worth one.
+  // RN_GPUI_V8_CODE_CACHE names an exact file instead of the host's directory.
+  std::optional<CodeCacheFile> codeCacheFileFor(
+      const jsi::Buffer& bundle) const {
+    if (bundle.size() <= (1 << 20)) {
+      return std::nullopt;
+    }
+    if (const char* path = codeCacheOverride()) {
+      return CodeCacheFile::atPath(path);
+    }
+    if (codeCacheDirectory_.empty()) {
+      return std::nullopt;
+    }
+    return CodeCacheFile::inDirectory(
+        codeCacheDirectory_, bundle.data(), bundle.size());
+  }
+
+  static const char* codeCacheOverride() {
+    const char* path = std::getenv("RN_GPUI_V8_CODE_CACHE");
+    return path && *path ? path : nullptr;
+  }
+
+  void saveCodeCache(
+      const CodeCacheFile& file,
+      v8::Local<v8::UnboundScript> script) {
+    // A benchmark may quit right after the bundle has run.
+    if (codeCacheOverride()) {
+      const std::unique_ptr<v8::ScriptCompiler::CachedData> data(
+          v8::ScriptCompiler::CreateCodeCache(script));
+      if (data && file.write(*data)) {
+        std::fprintf(
+            stderr, "[v8] code cache written: %d bytes\n", data->length);
+      }
+      return;
+    }
+    codeCacheWriter_.reset();
+    codeCacheScript_.Reset(isolate_, script);
+    codeCacheWriter_ = std::make_unique<IdleCodeCacheWriter>(
+        file,
+        codeCacheDispatch_,
+        [this] {
+          Scope scope(*this);
+          std::unique_ptr<v8::ScriptCompiler::CachedData> data(
+              v8::ScriptCompiler::CreateCodeCache(
+                  codeCacheScript_.Get(isolate_)));
+          codeCacheScript_.Reset();
+          return data;
+        },
+        codeCacheTiming_.startupDelayMs,
+        codeCacheTiming_.quietMs);
   }
 
   v8::Local<v8::String> sourceString(
@@ -1832,6 +1882,11 @@ class V8Runtime final : public jsi::Runtime {
   ActivePressurePolicy activePressurePolicy_;
   std::shared_ptr<IdleCompactionState> idleState_;
   std::thread idleThread_;
+  std::filesystem::path codeCacheDirectory_;
+  std::function<void(std::function<void()>)> codeCacheDispatch_;
+  CodeCacheTiming codeCacheTiming_;
+  v8::Global<v8::UnboundScript> codeCacheScript_;
+  std::unique_ptr<IdleCodeCacheWriter> codeCacheWriter_;
 };
 
 } // namespace
@@ -1905,6 +1960,15 @@ void enableIdleCompaction(
     ActivePressureConfig activePressure) {
   static_cast<V8Runtime&>(runtime).enableIdleCompaction(
       std::move(dispatch), idleDelayMs, activePressure);
+}
+
+void enableCodeCache(
+    jsi::Runtime& runtime,
+    std::filesystem::path directory,
+    std::function<void(std::function<void()>)> dispatch,
+    CodeCacheTiming timing) {
+  static_cast<V8Runtime&>(runtime).enableCodeCache(
+      std::move(directory), std::move(dispatch), timing);
 }
 
 } // namespace rngpui::v8engine
