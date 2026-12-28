@@ -3,6 +3,8 @@
 #include <jsi/jsi.h>
 #include <v8.h>
 
+#include "V8CodeCache.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -78,13 +80,6 @@ void enableIdleCompaction(
     std::function<void(std::function<void()>)> dispatch,
     int64_t idleDelayMs,
     ActivePressureConfig activePressure = {});
-
-// When a new code cache is saved. Creating it blocks JavaScript for a moment,
-// so it waits until startup is over and JavaScript has nothing to do.
-struct CodeCacheTiming {
-  int64_t startupDelayMs = 5000;
-  int64_t quietMs = 500;
-};
 
 // Keeps V8's code cache for the app bundle in `directory`, one file for each
 // bundle and V8 build. `dispatch` runs a task on the JS thread. Call it before

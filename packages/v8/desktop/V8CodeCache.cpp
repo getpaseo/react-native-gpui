@@ -3,6 +3,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cinttypes>
 #include <climits>
@@ -197,14 +198,14 @@ void CodeCacheFile::removeOtherCaches() const {
   }
 }
 
-struct IdleCodeCacheWriter::State {
+struct CodeCacheWriter::State {
   // What became of the last task sent to the JS thread.
-  enum class Attempt { kNone, kNotQuiet, kCreated };
+  enum class Attempt { kNone, kTooEarly, kFinished };
 
   std::function<void(std::function<void()>)> dispatch;
-  int64_t startupDelayMs;
-  int64_t quietMs;
-  std::atomic<int64_t> lastActivityMs{steadyNowMs()};
+  CodeCacheTiming timing;
+  const int64_t startMs = steadyNowMs();
+  std::atomic<int64_t> lastActivityMs{startMs};
 
   std::mutex mutex;
   std::condition_variable changed;
@@ -217,22 +218,20 @@ struct IdleCodeCacheWriter::State {
   Create create;
 };
 
-IdleCodeCacheWriter::IdleCodeCacheWriter(
+CodeCacheWriter::CodeCacheWriter(
     CodeCacheFile file,
     std::function<void(std::function<void()>)> dispatch,
     Create create,
-    int64_t startupDelayMs,
-    int64_t quietMs)
+    CodeCacheTiming timing)
     : state_(std::make_shared<State>()) {
   state_->dispatch = std::move(dispatch);
   state_->create = std::move(create);
-  state_->startupDelayMs = startupDelayMs;
-  state_->quietMs = quietMs;
+  state_->timing = timing;
   thread_ = std::thread(
       [state = state_, file = std::move(file)] { run(state, file); });
 }
 
-IdleCodeCacheWriter::~IdleCodeCacheWriter() {
+CodeCacheWriter::~CodeCacheWriter() {
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->cancelled = true;
@@ -245,11 +244,11 @@ IdleCodeCacheWriter::~IdleCodeCacheWriter() {
   thread_.join();
 }
 
-void IdleCodeCacheWriter::noteJsActivity() {
+void CodeCacheWriter::noteJsActivity() {
   state_->lastActivityMs.store(steadyNowMs(), std::memory_order_relaxed);
 }
 
-void IdleCodeCacheWriter::run(
+void CodeCacheWriter::run(
     const std::shared_ptr<State>& state,
     const CodeCacheFile& file) {
   std::unique_lock<std::mutex> lock(state->mutex);
@@ -257,13 +256,16 @@ void IdleCodeCacheWriter::run(
     return state->changed.wait_for(
         lock, std::chrono::milliseconds(ms), [&] { return state->cancelled; });
   };
-  if (cancelledWithin(state->startupDelayMs)) {
+  if (cancelledWithin(state->timing.startupDelayMs)) {
     return;
   }
-  while (state->attempt != State::Attempt::kCreated) {
+  const int64_t deadline = state->startMs + state->timing.deadlineMs;
+  while (state->attempt != State::Attempt::kFinished) {
     const int64_t lastActivity =
         state->lastActivityMs.load(std::memory_order_relaxed);
-    const int64_t remaining = lastActivity + state->quietMs - steadyNowMs();
+    const int64_t remaining =
+        std::min(lastActivity + state->timing.quietMs, deadline) -
+        steadyNowMs();
     if (remaining > 0) {
       if (cancelledWithin(remaining)) {
         return;
@@ -272,17 +274,17 @@ void IdleCodeCacheWriter::run(
     }
     state->attempt = State::Attempt::kNone;
     lock.unlock();
-    state->dispatch([state, lastActivity] {
+    state->dispatch([state, lastActivity, deadline] {
       std::unique_ptr<CachedData> data;
-      auto attempt = State::Attempt::kNotQuiet;
+      auto attempt = State::Attempt::kTooEarly;
       {
         std::lock_guard<std::mutex> createLock(state->createMutex);
         // JavaScript queued before this task means it was not quiet after all.
-        if (state->create &&
-            state->lastActivityMs.load(std::memory_order_relaxed) ==
-                lastActivity) {
+        const bool quiet = state->lastActivityMs.load(
+                               std::memory_order_relaxed) == lastActivity;
+        if (state->create && (quiet || steadyNowMs() >= deadline)) {
           data = state->create();
-          attempt = State::Attempt::kCreated;
+          attempt = State::Attempt::kFinished;
         }
       }
       std::lock_guard<std::mutex> stateLock(state->mutex);

@@ -54,26 +54,36 @@ class CodeCacheFile {
   bool ownsDirectory_;
 };
 
-// Saves a code cache after startup. It waits for `startupDelayMs`, then for
-// JavaScript to be quiet for `quietMs`, creates the cache on the JS thread and
+// When a new code cache is made, counted from the end of the bundle's run.
+// Making it blocks JavaScript for a moment, so it waits for `startupDelayMs`
+// and then for JavaScript to be quiet for `quietMs`. JavaScript that stays busy
+// is interrupted at `deadlineMs`, because V8 discards the startup functions'
+// bytecode when it waits too long.
+struct CodeCacheTiming {
+  int64_t startupDelayMs = 5000;
+  int64_t quietMs = 500;
+  int64_t deadlineMs = 8000;
+};
+
+// Saves one code cache after startup. It creates the cache on the JS thread and
 // writes the file on its own thread.
-class IdleCodeCacheWriter {
+class CodeCacheWriter {
  public:
+  // Returns null when there is nothing worth saving.
   using Create =
       std::function<std::unique_ptr<v8::ScriptCompiler::CachedData>()>;
 
-  IdleCodeCacheWriter(
+  CodeCacheWriter(
       CodeCacheFile file,
       std::function<void(std::function<void()>)> dispatch,
       Create create,
-      int64_t startupDelayMs,
-      int64_t quietMs);
+      CodeCacheTiming timing);
 
   // Cancels a save that has not started. `create` is not called afterwards.
-  ~IdleCodeCacheWriter();
+  ~CodeCacheWriter();
 
-  IdleCodeCacheWriter(const IdleCodeCacheWriter&) = delete;
-  IdleCodeCacheWriter& operator=(const IdleCodeCacheWriter&) = delete;
+  CodeCacheWriter(const CodeCacheWriter&) = delete;
+  CodeCacheWriter& operator=(const CodeCacheWriter&) = delete;
 
   void noteJsActivity();
 

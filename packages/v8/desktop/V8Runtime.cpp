@@ -527,6 +527,15 @@ class V8Runtime final : public jsi::Runtime {
     hostObjectTemplate->SetHandler(v8::IndexedPropertyHandlerConfiguration(
         &hostObjectGetIndex, &hostObjectSetIndex, &hostObjectQueryIndex));
     hostObjectTemplate_.Reset(isolate_, hostObjectTemplate);
+    isolate_->AddGCEpilogueCallback(
+        [](v8::Isolate*, v8::GCType, v8::GCCallbackFlags flags, void* data) {
+          // V8 does not age functions in a forced one, such as DevTools'.
+          if (!(flags & v8::kGCCallbackFlagForced)) {
+            static_cast<V8Runtime*>(data)->majorCollections_++;
+          }
+        },
+        this,
+        v8::kGCTypeMarkSweepCompact);
   }
 
   ~V8Runtime() override {
@@ -1046,11 +1055,13 @@ class V8Runtime final : public jsi::Runtime {
                          : "rejected",
           cacheSize);
     }
+    const int collectionsBeforeRun = majorCollections_;
     v8::Local<v8::Value> result = check(script->Run(ctx), tc);
     // Made after the bundle has run, so the cache also holds the functions
     // compiled during startup.
     if (cacheFile && !accepted) {
-      saveCodeCache(*cacheFile, script->GetUnboundScript());
+      saveCodeCache(
+          *cacheFile, script->GetUnboundScript(), collectionsBeforeRun);
     }
     markJsActivity();
     return toJsi(result);
@@ -1080,7 +1091,8 @@ class V8Runtime final : public jsi::Runtime {
 
   void saveCodeCache(
       const CodeCacheFile& file,
-      v8::Local<v8::UnboundScript> script) {
+      v8::Local<v8::UnboundScript> script,
+      int collectionsBeforeRun) {
     // A benchmark may quit right after the bundle has run.
     if (codeCacheOverride()) {
       const std::unique_ptr<v8::ScriptCompiler::CachedData> data(
@@ -1093,20 +1105,31 @@ class V8Runtime final : public jsi::Runtime {
     }
     codeCacheWriter_.reset();
     codeCacheScript_.Reset(isolate_, script);
-    codeCacheWriter_ = std::make_unique<IdleCodeCacheWriter>(
+    codeCacheWriter_ = std::make_unique<CodeCacheWriter>(
         file,
         codeCacheDispatch_,
-        [this] {
+        [this, collectionsBeforeRun] {
           Scope scope(*this);
-          std::unique_ptr<v8::ScriptCompiler::CachedData> data(
-              v8::ScriptCompiler::CreateCodeCache(
-                  codeCacheScript_.Get(isolate_)));
+          std::unique_ptr<v8::ScriptCompiler::CachedData> data;
+          if (majorCollections_ - collectionsBeforeRun <
+              kCollectionsUntilBytecodeIsDiscarded) {
+            data.reset(v8::ScriptCompiler::CreateCodeCache(
+                codeCacheScript_.Get(isolate_)));
+          } else {
+            std::fprintf(
+                stderr,
+                "[v8] code cache not saved: startup bytecode was discarded\n");
+          }
           codeCacheScript_.Reset();
           return data;
         },
-        codeCacheTiming_.startupDelayMs,
-        codeCacheTiming_.quietMs);
+        codeCacheTiming_);
   }
+
+  // V8 discards a function's bytecode in the sixth major collection since it
+  // last ran (--bytecode-old-age). A cache made after that is missing startup
+  // functions, yet V8 would accept it on every later launch.
+  static constexpr int kCollectionsUntilBytecodeIsDiscarded = 6;
 
   v8::Local<v8::String> sourceString(
       const std::shared_ptr<const jsi::Buffer>& buffer,
@@ -1886,7 +1909,8 @@ class V8Runtime final : public jsi::Runtime {
   std::function<void(std::function<void()>)> codeCacheDispatch_;
   CodeCacheTiming codeCacheTiming_;
   v8::Global<v8::UnboundScript> codeCacheScript_;
-  std::unique_ptr<IdleCodeCacheWriter> codeCacheWriter_;
+  std::unique_ptr<CodeCacheWriter> codeCacheWriter_;
+  int majorCollections_ = 0;
 };
 
 } // namespace

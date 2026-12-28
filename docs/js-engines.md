@@ -55,8 +55,10 @@ belong to one app because the engine keeps only the current bundle's cache in it
 `code_cache_dir(None)` turns the cache off.
 
 The directory can be deleted at any time; the next launch compiles from source and
-saves a new cache about five seconds after startup, once JavaScript is quiet. An app
-that quits sooner tries again on its next launch.
+saves a new cache once JavaScript is quiet, five to eight seconds after startup. If
+JavaScript stays busy, saving interrupts it once at eight seconds, for about 40 ms
+with an 11 MB cache on an M6 Mac. An app that quits sooner tries again on its next
+launch, and so does one that has already lost startup bytecode to garbage collection.
 
 For tests and benchmarks, `RN_GPUI_V8_CODE_CACHE=<file>` uses exactly that file and
 writes it as soon as the bundle has run. It is not tied to one bundle: delete the
