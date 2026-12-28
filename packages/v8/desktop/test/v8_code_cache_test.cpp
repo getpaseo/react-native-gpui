@@ -74,7 +74,7 @@ launchApp(const fs::path& directory, const fs::path& bundle, bool idle) {
   const auto snapshot = [&] {
     std::set<std::pair<std::string, ino_t>> files;
     for (const auto& path : filesIn(directory)) {
-      struct stat info{};
+      struct stat info;
       if (path.extension() == ".v8cache" && ::stat(path.c_str(), &info) == 0) {
         files.emplace(path.string(), info.st_ino);
       }
