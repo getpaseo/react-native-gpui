@@ -90,9 +90,37 @@ impl Drop for AppMenuGlobal {
     }
 }
 
+struct UnhandledEditPress(bool);
+
+impl gpui::Global for UnhandledEditPress {}
+
+fn unhandled_edit_press(cx: &App) -> bool {
+    cx.try_global::<UnhandledEditPress>()
+        .is_some_and(|flag| flag.0)
+}
+
+/// Consumes an unhandled Undo/Redo accelerator fallthrough at the end of bubble
+/// key-down dispatch so macOS AppKit does not fall back to `NSApp.mainMenu`
+/// (which would flash the Edit menu and re-dispatch `MenuEditAction`).
+pub(crate) fn consume_unhandled_edit_press(cx: &mut App) -> bool {
+    if !unhandled_edit_press(cx) {
+        return false;
+    }
+    cx.set_global(UnhandledEditPress(false));
+    true
+}
+
+fn in_app_context(window: &gpui::Window) -> bool {
+    let stack = window.context_stack();
+    gpui::KeyBindingContextPredicate::parse(crate::desktop::keymap::APP_CONTEXT)
+        .ok()
+        .is_some_and(|predicate| predicate.depth_of(&stack).is_some())
+}
+
 pub fn install(cx: &mut App, app_name: &str, dev_menu: bool) {
     cx.set_global(DevMenuEnabled(dev_menu));
     cx.set_global(AppMenuGlobal::new(app_name.to_string()));
+    cx.set_global(UnhandledEditPress(false));
     let model = default_menu(app_name);
     let _ = apply(cx, model, false);
     cx.on_action(|action: &MenuAccelerator, cx: &mut App| {
@@ -103,7 +131,7 @@ pub fn install(cx: &mut App, app_name: &str, dev_menu: bool) {
         trigger_item(cx, &action.id);
     });
     cx.on_action(|action: &MenuEditAction, cx: &mut App| {
-        if crate::extensions::interactive::claimed_press(cx) {
+        if crate::extensions::interactive::claimed_press(cx) || unhandled_edit_press(cx) {
             cx.propagate();
             return;
         }
@@ -121,6 +149,7 @@ pub fn install(cx: &mut App, app_name: &str, dev_menu: bool) {
     // because a window with no focused element has no dispatch path for the
     // keymap to resolve, and a global shortcut must work in that state too.
     let interceptor = cx.intercept_keystrokes(|event, window, cx| {
+        cx.set_global(UnhandledEditPress(false));
         if crate::extensions::interactive::claims(window, &event.keystroke, cx) {
             return;
         }
@@ -198,6 +227,13 @@ pub fn handle_accelerator(
     let handle: gpui::AnyWindowHandle = window.window_handle().into();
     match action {
         AcceleratorAction::Press(id) => emit_menu_press(cx, &id),
+        AcceleratorAction::Edit(ref kind) if matches!(kind.as_str(), "undo" | "redo") => {
+            if !perform_edit_in_window(cx, window, kind) && in_app_context(window) {
+                cx.set_global(UnhandledEditPress(true));
+                cx.defer(|cx| cx.set_global(UnhandledEditPress(false)));
+                return false;
+            }
+        }
         AcceleratorAction::Edit(kind) => perform_edit(cx, &kind, Some(handle)),
         AcceleratorAction::Host(kind) => perform_host_action(cx, &kind, Some(handle)),
         AcceleratorAction::Dev(id) => perform_dev_action(cx, id),
@@ -1092,6 +1128,24 @@ fn replace_accelerator_bindings(
             accelerators.push((parsed, action));
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let has_redo = accelerators
+            .iter()
+            .any(|(_, action)| matches!(action, AcceleratorAction::Edit(kind) if kind == "redo"));
+        if has_redo {
+            if let Ok(ctrl_y) =
+                gpui::Keystroke::parse_with_os("ctrl-y", crate::desktop::keymap::host_os())
+            {
+                let already_bound = accelerators.iter().any(|(bound, _)| {
+                    ctrl_y.should_match(&gpui::KeybindingKeystroke::from_keystroke(bound.clone()))
+                });
+                if !already_bound {
+                    accelerators.push((ctrl_y, AcceleratorAction::Edit("redo".to_string())));
+                }
+            }
+        }
+    }
     cx.bind_keys(new_bindings);
     cx.key_bindings()
         .borrow_mut()
@@ -1352,42 +1406,32 @@ fn active_window_key(cx: &App) -> Option<u32> {
         .find(|key| windows.0.get(*key).map(|entry| entry.handle) == Some(handle))
 }
 
-/// Must not be called from inside a window update: a nested `update_window`
-/// fails.
-fn focused_text_input(
-    cx: &mut App,
-    window: gpui::AnyWindowHandle,
+fn focused_text_input_in_window(
+    window: &gpui::Window,
+    cx: &App,
 ) -> Option<(i32, Entity<RNBoundaryView>)> {
     let debug = std::env::var_os("RN_GPUI_DEBUG_DESKTOP").is_some();
-    let result = window.update(cx, |_root, window, cx| {
-        let focused = window.focused(cx)?;
-        let store = store_from(cx)?;
-        let found = {
-            let store = store.read(cx);
-            let tree = store.tree.borrow();
-            let tag = tree.nodes.iter().find_map(|(&tag, node)| {
-                (node.component == "TextInput"
-                    && tree.nearest_focus_handle(tag).as_ref() == Some(&focused))
-                .then_some(tag)
-            })?;
-            let boundary = tree.boundaries.get(&tag)?.clone();
-            Some((tag, boundary))
-        };
-        if debug {
-            log::info!(
-                "[desktop][menu] focused node found={} (store nodes={})",
-                found.is_some(),
-                store.read(cx).tree.borrow().nodes.len()
-            );
-        }
-        found
-    });
-    if let Err(error) = &result {
-        if debug {
-            log::info!("[desktop][menu] focus lookup failed: {error:?}");
-        }
+    let focused = window.focused(cx)?;
+    let store = store_from(cx)?;
+    let store = store.read(cx);
+    let tree = store.tree.borrow();
+    let found = tree
+        .nodes
+        .iter()
+        .find_map(|(&tag, node)| {
+            (node.component == "TextInput"
+                && tree.nearest_focus_handle(tag).as_ref() == Some(&focused))
+            .then_some(tag)
+        })
+        .and_then(|tag| Some((tag, tree.boundaries.get(&tag)?.clone())));
+    if debug {
+        log::info!(
+            "[desktop][menu] focused node found={} (store nodes={})",
+            found.is_some(),
+            tree.nodes.len()
+        );
     }
-    result.ok().flatten()
+    found
 }
 
 /// Runs a standard menu role, as a menu item or accelerator would.
@@ -1445,64 +1489,76 @@ pub fn perform_role(cx: &mut App, role: &str) -> DesktopResult {
     Ok(json!({"role": role}))
 }
 
+fn perform_edit_in_window(cx: &mut App, window: &mut gpui::Window, kind: &str) -> bool {
+    let debug = std::env::var_os("RN_GPUI_DEBUG_DESKTOP").is_some();
+    if crate::extensions::input::EditCommand::from_kind(kind).is_some_and(|command| {
+        crate::extensions::interactive::edit_focused_in_window(command, window, cx)
+    }) {
+        return true;
+    }
+    if let Some((tag, boundary)) = focused_text_input_in_window(window, cx) {
+        let tree = boundary.read(cx).tree.clone();
+        if matches!(kind, "undo" | "redo")
+            && !crate::builtins::textinput::input::is_editable_by_tag(&tree, tag)
+        {
+            return false;
+        }
+        match kind {
+            "undo" => {
+                crate::builtins::textinput::input::undo_by_tag(&tree, tag, window, cx);
+            }
+            "redo" => {
+                crate::builtins::textinput::input::redo_by_tag(&tree, tag, window, cx);
+            }
+            "copy" => {
+                crate::builtins::textinput::input::copy_selection_by_tag(&tree, tag, cx);
+            }
+            "cut" => {
+                crate::builtins::textinput::input::cut_selection_by_tag(&tree, tag, window, cx);
+            }
+            "paste" | "pasteWithoutFormatting" => {
+                crate::builtins::textinput::input::paste_clipboard_by_tag(&tree, tag, window, cx);
+            }
+            "selectAll" => {
+                crate::builtins::textinput::input::select_all_by_tag(&tree, tag, window, cx);
+            }
+            _ => return false,
+        }
+        if debug {
+            if let Some(node) = tree.borrow().nodes.get(&tag) {
+                log::info!(
+                    "[desktop][menu] edit {kind} on {} selection={:?}",
+                    node.component,
+                    node.input().selection
+                );
+            }
+        }
+        return true;
+    }
+    if crate::extensions::input::EditCommand::from_kind(kind)
+        .is_some_and(|command| crate::builtins::text_select::edit_active(command, cx))
+    {
+        return true;
+    }
+    if debug {
+        log::info!("[desktop][menu] edit {kind}: no focused text input");
+    }
+    false
+}
+
 pub(crate) fn perform_edit(cx: &mut App, kind: &str, handle: Option<gpui::AnyWindowHandle>) {
     let kind = kind.to_string();
     // Deferred: the action is dispatched from inside a window update, and GPUI
     // forbids re-entering the same window.
     cx.defer(move |cx| {
-        let debug = std::env::var_os("RN_GPUI_DEBUG_DESKTOP").is_some();
         let Some(window) = handle
             .or_else(|| cx.active_window())
             .or_else(|| crate::desktop::windows::main_window_handle(cx))
         else {
             return;
         };
-        if crate::extensions::input::EditCommand::from_kind(&kind).is_some_and(|command| {
-            crate::extensions::interactive::edit_focused(command, window, cx)
-        }) {
-            return;
-        }
-        let Some((tag, boundary)) = focused_text_input(cx, window) else {
-            // Whatever holds the text selection takes the command when no input
-            // is focused.
-            if crate::extensions::input::EditCommand::from_kind(&kind)
-                .is_some_and(|command| crate::builtins::text_select::edit_active(command, cx))
-            {
-                return;
-            }
-            if debug {
-                log::info!("[desktop][menu] edit {kind}: no focused text input");
-            }
-            return;
-        };
         let _ = window.update(cx, move |_root, window, cx| {
-            let tree = boundary.read(cx).tree.clone();
-            match kind.as_str() {
-                "copy" => {
-                    crate::builtins::textinput::input::copy_selection_by_tag(&tree, tag, cx);
-                }
-                "cut" => {
-                    crate::builtins::textinput::input::cut_selection_by_tag(&tree, tag, window, cx);
-                }
-                "paste" | "pasteWithoutFormatting" => {
-                    crate::builtins::textinput::input::paste_clipboard_by_tag(
-                        &tree, tag, window, cx,
-                    );
-                }
-                "selectAll" => {
-                    crate::builtins::textinput::input::select_all_by_tag(&tree, tag, window, cx);
-                }
-                _ => {}
-            }
-            if debug {
-                if let Some(node) = tree.borrow().nodes.get(&tag) {
-                    log::info!(
-                        "[desktop][menu] edit {kind} on {} selection={:?}",
-                        node.component,
-                        node.input().selection
-                    );
-                }
-            }
+            perform_edit_in_window(cx, window, &kind);
         });
     });
 }
@@ -1648,5 +1704,194 @@ mod tests {
             matched,
             "menu accelerator must still match when platform keystroke sets key_char"
         );
+    }
+
+    #[gpui::test]
+    fn undo_and_redo_fall_through_to_top_key_down_when_no_editable_input_is_focused(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::store::test_support::{
+            activate, apply, create, draw, focus_node, insert, store_with_root,
+        };
+        use gpui::AppContext as _;
+        use rn_gpui_sys::ffi::RectF;
+
+        cx.update(|app| install(app, "Tester", false));
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+
+        let mut view = create(10, "View");
+        view.view.focusable = true;
+        view.view.accessibility_responds_to_interaction = true;
+        view.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 200.0,
+        };
+        apply(cx, &store, vec![view, insert(10, -1)]);
+        draw(cx, window);
+        focus_node(cx, &store, window, 10);
+        cx.read_entity(&store, |store, _| store.host.take_dispatched_events());
+
+        for keys in ["secondary-z", "secondary-shift-z"] {
+            let stroke =
+                gpui::Keystroke::parse_with_os(keys, crate::desktop::keymap::host_os()).unwrap();
+            let result = cx
+                .update_window(window, |_, window, app| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                            keystroke: stroke,
+                            is_held: false,
+                            prefer_character_input: false,
+                        }),
+                        app,
+                    )
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let events = cx.read_entity(&store, |store, _| store.host.take_dispatched_events());
+            assert!(
+                events
+                    .iter()
+                    .any(|(tag, name, _)| *tag == 10 && name == "topKeyDown"),
+                "{keys} must fall through to topKeyDown when no editable TextInput is focused; got {events:?}"
+            );
+            assert!(
+                !result.propagate,
+                "{keys} must stop propagation after bubble dispatch so AppKit does not re-dispatch via mainMenu"
+            );
+            assert!(
+                !cx.update(|app| unhandled_edit_press(app)),
+                "unhandled_edit_press flag must be consumed during bubble dispatch"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn undo_is_consumed_by_focused_editable_text_input_and_falls_through_when_readonly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::store::test_support::{
+            activate, apply, create, draw, focus_node, insert, op, store_with_root,
+        };
+        use gpui::AppContext as _;
+        use rn_gpui_sys::ffi::{MountKind, RectF};
+
+        cx.update(|app| install(app, "Tester", false));
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+
+        let mut root_view = create(10, "View");
+        root_view.view.focusable = true;
+        root_view.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 300.0,
+            h: 200.0,
+        };
+        let mut input = create(11, "TextInput");
+        input.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 40.0,
+        };
+        input.extension_props_json =
+            serde_json::json!({"text": "", "editable": true, "eventCount": 0}).to_string();
+        apply(
+            cx,
+            &store,
+            vec![root_view, insert(10, -1), input, insert(11, 10)],
+        );
+        draw(cx, window);
+        focus_node(cx, &store, window, 11);
+        cx.read_entity(&store, |store, _| store.host.take_dispatched_events());
+
+        // Editable TextInput (even with empty undo stack) consumes secondary-z.
+        let stroke =
+            gpui::Keystroke::parse_with_os("secondary-z", crate::desktop::keymap::host_os())
+                .unwrap();
+        cx.update_window(window, |_, window, app| {
+            window.dispatch_keystroke(stroke.clone(), app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let events = cx.read_entity(&store, |store, _| store.host.take_dispatched_events());
+        assert!(
+            !events.iter().any(|(_, name, _)| name == "topKeyDown"),
+            "editable TextInput must consume secondary-z instead of bubbling to topKeyDown; got {events:?}"
+        );
+
+        // Once read-only (editable=false), secondary-z falls through to topKeyDown.
+        let mut readonly = op(MountKind::Update);
+        readonly.tag = 11;
+        readonly.component = "TextInput".into();
+        readonly.props_changed = true;
+        readonly.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 40.0,
+        };
+        readonly.extension_props_json =
+            serde_json::json!({"text": "", "editable": false, "eventCount": 0}).to_string();
+        apply(cx, &store, vec![readonly]);
+        draw(cx, window);
+        cx.read_entity(&store, |store, _| store.host.take_dispatched_events());
+
+        cx.update_window(window, |_, window, app| {
+            window.dispatch_keystroke(stroke, app);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let events = cx.read_entity(&store, |store, _| store.host.take_dispatched_events());
+        assert!(
+            events.iter().any(|(_, name, _)| name == "topKeyDown"),
+            "read-only TextInput must let secondary-z fall through to topKeyDown; got {events:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn undo_and_redo_stop_propagation_when_nothing_is_focused(cx: &mut gpui::TestAppContext) {
+        use crate::store::test_support::{activate, draw, store_with_root};
+        use gpui::AppContext as _;
+
+        cx.update(|app| install(app, "Tester", false));
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+        draw(cx, window);
+        cx.update_window(window, |_, window, app| window.blur(app))
+            .unwrap();
+        cx.run_until_parked();
+
+        for keys in ["secondary-z", "secondary-shift-z"] {
+            let stroke =
+                gpui::Keystroke::parse_with_os(keys, crate::desktop::keymap::host_os()).unwrap();
+            let result = cx
+                .update_window(window, |_, window, app| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                            keystroke: stroke,
+                            is_held: false,
+                            prefer_character_input: false,
+                        }),
+                        app,
+                    )
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(
+                !result.propagate,
+                "{keys} must stop propagation when nothing is focused so AppKit does not fall back to mainMenu"
+            );
+            assert!(
+                !cx.update(|app| unhandled_edit_press(app)),
+                "unhandled_edit_press must remain false when window_root is not on dispatch_path"
+            );
+        }
     }
 }

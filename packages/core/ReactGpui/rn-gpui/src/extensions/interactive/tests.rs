@@ -538,10 +538,23 @@ fn edit_commands_reach_the_component_without_a_text_selection(cx: &mut TestAppCo
         ("secondary-c", "Copy"),
         ("secondary-x", "Cut"),
         ("secondary-a", "SelectAll"),
+        ("secondary-z", "Undo"),
+        ("secondary-shift-z", "Redo"),
     ] {
         app.press(cx, key);
         assert_eq!(take_log(), vec![format!("edit {command}")], "{key}");
     }
+
+    HANDLES_EDITS.set(false);
+    app.take_events(cx);
+    app.press(cx, "secondary-z");
+    assert_eq!(take_log(), vec!["edit Undo"]);
+    assert!(
+        app.take_events(cx)
+            .iter()
+            .any(|event| event == &format!("topKeyDown {STUB}")),
+        "declined Undo must fall through to topKeyDown"
+    );
 }
 
 #[gpui::test]

@@ -182,6 +182,7 @@ impl FocusRegistry {
                     node.focus_visible.set(false);
                     has_text_color_style = node.has_text_color_style();
                     if is_text_input {
+                        node.input_mut().on_blur();
                         Some((node.input().text.clone(), node.input().event_count))
                     } else {
                         None

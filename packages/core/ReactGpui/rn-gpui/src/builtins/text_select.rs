@@ -344,19 +344,23 @@ pub(crate) fn edit_active(
             .and_then(|renderer| Some((tree_ref.renderer_node(tag, &*renderer)?, renderer)))
     };
     if let Some((component, renderer)) = hosted {
-        if renderer.on_edit_command(&component, command, cx) {
+        let repainted = renderer.on_edit_command(&component, command, cx);
+        if repainted {
             notify_tag(&tree, tag, cx);
         }
-        return true;
+        return repainted || !matches!(command, EditCommand::Undo | EditCommand::Redo);
     }
     match command {
         EditCommand::Copy => {
             copy_active(cx);
+            true
         }
-        EditCommand::SelectAll => select_all(tag, cx),
-        _ => {}
+        EditCommand::SelectAll => {
+            select_all(tag, cx);
+            true
+        }
+        _ => false,
     }
-    true
 }
 
 /// The tag holding the selection, for the menu's Copy and Select All.

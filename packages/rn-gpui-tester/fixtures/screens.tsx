@@ -386,6 +386,11 @@ export const renderScreen: Record<
       require('./components/TextInputProgrammaticWritesFixture').default,
       props,
     ),
+  'textinput-undo-redo': props =>
+    React.createElement(
+      require('./components/TextInputUndoRedoFixture').default,
+      props,
+    ),
   'scroll-reserve': props =>
     React.createElement(
       require('./components/ScrollReserveFixture').default,
