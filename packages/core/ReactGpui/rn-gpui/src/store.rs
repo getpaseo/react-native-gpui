@@ -2569,7 +2569,12 @@ impl Render for SurfaceRootView {
             .flex()
             .flex_col()
             .relative()
-            .key_context(app_context);
+            .key_context(app_context)
+            .on_key_down(|_event, _window, cx| {
+                if crate::desktop::app_menu::consume_unhandled_edit_press(cx) {
+                    cx.stop_propagation();
+                }
+            });
         if let Some(tooltip) = crate::tooltip::drawn_element(window) {
             window_root = window_root.child(tooltip);
         }

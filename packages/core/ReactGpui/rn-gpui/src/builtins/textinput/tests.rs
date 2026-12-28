@@ -2005,3 +2005,688 @@ fn finder_external_paths_directory_only_skips_top_paste_and_falls_back_to_text(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn update_input_props(input: &Input, cx: &mut TestAppContext, props: serde_json::Value) {
+    let mut update = op(MountKind::Update);
+    update.tag = 1;
+    update.component = "TextInput".into();
+    update.props_changed = true;
+    update.frame = rn_gpui_sys::ffi::RectF {
+        x: 0.0,
+        y: 0.0,
+        w: 240.0,
+        h: 80.0,
+    };
+    update.extension_props_json = props.to_string();
+    apply(cx, &input.store, vec![update]);
+    draw(cx, input.window);
+}
+
+fn event_count(input: &Input, cx: &mut TestAppContext) -> i32 {
+    cx.read_entity(&input.store, |store, _| {
+        store.tree.borrow().nodes[&1].input().event_count
+    })
+}
+
+fn type_chars(input: &Input, cx: &mut TestAppContext, text: &str) {
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        input.type_text(cx, ch.encode_utf8(&mut buf));
+    }
+}
+
+#[gpui::test]
+fn undo_and_redo_typing_with_word_and_time_boundaries(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    type_chars(&input, cx, "hello ");
+    type_chars(&input, cx, "world");
+    assert_eq!(input.text(cx), "hello world");
+    let before_undo_ec = event_count(&input, cx);
+    input.take_events(cx);
+
+    // Fallback shortcut in boundary_view (no AppMenu installed): word boundary
+    // splits "hello " from "world".
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "hello ");
+    assert_eq!(input.caret(cx), 6);
+    let events = input.take_events(cx);
+    let change = events
+        .iter()
+        .find(|(name, _)| name == "topChange")
+        .expect("undo must emit topChange");
+    assert_eq!(change.1["text"], "hello ");
+    assert_eq!(change.1["eventCount"], before_undo_ec + 1);
+    assert!(
+        events.iter().any(|(name, _)| name == "topSelectionChange"),
+        "undo must emit topSelectionChange"
+    );
+
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "");
+    assert_eq!(input.caret(cx), 0);
+
+    // Redo restores step by step.
+    input.press(cx, "secondary-shift-z");
+    assert_eq!(input.text(cx), "hello ");
+    assert_eq!(input.caret(cx), 6);
+
+    input.press(cx, "secondary-shift-z");
+    assert_eq!(input.text(cx), "hello world");
+    assert_eq!(input.caret(cx), 11);
+
+    // Pausing beyond the coalesce window starts a fresh typing group.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1500));
+    type_chars(&input, cx, "!");
+    assert_eq!(input.text(cx), "hello world!");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "hello world");
+}
+
+#[gpui::test]
+fn undo_and_redo_deleting_paste_cut_newline_and_selection_replace(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "abcdef",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    // Contiguous backspace burst coalesces into one undo step.
+    input.press(cx, "backspace");
+    input.press(cx, "backspace");
+    assert_eq!(input.text(cx), "abcd");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "abcdef");
+    assert_eq!(input.caret(cx), 6);
+
+    // Contiguous forward-delete burst coalesces into one undo step.
+    input.select(1..1, cx);
+    input.press(cx, "delete");
+    input.press(cx, "delete");
+    assert_eq!(input.text(cx), "adef");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "abcdef");
+    assert_eq!(input.caret(cx), 1);
+
+    // Paste is a standalone step.
+    input.select(6..6, cx);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(" XYZ".to_string()));
+    input.press(cx, "secondary-v");
+    assert_eq!(input.text(cx), "abcdef XYZ");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "abcdef");
+
+    // Cut is a standalone step.
+    input.select(2..5, cx);
+    input.press(cx, "secondary-x");
+    assert_eq!(input.text(cx), "abf");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "abcdef");
+    assert_eq!(input.selection(cx).0, 2..5);
+
+    // Selection-replace is a standalone step.
+    input.type_text(cx, "Z");
+    assert_eq!(input.text(cx), "abZf");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "abcdef");
+    assert_eq!(input.selection(cx).0, 2..5);
+
+    // Newline insert is a standalone step, and new edits clear redo.
+    input.select(6..6, cx);
+    input.press(cx, "enter");
+    assert_eq!(input.text(cx), "abcdef\n");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "abcdef");
+    // Typing clears redo stack.
+    input.type_text(cx, "!");
+    assert_eq!(input.text(cx), "abcdef!");
+    input.press(cx, "secondary-shift-z");
+    assert_eq!(
+        input.text(cx),
+        "abcdef!",
+        "redo stack must clear after a new edit"
+    );
+}
+
+#[gpui::test]
+fn undo_and_redo_with_app_menu_installed_and_non_macos_ctrl_y(cx: &mut TestAppContext) {
+    cx.update(|app| crate::desktop::app_menu::install(app, "Tester", false));
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    type_chars(&input, cx, "alpha");
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(" beta".to_string()));
+    input.press(cx, "secondary-v");
+    cx.run_until_parked();
+    assert_eq!(input.text(cx), "alpha beta");
+
+    let ec_before = event_count(&input, cx);
+    input.take_events(cx);
+
+    input.press(cx, "secondary-z");
+    cx.run_until_parked();
+    assert_eq!(input.text(cx), "alpha");
+    let events = input.take_events(cx);
+    assert!(events.iter().any(|(n, p)| n == "topChange"
+        && p["text"] == "alpha"
+        && p["eventCount"] == ec_before + 1));
+
+    input.press(cx, "secondary-shift-z");
+    cx.run_until_parked();
+    assert_eq!(input.text(cx), "alpha beta");
+
+    // Menu bar role dispatch (Edit -> Undo / Edit -> Redo).
+    cx.update(|app| {
+        crate::desktop::app_menu::perform_role(app, "undo").unwrap();
+    });
+    cx.run_until_parked();
+    assert_eq!(input.text(cx), "alpha");
+
+    if !MAC {
+        input.press(cx, "ctrl-y");
+        cx.run_until_parked();
+        assert_eq!(input.text(cx), "alpha beta");
+    } else {
+        cx.update(|app| {
+            crate::desktop::app_menu::perform_role(app, "redo").unwrap();
+        });
+        cx.run_until_parked();
+        assert_eq!(input.text(cx), "alpha beta");
+    }
+}
+
+#[gpui::test]
+fn controlled_echo_preserves_redo_and_controlled_transform_does_not_loop(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    // 1. Controlled unchanged echo preserves redo stack.
+    type_chars(&input, cx, "hello");
+    let ec = event_count(&input, cx);
+    update_input_props(
+        &input,
+        cx,
+        serde_json::json!({"text": "hello", "multiline": true, "eventCount": ec}),
+    );
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "");
+    let ec_undo = event_count(&input, cx);
+    update_input_props(
+        &input,
+        cx,
+        serde_json::json!({"text": "", "multiline": true, "eventCount": ec_undo}),
+    );
+    input.press(cx, "secondary-shift-z");
+    assert_eq!(
+        input.text(cx),
+        "hello",
+        "unchanged controlled echo must preserve redo stack"
+    );
+
+    // 2. Controlled .toUpperCase() transform does not get stuck in an undo loop.
+    let upper = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    for (typed, transformed) in [("a", "A"), ("b", "AB")] {
+        upper.type_text(cx, typed);
+        let ec = event_count(&upper, cx);
+        let tree = upper.store.read_with(cx, |s, _| s.tree.clone());
+        cx.update_window(upper.window, |_, window, app| {
+            set_text_and_selection_by_tag(&tree, 1, ec, Some(transformed), None, window, app);
+        })
+        .unwrap();
+        update_input_props(
+            &upper,
+            cx,
+            serde_json::json!({"text": transformed, "multiline": true, "eventCount": ec}),
+        );
+    }
+    assert_eq!(upper.text(cx), "AB");
+
+    // Undo once: must go straight to "" (never bounce back to "a" or "Ab"!).
+    upper.press(cx, "secondary-z");
+    assert_eq!(upper.text(cx), "");
+    // Simulate controlled onChangeText("") -> "".toUpperCase() == "" echo.
+    let ec = event_count(&upper, cx);
+    update_input_props(
+        &upper,
+        cx,
+        serde_json::json!({"text": "", "multiline": true, "eventCount": ec}),
+    );
+    // Redo restores canonical "AB".
+    upper.press(cx, "secondary-shift-z");
+    assert_eq!(upper.text(cx), "AB");
+
+    // 3. Controlled rejecting transform (stripping invalid char after a pause)
+    // does not leave a no-op undo entry.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1500));
+    upper.type_text(cx, "1");
+    let ec = event_count(&upper, cx);
+    let tree = upper.store.read_with(cx, |s, _| s.tree.clone());
+    cx.update_window(upper.window, |_, window, app| {
+        set_text_and_selection_by_tag(&tree, 1, ec, Some("AB"), None, window, app);
+    })
+    .unwrap();
+    assert_eq!(upper.text(cx), "AB");
+    upper.press(cx, "secondary-z");
+    assert_eq!(
+        upper.text(cx),
+        "",
+        "rejected keystroke must not leave a duplicate snapshot on top of undo stack"
+    );
+}
+
+#[gpui::test]
+fn imperative_set_text_and_clear_are_undoable_in_one_step(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    // @file insertion via set_text_and_selection_by_tag with selection.
+    type_chars(&input, cx, "check @f");
+    let ec = event_count(&input, cx);
+    update_input_props(
+        &input,
+        cx,
+        serde_json::json!({"text": "check @f", "multiline": true, "eventCount": ec}),
+    );
+    let tree = input.store.read_with(cx, |s, _| s.tree.clone());
+    cx.update_window(input.window, |_, window, app| {
+        set_text_and_selection_by_tag(
+            &tree,
+            1,
+            ec,
+            Some("check @src/app.ts "),
+            Some(18..18),
+            window,
+            app,
+        );
+    })
+    .unwrap();
+    assert_eq!(input.text(cx), "check @src/app.ts ");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "check @f");
+    assert_eq!(input.caret(cx), 8);
+
+    // Up-arrow recall (settled input, selection None).
+    let ec = event_count(&input, cx);
+    update_input_props(
+        &input,
+        cx,
+        serde_json::json!({"text": "check @f", "multiline": true, "eventCount": ec}),
+    );
+    cx.update_window(input.window, |_, window, app| {
+        set_text_and_selection_by_tag(&tree, 1, ec, Some("recalled prompt"), None, window, app);
+    })
+    .unwrap();
+    assert_eq!(input.text(cx), "recalled prompt");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "check @f");
+
+    // clear_text_input_by_tag is undoable in one step.
+    cx.update_window(input.window, |_, window, app| {
+        super::input::clear_text_input_by_tag(&tree, 1, window, app);
+    })
+    .unwrap();
+    assert_eq!(input.text(cx), "");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "check @f");
+}
+
+#[gpui::test]
+fn ime_composition_commits_one_step_and_cancel_leaves_history_clean(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "Hi ",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    // Multi-step IME composition -> single undo step upon commit.
+    cx.update_window(input.window, |_, window, app| {
+        input.node.update(app, |node, cx| {
+            node.replace_and_mark_text_in_range(None, "k", None, window, cx);
+            node.replace_and_mark_text_in_range(None, "か", None, window, cx);
+            node.replace_text_in_range(None, "漢", window, cx);
+        });
+    })
+    .unwrap();
+    draw(cx, input.window);
+    assert_eq!(input.text(cx), "Hi 漢");
+
+    input.press(cx, "secondary-z");
+    assert_eq!(
+        input.text(cx),
+        "Hi ",
+        "undo must revert committed IME composition in one step without stopping at intermediate marked text"
+    );
+
+    // Cancelled IME composition must preserve existing redo stack and push nothing.
+    cx.update_window(input.window, |_, window, app| {
+        input.node.update(app, |node, cx| {
+            node.replace_and_mark_text_in_range(None, "n", None, window, cx);
+            node.replace_text_in_range(None, "", window, cx);
+        });
+    })
+    .unwrap();
+    draw(cx, input.window);
+    assert_eq!(input.text(cx), "Hi ");
+
+    input.press(cx, "secondary-shift-z");
+    assert_eq!(
+        input.text(cx),
+        "Hi 漢",
+        "cancelling IME composition back to identical text must keep redo intact"
+    );
+
+    // Committing via unmark_text also records one standalone step.
+    cx.update_window(input.window, |_, window, app| {
+        input.node.update(app, |node, cx| {
+            node.replace_and_mark_text_in_range(None, "字", None, window, cx);
+            node.unmark_text(window, cx);
+        });
+    })
+    .unwrap();
+    draw(cx, input.window);
+    assert_eq!(input.text(cx), "Hi 漢字");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi 漢");
+}
+
+#[gpui::test]
+fn secure_text_and_readonly_guards(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    // Typing while non-secure records history; toggling secure: true wipes it.
+    type_chars(&input, cx, "secret");
+    assert_eq!(input.text(cx), "secret");
+    let ec = event_count(&input, cx);
+    update_input_props(
+        &input,
+        cx,
+        serde_json::json!({"text": "secret", "multiline": true, "secure": true, "eventCount": ec}),
+    );
+    input.press(cx, "secondary-z");
+    assert_eq!(
+        input.text(cx),
+        "secret",
+        "toggling secure=true must clear existing undo history"
+    );
+    // Further typing while secure records no history.
+    type_chars(&input, cx, "2");
+    assert_eq!(input.text(cx), "secret2");
+    input.press(cx, "secondary-z");
+    assert_eq!(
+        input.text(cx),
+        "secret2",
+        "secure input must not record undo history"
+    );
+
+    // Non-editable input ignores undo/redo.
+    let readonly = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    type_chars(&readonly, cx, "draft");
+    let ec = event_count(&readonly, cx);
+    update_input_props(
+        &readonly,
+        cx,
+        serde_json::json!({"text": "draft", "multiline": true, "editable": false, "eventCount": ec}),
+    );
+    readonly.press(cx, "secondary-z");
+    assert_eq!(
+        readonly.text(cx),
+        "draft",
+        "read-only input must ignore undo"
+    );
+}
+
+#[gpui::test]
+fn ime_composition_settles_on_navigation_edits_and_blur(cx: &mut TestAppContext) {
+    // 1. Compose -> Left -> Cmd+Z undoes the composed text cleanly.
+    let input = mount(
+        cx,
+        Spec {
+            text: "Hi ",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    input.compose(cx, "か");
+    assert!(input.marked_range(cx).is_some());
+    input.press(cx, "left");
+    assert_eq!(input.marked_range(cx), None);
+    assert_eq!(input.text(cx), "Hi か");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi ");
+
+    // 2. Compose -> Left -> type "x" -> two clean undo steps ("Hi xか" -> "Hi か" -> "Hi ").
+    input.select(3..3, cx);
+    input.compose(cx, "か");
+    input.press(cx, "left");
+    input.type_text(cx, "x");
+    assert_eq!(input.text(cx), "Hi xか");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi か");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi ");
+
+    // 3. Compose -> Left -> second compose + commit -> two distinct undo steps.
+    input.select(3..3, cx);
+    input.compose(cx, "か");
+    input.press(cx, "left");
+    input.compose(cx, "k");
+    input.type_text(cx, "漢");
+    assert_eq!(input.text(cx), "Hi 漢か");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi か");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi ");
+
+    // 4. Compose -> Enter / paste / cut / delete / clear settle composition without drift.
+    input.select(3..3, cx);
+    input.compose(cx, "か");
+    input.press(cx, "enter");
+    assert_eq!(input.marked_range(cx), None);
+    assert_eq!(input.text(cx), "Hi か\n");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi か");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi ");
+
+    input.select(3..3, cx);
+    input.compose(cx, "か");
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("!".to_string()));
+    input.press(cx, "secondary-v");
+    assert_eq!(input.marked_range(cx), None);
+    assert_eq!(input.text(cx), "Hi か!");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi か");
+
+    input.select(3..6, cx);
+    input.compose(cx, "漢");
+    input.select(3..6, cx);
+    input.press(cx, "secondary-x");
+    assert_eq!(input.marked_range(cx), None);
+    assert_eq!(input.text(cx), "Hi ");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi 漢");
+
+    input.select(6..6, cx);
+    input.compose(cx, "字");
+    input.press(cx, "backspace");
+    assert_eq!(input.marked_range(cx), None);
+    assert_eq!(input.text(cx), "Hi 漢");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi 漢字");
+
+    input.compose(cx, "!");
+    let tree = input.store.read_with(cx, |s, _| s.tree.clone());
+    cx.update_window(input.window, |_, window, app| {
+        super::input::clear_text_input_by_tag(&tree, 1, window, app);
+    })
+    .unwrap();
+    assert_eq!(input.marked_range(cx), None);
+    assert_eq!(input.text(cx), "");
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "Hi 漢字!");
+
+    // 5. Blur settles composition and breaks typing coalescing even within 1s.
+    let blur_input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    type_chars(&blur_input, cx, "ab");
+    cx.update_window(blur_input.window, |_, window, app| {
+        window.blur(app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    focus_node(cx, &blur_input.store, blur_input.window, 1);
+    type_chars(&blur_input, cx, "cd");
+    assert_eq!(blur_input.text(cx), "abcd");
+    blur_input.press(cx, "secondary-z");
+    assert_eq!(
+        blur_input.text(cx),
+        "ab",
+        "blurring within 1s must break typing coalescence"
+    );
+    blur_input.press(cx, "secondary-z");
+    assert_eq!(blur_input.text(cx), "");
+
+    // Blur mid-composition settles the composed text onto undo history.
+    blur_input.compose(cx, "漢");
+    assert!(blur_input.marked_range(cx).is_some());
+    cx.update_window(blur_input.window, |_, window, app| {
+        window.blur(app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(blur_input.marked_range(cx), None);
+    focus_node(cx, &blur_input.store, blur_input.window, 1);
+    blur_input.press(cx, "secondary-z");
+    assert_eq!(blur_input.text(cx), "");
+}
+
+#[gpui::test]
+fn controlled_input_rejecting_undone_value_does_not_loop_or_wipe_redo(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    // Type "a", settle, pause >1s, type "b", settle.
+    type_chars(&input, cx, "a");
+    let ec = event_count(&input, cx);
+    update_input_props(
+        &input,
+        cx,
+        serde_json::json!({"text": "a", "multiline": true, "eventCount": ec}),
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1500));
+    type_chars(&input, cx, "b");
+    let ec = event_count(&input, cx);
+    update_input_props(
+        &input,
+        cx,
+        serde_json::json!({"text": "ab", "multiline": true, "eventCount": ec}),
+    );
+
+    // First undo: "ab" -> "a" (accepted by controlled input).
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "a");
+    let ec = event_count(&input, cx);
+    update_input_props(
+        &input,
+        cx,
+        serde_json::json!({"text": "a", "multiline": true, "eventCount": ec}),
+    );
+
+    // Second undo: "a" -> "" (controlled input rejects empty text and bounces back to "a").
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "");
+    let ec = event_count(&input, cx);
+    let tree = input.store.read_with(cx, |s, _| s.tree.clone());
+    cx.update_window(input.window, |_, window, app| {
+        set_text_and_selection_by_tag(&tree, 1, ec, Some("a"), None, window, app);
+    })
+    .unwrap();
+    assert_eq!(input.text(cx), "a");
+
+    // Pressing undo again must be a clean no-op (not loop back to ""), and redo
+    // must still restore "ab".
+    input.take_events(cx);
+    input.press(cx, "secondary-z");
+    assert_eq!(input.text(cx), "a");
+    assert!(
+        !input
+            .take_events(cx)
+            .iter()
+            .any(|(name, _)| name == "topChange"),
+        "rejected undo must not re-push an undo step or loop"
+    );
+
+    input.press(cx, "secondary-shift-z");
+    assert_eq!(
+        input.text(cx),
+        "ab",
+        "rejected undo must preserve the prior redo stack"
+    );
+}
