@@ -444,9 +444,10 @@ std::unique_ptr<GpuiHost> new_gpui_host(
     uint32_t devPort,
     rust::Str jsEngine,
     rust::Str jsThread,
-    bool devMode) {
+    bool devMode,
+    rust::Str codeCacheDir) {
   return std::make_unique<GpuiHost>(
-      appId, devHost, devPort, jsEngine, jsThread, devMode);
+      appId, devHost, devPort, jsEngine, jsThread, devMode, codeCacheDir);
 }
 
 GpuiHost::GpuiHost(
@@ -455,7 +456,8 @@ GpuiHost::GpuiHost(
     uint32_t devPort,
     rust::Str jsEngine,
     rust::Str jsThread,
-    bool devMode) {
+    bool devMode,
+    rust::Str codeCacheDir) {
   // Engine packages register themselves here (the generated
   // rn_gpui_install_modules()), so the registry is populated before the
   // app's choice (`RN_GPUI_JS_ENGINE` / DesktopAppConfig::js_engine) is applied
@@ -490,7 +492,11 @@ GpuiHost::GpuiHost(
   config.platformTimerRegistryFactory = [] {
     return std::make_unique<PlatformTimerRegistryImpl>();
   };
-  config.jsRuntimeFactory = rngpui::activeJsEngine().makeRuntimeFactory();
+  const auto& engine = rngpui::activeJsEngine();
+  if (!codeCacheDir.empty() && engine.setCodeCacheDirectory) {
+    engine.setCodeCacheDirectory(std::string(codeCacheDir));
+  }
+  config.jsRuntimeFactory = engine.makeRuntimeFactory();
 
 #if LOOM_RENDERER
   // Loom keeps the surface tree itself: nothing mounts through the shadow tree,

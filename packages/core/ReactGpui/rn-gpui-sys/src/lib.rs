@@ -635,6 +635,7 @@ pub mod ffi {
             js_engine: &str,
             js_thread: &str,
             dev_mode: bool,
+            code_cache_dir: &str,
         ) -> UniquePtr<GpuiHost>;
         fn load_script(self: Pin<&mut GpuiHost>, bundle_path: &str, source_url: &str) -> bool;
         fn start_surface(

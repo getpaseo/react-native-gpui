@@ -3,8 +3,11 @@
 #include <jsi/jsi.h>
 #include <v8.h>
 
+#include "V8CodeCache.h"
+
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 
 namespace rngpui::v8engine {
@@ -77,5 +80,14 @@ void enableIdleCompaction(
     std::function<void(std::function<void()>)> dispatch,
     int64_t idleDelayMs,
     ActivePressureConfig activePressure = {});
+
+// Keeps V8's code cache for the app bundle in `directory`, one file for each
+// bundle and V8 build. `dispatch` runs a task on the JS thread. Call it before
+// the bundle is evaluated.
+void enableCodeCache(
+    facebook::jsi::Runtime& runtime,
+    std::filesystem::path directory,
+    std::function<void(std::function<void()>)> dispatch,
+    CodeCacheTiming timing = {});
 
 } // namespace rngpui::v8engine

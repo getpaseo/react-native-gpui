@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <memory>
+#include <string>
 #include <utility>
 
 namespace {
@@ -38,6 +39,9 @@ class V8JSRuntime final : public facebook::react::JSRuntime {
 
 class V8RuntimeFactory final : public facebook::react::JSRuntimeFactory {
  public:
+  explicit V8RuntimeFactory(std::string codeCacheDirectory)
+      : codeCacheDirectory_(std::move(codeCacheDirectory)) {}
+
   std::unique_ptr<facebook::react::JSRuntime> createJSRuntime(
       std::shared_ptr<facebook::react::MessageQueueThread>
           msgQueueThread) noexcept override {
@@ -48,16 +52,18 @@ class V8RuntimeFactory final : public facebook::react::JSRuntimeFactory {
     std::unique_ptr<rngpui::v8engine::V8RuntimeTargetDelegate> targetDelegate;
     std::weak_ptr<facebook::react::MessageQueueThread> weakQueue =
         msgQueueThread;
+    const auto dispatch = [weakQueue](std::function<void()> task) {
+      if (auto queue = weakQueue.lock()) {
+        queue->runOnQueue(std::move(task));
+      }
+    };
     msgQueueThread->runOnQueueSync([&] {
       runtime = rngpui::v8engine::makeV8Runtime();
-      rngpui::v8engine::enableIdleCompaction(
-          *runtime,
-          [weakQueue](std::function<void()> task) {
-            if (auto queue = weakQueue.lock()) {
-              queue->runOnQueue(std::move(task));
-            }
-          },
-          15000);
+      rngpui::v8engine::enableIdleCompaction(*runtime, dispatch, 15000);
+      if (!codeCacheDirectory_.empty()) {
+        rngpui::v8engine::enableCodeCache(
+            *runtime, codeCacheDirectory_, dispatch);
+      }
       targetDelegate =
           std::make_unique<rngpui::v8engine::V8RuntimeTargetDelegate>(*runtime);
     });
@@ -66,17 +72,28 @@ class V8RuntimeFactory final : public facebook::react::JSRuntimeFactory {
     return std::make_unique<V8JSRuntime>(
         std::move(runtime), std::move(targetDelegate));
   }
+
+ private:
+  std::string codeCacheDirectory_;
 };
 
 } // namespace
 
 extern "C" void rn_gpui_register_js_engine_v8() {
+  const auto codeCacheDirectory = std::make_shared<std::string>();
   rngpui::GpuiJsEngine engine{
       .info = {.name = "v8", .version = rngpui::v8engine::v8Version()},
-      .makeRuntimeFactory = [] { return std::make_shared<V8RuntimeFactory>(); },
+      .makeRuntimeFactory =
+          [codeCacheDirectory] {
+            return std::make_shared<V8RuntimeFactory>(*codeCacheDirectory);
+          },
       .onMemoryPressure =
           [](facebook::jsi::Runtime& runtime, bool critical) {
             rngpui::v8engine::notifyMemoryPressure(runtime, critical);
+          },
+      .setCodeCacheDirectory =
+          [codeCacheDirectory](const std::string& directory) {
+            *codeCacheDirectory = directory;
           },
   };
   rngpui::registerJsEngine(std::move(engine));

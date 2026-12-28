@@ -38,6 +38,32 @@ with `REACT_NATIVE_DEBUG_OPTIMIZED`) include V8 Inspector (CDP) support for
 `Runtime`, `Debugger`, `Profiler`, and `HeapProfiler`, as well as CPU sampling
 profiles; release builds omit inspector state.
 
+### Code cache
+
+V8 runs the bundle from source. To avoid compiling it on every launch, the engine
+saves the compiled code after the first one and loads it on the next. This is on
+by default outside dev mode, in `js-code-cache` in the app's cache folder:
+
+| Platform | Cache folder                                      |
+| -------- | ------------------------------------------------- |
+| macOS    | `~/Library/Caches/<app id>`                       |
+| Linux    | `$XDG_CACHE_HOME/<app id>` or `~/.cache/<app id>` |
+
+With `RN_GPUI_APP_DATA_DIR` set, the folder is `$RN_GPUI_APP_DATA_DIR/cache/<app id>`.
+`DesktopAppConfig::code_cache_dir(dir)` uses another directory, which should
+belong to one app because the engine keeps only the current bundle's cache in it.
+`code_cache_dir(None)` turns the cache off.
+
+The directory can be deleted at any time; the next launch compiles from source and
+saves a new cache once JavaScript is quiet, five to eight seconds after startup. If
+JavaScript stays busy, saving interrupts it once at eight seconds, for about 40 ms
+with an 11 MB cache on an M6 Mac. An app that quits sooner tries again on its next
+launch, and so does one that has already lost startup bytecode to garbage collection.
+
+For tests and benchmarks, `RN_GPUI_V8_CODE_CACHE=<file>` uses exactly that file and
+writes it as soon as the bundle has run. It is not tied to one bundle: delete the
+file when the bundle changes.
+
 ## Writing an engine package
 
 An engine package declares itself in the `platforms.desktop.jsEngine` entry of its `react-native.config.js`. Core has no engine-specific code, so everything an engine provides is a capability it plugs in.
@@ -86,6 +112,7 @@ Everything else is optional, and core checks before using it:
 
 - `nodeAddons`: a loader that creates a Node-API environment for a runtime and loads an addon file. Without it, loading an addon throws an error that names the engine.
 - `makeFeatureFlagsOverrides`: React Native feature flags the engine needs.
+- `setCodeCacheDirectory`: takes the directory where the engine may keep compiled code between launches. Core calls it before `makeRuntimeFactory`, unless the app turned the cache off.
 
 The debugger needs no hook of its own: the runtime's `getRuntimeTargetDelegate()` is the debugger integration. An engine without one gets React Native's fallback, where the console and network inspection work but breakpoints do not.
 

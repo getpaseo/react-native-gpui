@@ -22,7 +22,7 @@ packages/v8/scripts/test-runtime.sh /path/to/node_modules/react-native .artifact
 
 On macOS, `libv8.dylib` uses the install name `@rpath/libv8.dylib` and ad-hoc signing. On Linux, `libv8.so` uses `-Wl,-soname,libv8.so` with bundled ICU data and no external ICU shared-library dependencies.
 
-Select the engine with `RN_GPUI_JS_ENGINE=v8` and pass a Metro JavaScript bundle. The engine executes source directly.
+Select the engine with `RN_GPUI_JS_ENGINE=v8` and pass a Metro JavaScript bundle. The engine executes source directly and keeps V8's [code cache](https://github.com/getpaseo/react-native-gpui/blob/main/docs/js-engines.md#code-cache) between launches.
 
 ## Debugging and profiling
 
