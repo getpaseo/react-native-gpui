@@ -71,11 +71,14 @@ impl FocusRegistry {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
+        crate::focus_modality::ensure_installed(cx);
         let mut subscriptions = Vec::with_capacity(2);
+        let handle_for_focus = handle.clone();
         subscriptions.push(
             cx.on_focus(handle, window, move |this, window, cx| {
                 this.focused_tag.set(Some(tag));
-                let focus_visible = window.last_input_was_keyboard();
+                let focus_visible =
+                    crate::focus_modality::resolve_on_focus(window, Some(&handle_for_focus), cx);
                 let (
                     select_on_focus,
                     boundary_for_input,
@@ -148,7 +151,7 @@ impl FocusRegistry {
                 }
 
                 if let Some(handle) = focus_handle {
-                    crate::focus_restore::note_focused(window, &handle, around, cx);
+                    crate::focus_restore::note_focused(window, &handle, focus_visible, around, cx);
                 }
 
                 notify_tag(&this.tree, tag, cx);
@@ -246,6 +249,8 @@ pub(crate) struct NodeTree {
     pub(crate) root_tags: HashMap<i32, Vec<i32>>,
     /// Tags currently spliced into `OverlayHost` as visible portals.
     pub(crate) portal_tags: HashSet<i32>,
+    /// Surface IDs hosted inside `OverlayHost` as overlay surfaces.
+    pub(crate) overlay_surfaces: HashSet<i32>,
     /// Mounted `DesktopScrollBar` node tags, synced to their nearest ancestor
     /// `ScrollView` after each mount batch regardless of insertion order or
     /// viewport culling.
@@ -272,6 +277,7 @@ impl NodeTree {
             boundaries: HashMap::new(),
             root_tags: HashMap::new(),
             portal_tags: HashSet::new(),
+            overlay_surfaces: HashSet::new(),
             scrollbars: HashSet::new(),
             pinned_scrolls: HashSet::new(),
             enclosing_boundary: HashMap::new(),

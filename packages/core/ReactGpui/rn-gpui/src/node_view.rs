@@ -1257,14 +1257,45 @@ impl RNNode {
         self.has_text_color_style()
     }
 
+    pub(crate) fn is_focus_ring_control(&self) -> bool {
+        if self.component == "TextInput" {
+            return false;
+        }
+        if let Some(interactive) = &self.interactive {
+            return interactive.shows_default_focus_ring();
+        }
+        if self.view.accessibility_disabled || !self.view.accessibility_responds_to_interaction {
+            return false;
+        }
+        self.component == "Switch"
+            || matches!(
+                self.accessibility_role(),
+                Some(
+                    Role::Button
+                        | Role::DefaultButton
+                        | Role::Link
+                        | Role::Tab
+                        | Role::CheckBox
+                        | Role::RadioButton
+                        | Role::Switch
+                        | Role::ComboBox
+                        | Role::Slider
+                        | Role::SpinButton
+                )
+            )
+    }
+
     pub(crate) fn shows_focus_ring(
         &self,
         window: &Window,
         outline_color: u32,
         outline_width: f32,
+        resolved: Option<&style::StateStyle>,
     ) -> bool {
-        let own_outline = self.view.outline_set || (outline_color != 0 && outline_width > 0.0);
-        self.component != "TextInput"
+        let own_outline = self.view.outline_set
+            || (outline_color != 0 && outline_width > 0.0)
+            || resolved.is_some_and(style::StateStyle::sets_outline);
+        self.is_focus_ring_control()
             && !own_outline
             && self.focus_visible.get()
             && self
@@ -3256,6 +3287,7 @@ pub(crate) fn focus_adjacent_semantic_sibling(
     };
     let (next_tag, focus_handle) = target;
     window.on_next_frame(move |window, cx| {
+        crate::focus_modality::mark_keyboard_navigation(window, cx);
         focus_handle.focus(window, cx);
         dispatch_accessibility_event(next_tag, "click", &serde_json::json!({}), window, cx);
     });
@@ -3635,8 +3667,8 @@ pub(crate) fn rounded_ring(
         .absolute()
         .left(px(-reach))
         .top(px(-reach))
-        .w(px(width + 2.0 * reach))
-        .h(px(height + 2.0 * reach))
+        .w(px((width + 2.0 * reach).max(0.0)))
+        .h(px((height + 2.0 * reach).max(0.0)))
         .border(px(ring * scale))
         .border_color(style::color(argb));
     let corners = &mut element.style().corner_radii;

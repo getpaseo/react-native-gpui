@@ -15,7 +15,7 @@ pub(crate) fn debug_a11y_tree_enabled() -> bool {
 struct ModalFocusState {
     active: Option<i32>,
     visible: HashSet<i32>,
-    restore: Option<(i32, FocusHandle)>,
+    restore: Option<(i32, FocusHandle, bool)>,
     pending_focus: bool,
 }
 impl Global for ModalFocusState {}
@@ -115,7 +115,7 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
         let focused = tree.nodes.iter().find_map(|(tag, node)| {
             node.accessibility_focus_handle()
                 .filter(|handle| handle.is_focused(window))
-                .map(|handle| (*tag, handle))
+                .map(|handle| (*tag, handle, node.focus_visible.get()))
         });
         (
             active,
@@ -132,12 +132,12 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
     }
     let focused_in_modal = focused
         .as_ref()
-        .is_some_and(|(tag, _)| descendants.contains(tag));
+        .is_some_and(|(tag, _, _)| descendants.contains(tag));
     let state = cx.global_mut::<ModalFocusState>();
     let changed = state.active != active;
     let tree_changed = state.visible != visible;
     if changed && state.active.is_none() && active.is_some() {
-        state.restore = focused.filter(|(tag, _)| !descendants.contains(tag));
+        state.restore = focused.filter(|(tag, _, _)| !descendants.contains(tag));
     }
     if changed {
         state.pending_focus = active.is_some();
@@ -170,15 +170,21 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
             if focused_in_modal || has_pending_focus {
                 cx.global_mut::<ModalFocusState>().pending_focus = false;
             } else if let Some(target) = targets.first().cloned().or(fallback) {
-                target.focus(window, cx);
+                let show_ring = crate::focus_modality::is_keyboard_navigation(window, cx);
+                crate::focus_modality::focus_with_visibility(window, &target, show_ring, cx);
                 cx.global_mut::<ModalFocusState>().pending_focus = false;
             } else {
                 window.on_next_frame(sync_modal_focus);
                 window.refresh();
             }
-        } else if let Some((tag, handle)) = restore {
+        } else if let Some((tag, handle, was_focus_visible)) = restore {
             if tree_rc.borrow().nodes.contains_key(&tag) {
-                handle.focus(window, cx);
+                crate::focus_modality::focus_with_visibility(
+                    window,
+                    &handle,
+                    was_focus_visible,
+                    cx,
+                );
             }
         }
         log::info!(

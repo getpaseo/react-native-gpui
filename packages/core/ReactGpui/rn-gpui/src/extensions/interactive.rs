@@ -33,6 +33,13 @@ pub trait InteractiveComponent: 'static {
         false
     }
 
+    /// Whether the default keyboard focus ring should be painted around this
+    /// component. Defaults to `false` because interactive components (such as
+    /// terminals and editors) draw their own cursor or focus indicator.
+    fn shows_default_focus_ring(&self) -> bool {
+        false
+    }
+
     /// A claimed key went down.
     fn on_key_down(&self, _event: &KeyDownEvent, _window: &mut Window, _cx: &mut App) {}
 

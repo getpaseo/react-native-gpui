@@ -93,6 +93,13 @@ export interface Subscription {
   remove(): void;
 }
 
+export interface TabNavigationSuppression {
+  /** Suppress native unmodified `Tab` forward focus traversal. Defaults to `false`. */
+  tab?: boolean;
+  /** Suppress native `Shift+Tab` backward focus traversal. Defaults to `false`. */
+  shiftTab?: boolean;
+}
+
 const EVENT_NAMES: Record<WindowEventName, string> = {
   focus: 'gpuiDesktop:windowFocus',
   blur: 'gpuiDesktop:windowBlur',
@@ -168,6 +175,39 @@ export class DesktopWindow {
   /** Moves keyboard focus to the previous focusable view in tab order, as Shift+Tab does. */
   focusPrevious(): Promise<void> {
     return request(native => native.windowMoveFocus(this.id, true));
+  }
+
+  /**
+   * Suppresses native `Tab` and/or `Shift+Tab` focus traversal for this window
+   * so JavaScript `onKeyDown` handlers can claim those keys without moving
+   * focus or enabling keyboard focus-ring modality. Omitted fields default to
+   * `false`.
+   */
+  setTabNavigationSuppressed(options: TabNavigationSuppression): Promise<void> {
+    return request(native =>
+      native.windowSetTabNavigationSuppressed(
+        this.id,
+        options.tab ?? false,
+        options.shiftTab ?? false,
+      ),
+    );
+  }
+
+  /**
+   * Sets the color of the default keyboard focus ring drawn around focused
+   * controls in this window, or `null` to restore the default blue ring.
+   */
+  setFocusRingColor(color: ColorValue | null): Promise<void> {
+    if (color == null) {
+      return request(native => native.windowSetFocusRingColor(this.id, null));
+    }
+    const argb = processColor(color);
+    if (typeof argb !== 'number') {
+      return Promise.reject(
+        new TypeError('setFocusRingColor needs a plain color or null'),
+      );
+    }
+    return request(native => native.windowSetFocusRingColor(this.id, argb));
   }
 
   setTitle(title: string): Promise<void> {

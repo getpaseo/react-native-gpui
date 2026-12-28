@@ -629,12 +629,7 @@ impl ComponentRenderer for NativeRootRenderer {
                     .tab_group()
                     .tab_index(0)
                     .on_key_down(|event, window, cx| {
-                        if event.keystroke.key == "tab" {
-                            if event.keystroke.modifiers.shift {
-                                window.focus_prev(cx);
-                            } else {
-                                window.focus_next(cx);
-                            }
+                        if crate::focus_modality::handle_tab_navigation(event, window, cx) {
                             cx.stop_propagation();
                         }
                     })

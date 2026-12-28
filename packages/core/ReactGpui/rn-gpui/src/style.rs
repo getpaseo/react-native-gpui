@@ -112,6 +112,7 @@ pub struct StateStyle {
     outline_color: Option<u32>,
     outline_width: Option<f32>,
     outline_offset: Option<f32>,
+    outline_none: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -173,6 +174,10 @@ impl StateStyle {
             outline_color: argb(value, "outlineColor"),
             outline_width: number(value, "outlineWidth"),
             outline_offset: number(value, "outlineOffset"),
+            outline_none: value
+                .get("outlineStyle")
+                .and_then(Value::as_str)
+                .is_some_and(|style| style.eq_ignore_ascii_case("none")),
             transform: value
                 .get("transform")
                 .and_then(Value::as_array)
@@ -202,6 +207,11 @@ impl StateStyle {
         self.outline_color = other.outline_color.or(self.outline_color);
         self.outline_width = other.outline_width.or(self.outline_width);
         self.outline_offset = other.outline_offset.or(self.outline_offset);
+        self.outline_none = self.outline_none || other.outline_none;
+    }
+
+    pub(crate) fn sets_outline(&self) -> bool {
+        self.outline_color.is_some() || self.outline_width.is_some() || self.outline_none
     }
 
     /// The border colors this style leaves to `base`, left, top, right, bottom.

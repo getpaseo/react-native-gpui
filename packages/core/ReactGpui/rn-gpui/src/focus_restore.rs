@@ -27,6 +27,7 @@ use gpui::{App, Context, FocusHandle, Global, Subscription, WeakFocusHandle, Win
 #[derive(Clone)]
 struct Anchor {
     focused: WeakFocusHandle,
+    focus_visible: bool,
     /// The focused node's focusable ancestor tags, nearest first.
     around: Vec<i32>,
 }
@@ -36,13 +37,20 @@ struct Anchors(HashMap<WindowId, Anchor>);
 
 impl Global for Anchors {}
 
-/// Records that `focused` took focus in `window`, with the focusable nodes
-/// around it, nearest first.
-pub(crate) fn note_focused(window: &Window, focused: &FocusHandle, around: Vec<i32>, cx: &mut App) {
+/// Records that `focused` took focus in `window`, with its `focus_visible`
+/// state and the focusable nodes around it, nearest first.
+pub(crate) fn note_focused(
+    window: &Window,
+    focused: &FocusHandle,
+    focus_visible: bool,
+    around: Vec<i32>,
+    cx: &mut App,
+) {
     cx.default_global::<Anchors>().0.insert(
         window.window_handle().window_id(),
         Anchor {
             focused: focused.downgrade(),
+            focus_visible,
             around,
         },
     );
@@ -78,6 +86,6 @@ fn restore(window: &mut Window, cx: &mut App) {
             .find_map(|&tag| tree.mounted_focus_handle(tag))
     });
     if let Some(target) = target {
-        window.focus(&target, cx);
+        crate::focus_modality::focus_with_visibility(window, &target, anchor.focus_visible, cx);
     }
 }
