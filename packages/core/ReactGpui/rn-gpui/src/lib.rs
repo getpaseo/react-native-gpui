@@ -15,6 +15,7 @@ pub(crate) mod events;
 pub mod extensions;
 pub(crate) mod file_drop;
 mod filter;
+pub(crate) mod focus_modality;
 mod focus_restore;
 pub(crate) mod frame;
 pub(crate) mod gradient;

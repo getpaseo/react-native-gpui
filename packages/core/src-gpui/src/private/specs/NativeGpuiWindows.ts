@@ -107,6 +107,15 @@ export interface Spec extends TurboModule {
     windowId: CodegenTypes.Int32,
     backwards: boolean,
   ): Promise<void>;
+  windowSetTabNavigationSuppressed(
+    windowId: CodegenTypes.Int32,
+    tab: boolean,
+    shiftTab: boolean,
+  ): Promise<void>;
+  windowSetFocusRingColor(
+    windowId: CodegenTypes.Int32,
+    color: number | null,
+  ): Promise<void>;
   windowMaximize(windowId: CodegenTypes.Int32): Promise<void>;
   windowUnmaximize(windowId: CodegenTypes.Int32): Promise<void>;
   windowToggleMaximize(windowId: CodegenTypes.Int32): Promise<void>;

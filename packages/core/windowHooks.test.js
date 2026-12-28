@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 const listeners = new Map();
 const state = { value: null };
+const windowSetTabNavigationSuppressed = vi.fn(async () => undefined);
 
 vi.mock('react-native', () => ({
   DeviceEventEmitter: {
@@ -25,7 +26,11 @@ vi.mock('react-native', () => ({
 }));
 
 vi.mock('./src-gpui/src/private/specs/NativeGpuiWindows', () => ({
-  default: { windowGetStateSync: () => state.value },
+  default: {
+    windowGetStateSync: () => state.value,
+    windowSetTabNavigationSuppressed: (...args) =>
+      windowSetTabNavigationSuppressed(...args),
+  },
 }));
 
 vi.mock('./src-gpui/src/private/desktop/windowContext', () => ({
@@ -33,7 +38,11 @@ vi.mock('./src-gpui/src/private/desktop/windowContext', () => ({
 }));
 
 vi.mock('./src-gpui/src/private/desktop/index', () => ({
-  nativeRequest: async () => undefined,
+  nativeRequest: async (_name, run) =>
+    run(mod => {
+      if (!mod) throw new Error('missing');
+      return mod;
+    }),
 }));
 
 // A hook runner: slots persist across renders, effects run after a render.
@@ -113,13 +122,15 @@ const windowState = overrides => ({
   ...overrides,
 });
 
+let DesktopWindow;
 let useWindowState;
 let useWindowFocus;
 
 beforeEach(async () => {
   listeners.clear();
+  windowSetTabNavigationSuppressed.mockClear();
   state.value = windowState();
-  ({ useWindowState, useWindowFocus } =
+  ({ DesktopWindow, useWindowState, useWindowFocus } =
     await import('./src-gpui/src/private/desktop/windows'));
 });
 
@@ -157,5 +168,98 @@ describe('useWindowFocus', () => {
     emit('gpuiDesktop:windowFocus', { windowId: 1 });
     expect(hook.current).toBe(true);
     expect(listeners.get('gpuiDesktop:windowMove')?.size ?? 0).toBe(0);
+  });
+});
+
+describe('DesktopWindow.suppressTabNavigation', () => {
+  test('is a no-op when neither tab nor shiftTab is requested', () => {
+    const win = new DesktopWindow(10);
+    const sub = win.suppressTabNavigation({});
+    sub.remove();
+    expect(windowSetTabNavigationSuppressed).not.toHaveBeenCalled();
+  });
+
+  test('ref-counts overlapping subscriptions and makes remove idempotent', () => {
+    const win = new DesktopWindow(11);
+    const a = win.suppressTabNavigation({ tab: true });
+    expect(windowSetTabNavigationSuppressed).toHaveBeenLastCalledWith(
+      11,
+      true,
+      false,
+    );
+    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(1);
+
+    const b = win.suppressTabNavigation({ tab: true, shiftTab: true });
+    expect(windowSetTabNavigationSuppressed).toHaveBeenLastCalledWith(
+      11,
+      true,
+      true,
+    );
+    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(2);
+
+    // Removing a leaves b's tab and shiftTab active -> no native call.
+    a.remove();
+    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(2);
+    // Calling remove() a second time is idempotent and does not decrement b.
+    a.remove();
+    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(2);
+
+    const c = win.suppressTabNavigation({ shiftTab: true });
+    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(2);
+
+    // Removing b drops tab to 0 while shiftTab stays active via c.
+    b.remove();
+    expect(windowSetTabNavigationSuppressed).toHaveBeenLastCalledWith(
+      11,
+      false,
+      true,
+    );
+    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(3);
+
+    // Removing c restores both to false.
+    c.remove();
+    expect(windowSetTabNavigationSuppressed).toHaveBeenLastCalledWith(
+      11,
+      false,
+      false,
+    );
+    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(4);
+  });
+
+  test('tracks suppression counts independently per window', () => {
+    const win1 = new DesktopWindow(21);
+    const win2 = new DesktopWindow(22);
+
+    const s1 = win1.suppressTabNavigation({ tab: true });
+    const s2 = win2.suppressTabNavigation({ tab: true });
+    expect(windowSetTabNavigationSuppressed).toHaveBeenNthCalledWith(
+      1,
+      21,
+      true,
+      false,
+    );
+    expect(windowSetTabNavigationSuppressed).toHaveBeenNthCalledWith(
+      2,
+      22,
+      true,
+      false,
+    );
+
+    s1.remove();
+    expect(windowSetTabNavigationSuppressed).toHaveBeenNthCalledWith(
+      3,
+      21,
+      false,
+      false,
+    );
+    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(3);
+
+    s2.remove();
+    expect(windowSetTabNavigationSuppressed).toHaveBeenNthCalledWith(
+      4,
+      22,
+      false,
+      false,
+    );
   });
 });

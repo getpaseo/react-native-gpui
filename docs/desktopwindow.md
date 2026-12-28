@@ -301,7 +301,30 @@ focusNext(): Promise<void>;
 focusPrevious(): Promise<void>;
 ```
 
-Moves keyboard focus to the next or previous focusable view of the window in tab order, as Tab and Shift+Tab do.
+Moves keyboard focus to the next or previous focusable view of the window in tab order, as Tab and Shift+Tab do, and activates keyboard focus-ring modality for the focused control.
+
+---
+
+### `suppressTabNavigation()`
+
+```tsx
+suppressTabNavigation(options: {
+  tab?: boolean;
+  shiftTab?: boolean;
+}): Subscription;
+```
+
+Suppresses native unmodified `Tab` and/or `Shift+Tab` focus traversal in this window until `subscription.remove()` is called, so JavaScript `onKeyDown` handlers can claim those keys without advancing focus or enabling keyboard focus-ring modality. Multiple callers can suppress keys independently on the same window; native traversal resumes once the last active subscription for that direction is removed. Modified chords such as `Ctrl+Tab`, `Cmd+Tab`, and `Alt+Tab` never trigger native focus traversal.
+
+---
+
+### `setFocusRingColor()`
+
+```tsx
+setFocusRingColor(color: ColorValue | null): Promise<void>;
+```
+
+Sets the color of the default keyboard focus ring painted around focused interactive controls in this window. Pass `null` to restore the default blue ring (`#60a5fa`). Takes a plain color or `null`.
 
 ---
 

@@ -596,6 +596,7 @@ fn finish_close(cx: &mut App, key: u32, entry: WindowEntry, remove_window: bool)
     let surface_id = entry.surface_id;
     super::zoom::forget(surface_id);
     let handle = entry.handle;
+    crate::focus_modality::forget_window(handle.window_id(), cx);
     if let Some(store) = store_from(cx) {
         // Only the registry entry is dropped here. `stop_surface` goes through
         // Fabric's `SurfaceManager`, which can re-enter the JS thread while this
@@ -983,6 +984,7 @@ pub fn move_focus(cx: &mut App, key: u32, backwards: bool) -> DesktopResult {
     entry
         .handle
         .update(cx, |_root, window, cx| {
+            crate::focus_modality::mark_keyboard_navigation(window, cx);
             if backwards {
                 window.focus_prev(cx);
             } else {
@@ -990,6 +992,46 @@ pub fn move_focus(cx: &mut App, key: u32, backwards: bool) -> DesktopResult {
             }
         })
         .map_err(|error| DesktopError::failed(format!("window {key} is gone: {error}")))?;
+    Ok(json!({"windowId": key}))
+}
+
+pub fn set_tab_navigation_suppressed(
+    cx: &mut App,
+    key: u32,
+    tab: bool,
+    shift_tab: bool,
+) -> DesktopResult {
+    let Some(entry) = cx.global::<DesktopWindowsGlobal>().0.get(key) else {
+        return Err(DesktopError::not_found(format!("window {key} is not open")));
+    };
+    let window_id = entry.handle.window_id();
+    crate::focus_modality::set_tab_navigation_suppressed(window_id, tab, shift_tab, cx);
+    Ok(json!({"windowId": key}))
+}
+
+pub fn set_focus_ring_color(cx: &mut App, key: u32, color: Option<u32>) -> DesktopResult {
+    let Some(entry) = cx.global::<DesktopWindowsGlobal>().0.get(key) else {
+        return Err(DesktopError::not_found(format!("window {key} is not open")));
+    };
+    let handle = entry.handle;
+    crate::focus_modality::set_focus_ring_color(handle.window_id(), color, cx);
+    let _ = handle.update(cx, |_root, window, cx| {
+        if let (Some(focused), Some(store)) = (window.focused(cx), store_from(cx)) {
+            let tree = store.read(cx).tree.clone();
+            let focused_tag = {
+                let tree_ref = tree.borrow();
+                tree_ref
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.focus_handle.as_ref() == Some(&focused))
+                    .map(|(&tag, _)| tag)
+            };
+            if let Some(focused_tag) = focused_tag {
+                crate::node_tree::notify_tag(&tree, focused_tag, cx);
+            }
+        }
+        window.refresh();
+    });
     Ok(json!({"windowId": key}))
 }
 

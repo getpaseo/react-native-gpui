@@ -281,6 +281,32 @@ impl NativeGpuiWindowsSpec for WindowsModule {
             .map_err(module_error)
     }
 
+    async fn window_set_tab_navigation_suppressed(
+        &self,
+        window_id: i32,
+        tab: bool,
+        shift_tab: bool,
+    ) -> Result<(), ModuleError> {
+        on_main(move |cx| {
+            windows::set_tab_navigation_suppressed(cx, window_key(window_id), tab, shift_tab)
+        })
+        .await?
+        .map(|_| ())
+        .map_err(module_error)
+    }
+
+    async fn window_set_focus_ring_color(
+        &self,
+        window_id: i32,
+        color: Option<f64>,
+    ) -> Result<(), ModuleError> {
+        let argb = color.map(|value| (value as i64) as u32);
+        on_main(move |cx| windows::set_focus_ring_color(cx, window_key(window_id), argb))
+            .await?
+            .map(|_| ())
+            .map_err(module_error)
+    }
+
     async fn window_maximize(&self, window_id: i32) -> Result<(), ModuleError> {
         on_main(move |cx| windows::maximize(cx, window_key(window_id)))
             .await?

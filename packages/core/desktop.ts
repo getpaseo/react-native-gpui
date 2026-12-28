@@ -38,6 +38,7 @@ export {
 export type {
   OpenWindowOptions,
   Subscription,
+  TabNavigationSuppression,
   WindowBounds,
   WindowEvent,
   WindowEventName,

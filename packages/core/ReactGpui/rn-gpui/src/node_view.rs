@@ -942,6 +942,7 @@ pub(crate) fn set_scroll_offset_by_tag(
     };
     let (content, event, viewport, generation, position, sync_generation, pending) = info;
     notify_tag(tree, tag, cx);
+    notify_focused_ring_descendant_on_scroll(tree, tag, cx);
     if let Some(event_name) = &event {
         host.dispatch_event(
             tag,
@@ -1257,14 +1258,45 @@ impl RNNode {
         self.has_text_color_style()
     }
 
+    pub(crate) fn is_focus_ring_control(&self) -> bool {
+        if self.component == "TextInput" {
+            return false;
+        }
+        if let Some(interactive) = &self.interactive {
+            return interactive.shows_default_focus_ring();
+        }
+        if self.view.accessibility_disabled || !self.view.accessibility_responds_to_interaction {
+            return false;
+        }
+        self.component == "Switch"
+            || matches!(
+                self.accessibility_role(),
+                Some(
+                    Role::Button
+                        | Role::DefaultButton
+                        | Role::Link
+                        | Role::Tab
+                        | Role::CheckBox
+                        | Role::RadioButton
+                        | Role::Switch
+                        | Role::ComboBox
+                        | Role::Slider
+                        | Role::SpinButton
+                )
+            )
+    }
+
     pub(crate) fn shows_focus_ring(
         &self,
         window: &Window,
         outline_color: u32,
         outline_width: f32,
+        resolved: Option<&style::StateStyle>,
     ) -> bool {
-        let own_outline = self.view.outline_set || (outline_color != 0 && outline_width > 0.0);
-        self.component != "TextInput"
+        let own_outline = self.view.outline_set
+            || (outline_color != 0 && outline_width > 0.0)
+            || resolved.is_some_and(style::StateStyle::sets_outline);
+        self.is_focus_ring_control()
             && !own_outline
             && self.focus_visible.get()
             && self
@@ -3256,6 +3288,7 @@ pub(crate) fn focus_adjacent_semantic_sibling(
     };
     let (next_tag, focus_handle) = target;
     window.on_next_frame(move |window, cx| {
+        crate::focus_modality::mark_keyboard_navigation(window, cx);
         focus_handle.focus(window, cx);
         dispatch_accessibility_event(next_tag, "click", &serde_json::json!({}), window, cx);
     });
@@ -3635,8 +3668,8 @@ pub(crate) fn rounded_ring(
         .absolute()
         .left(px(-reach))
         .top(px(-reach))
-        .w(px(width + 2.0 * reach))
-        .h(px(height + 2.0 * reach))
+        .w(px((width + 2.0 * reach).max(0.0)))
+        .h(px((height + 2.0 * reach).max(0.0)))
         .border(px(ring * scale))
         .border_color(style::color(argb));
     let corners = &mut element.style().corner_radii;
@@ -4038,9 +4071,64 @@ fn send_once_a_frame(emit: &Rc<ScrollEmit>, send: Rc<dyn Fn()>, window: &mut Win
         .detach();
 }
 
+/// Invalidates a focused descendant's boundary when an ancestor `ScrollView`
+/// scrolls while a keyboard focus ring is visible, so a cached inner boundary
+/// re-prepaints with the moved offset and live scroll clip mask.
+fn notify_focused_ring_descendant_on_scroll(
+    tree: &Rc<RefCell<NodeTree>>,
+    scroll_tag: i32,
+    cx: &mut App,
+) {
+    let target = {
+        let tree_ref = tree.borrow();
+        let Some(scroll_surface) = tree_ref.nodes.get(&scroll_tag).map(|n| n.surface_id) else {
+            return;
+        };
+        let focused_tag = match tree_ref.focused_tag.get() {
+            None => return,
+            Some(tag) => match tree_ref.nodes.get(&tag) {
+                Some(node) if node.surface_id == scroll_surface => {
+                    if !node.focus_visible.get() {
+                        return;
+                    }
+                    tag
+                }
+                _ => {
+                    let Some(tag) = tree_ref
+                        .nodes
+                        .values()
+                        .find(|n| n.surface_id == scroll_surface && n.focus_visible.get())
+                        .map(|n| n.tag)
+                    else {
+                        return;
+                    };
+                    tag
+                }
+            },
+        };
+        let mut cursor = tree_ref.nodes.get(&focused_tag).and_then(|n| n.parent);
+        let mut is_descendant = false;
+        while let Some(ancestor) = cursor {
+            if ancestor == scroll_tag {
+                is_descendant = true;
+                break;
+            }
+            cursor = tree_ref.nodes.get(&ancestor).and_then(|n| n.parent);
+        }
+        if !is_descendant {
+            return;
+        }
+        tree_ref.notification_target(focused_tag)
+    };
+    if let Some(target) = target {
+        target.notify(cx);
+    }
+}
+
 fn follow_user_scroll(tree: &Rc<RefCell<NodeTree>>, tag: i32, offset: Point<f32>, cx: &mut App) {
     if tree.borrow().nodes.contains_key(&tag) {
         crate::live_scroll::publish(tag, offset.x, offset.y);
+        notify_focused_ring_descendant_on_scroll(tree, tag, cx);
     }
     crate::events::retarget_hover_after_scroll(cx);
 }

@@ -27,6 +27,10 @@ function request<T>(
 /// first listener arrives and the last one goes. Keeping the count here, per
 /// window, is what lets two listeners coexist.
 const closeInterceptors = new Map<number, number>();
+const tabSuppressionCounts = new Map<
+  number,
+  { tab: number; shiftTab: number }
+>();
 
 export interface WindowBounds {
   x: number;
@@ -91,6 +95,13 @@ export interface WindowEvent {
 
 export interface Subscription {
   remove(): void;
+}
+
+export interface TabNavigationSuppression {
+  /** Suppress native unmodified `Tab` forward focus traversal. Defaults to `false`. */
+  tab?: boolean;
+  /** Suppress native `Shift+Tab` backward focus traversal. Defaults to `false`. */
+  shiftTab?: boolean;
 }
 
 const EVENT_NAMES: Record<WindowEventName, string> = {
@@ -168,6 +179,84 @@ export class DesktopWindow {
   /** Moves keyboard focus to the previous focusable view in tab order, as Shift+Tab does. */
   focusPrevious(): Promise<void> {
     return request(native => native.windowMoveFocus(this.id, true));
+  }
+
+  /**
+   * Suppresses native `Tab` and/or `Shift+Tab` focus traversal for this window
+   * until the returned subscription is removed, so JavaScript `onKeyDown`
+   * handlers can claim those keys without moving focus or enabling keyboard
+   * focus-ring modality. Multiple callers can suppress keys independently on
+   * the same window; native traversal resumes once the last active
+   * subscription for that direction is removed.
+   */
+  suppressTabNavigation(options: TabNavigationSuppression): Subscription {
+    const suppressTab = Boolean(options.tab);
+    const suppressShiftTab = Boolean(options.shiftTab);
+    if (!suppressTab && !suppressShiftTab) {
+      return { remove: () => {} };
+    }
+    const counts = tabSuppressionCounts.get(this.id) ?? {
+      tab: 0,
+      shiftTab: 0,
+    };
+    const prevTab = counts.tab > 0;
+    const prevShiftTab = counts.shiftTab > 0;
+    if (suppressTab) counts.tab += 1;
+    if (suppressShiftTab) counts.shiftTab += 1;
+    tabSuppressionCounts.set(this.id, counts);
+    const nextTab = counts.tab > 0;
+    const nextShiftTab = counts.shiftTab > 0;
+    if (prevTab !== nextTab || prevShiftTab !== nextShiftTab) {
+      request(native =>
+        native.windowSetTabNavigationSuppressed(this.id, nextTab, nextShiftTab),
+      ).catch(() => {});
+    }
+    let removed = false;
+    return {
+      remove: () => {
+        if (removed) return;
+        removed = true;
+        const current = tabSuppressionCounts.get(this.id);
+        if (!current) return;
+        const beforeTab = current.tab > 0;
+        const beforeShiftTab = current.shiftTab > 0;
+        if (suppressTab) current.tab = Math.max(0, current.tab - 1);
+        if (suppressShiftTab) {
+          current.shiftTab = Math.max(0, current.shiftTab - 1);
+        }
+        const afterTab = current.tab > 0;
+        const afterShiftTab = current.shiftTab > 0;
+        if (current.tab === 0 && current.shiftTab === 0) {
+          tabSuppressionCounts.delete(this.id);
+        }
+        if (beforeTab !== afterTab || beforeShiftTab !== afterShiftTab) {
+          request(native =>
+            native.windowSetTabNavigationSuppressed(
+              this.id,
+              afterTab,
+              afterShiftTab,
+            ),
+          ).catch(() => {});
+        }
+      },
+    };
+  }
+
+  /**
+   * Sets the color of the default keyboard focus ring drawn around focused
+   * controls in this window, or `null` to restore the default blue ring.
+   */
+  setFocusRingColor(color: ColorValue | null): Promise<void> {
+    if (color == null) {
+      return request(native => native.windowSetFocusRingColor(this.id, null));
+    }
+    const argb = processColor(color);
+    if (typeof argb !== 'number') {
+      return Promise.reject(
+        new TypeError('setFocusRingColor needs a plain color or null'),
+      );
+    }
+    return request(native => native.windowSetFocusRingColor(this.id, argb));
   }
 
   setTitle(title: string): Promise<void> {

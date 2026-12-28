@@ -72,6 +72,8 @@ export type DesktopStateStyle = Pick<
 > & {
   /** The color of the text inside the view. */
   color?: ColorValue;
+  /** The outline style, including `'none'` to suppress an outline or default focus ring. */
+  outlineStyle?: 'solid' | 'dotted' | 'dashed' | 'none';
 };
 
 /**
