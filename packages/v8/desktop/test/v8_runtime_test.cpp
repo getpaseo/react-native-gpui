@@ -48,8 +48,7 @@ static int runExitWhileRunningChild() {
   // after V8PlatformWrapper and would be destroyed before it at exit if stored
   // as a function-local static with a non-trivial destructor.
   rngpui::v8engine::setForegroundTaskHook(r, [] {});
-  rngpui::v8engine::enableIdleCompaction(
-      r, [](std::function<void()>) {}, 5000);
+  rngpui::v8engine::enableIdleCompaction(r, [](std::function<void()>) {}, 5000);
 
   std::atomic<int> iterations{0};
   std::mutex readyMutex;
@@ -82,9 +81,7 @@ static int runExitWhileRunningChild() {
           "if (_keep.length > 2000) _keep.length = 0;"
           "hot(500);");
       jsi::Value::createFromJsonUtf8(
-          r,
-          reinterpret_cast<const uint8_t*>(payload.data()),
-          payload.size());
+          r, reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
       r.drainMicrotasks(0);
       if (iterations.fetch_add(1, std::memory_order_release) == 2) {
         {
