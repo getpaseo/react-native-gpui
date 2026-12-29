@@ -1973,13 +1973,11 @@ mod tests {
         let _ = draw(cx);
         let before = cx.read_entity(&root, |root, _| root.render_count.get());
 
-        // On non-macOS test runners `platform_window::set_background_color` returns
-        // unsupported, but the root fallback backdrop still updates for runtime theme switches.
+        // Headless test windows have no OS window handle (and non-macOS has no
+        // platform background hook), so ignore the platform call error and
+        // assert that the root fallback backdrop still updates for runtime theme switches.
         cx.update(|cx| {
-            let result = set_background_color(cx, MAIN_WINDOW_KEY, 0xFF1F_1F1E);
-            if cfg!(target_os = "macos") {
-                assert!(result.is_ok(), "{result:?}");
-            }
+            let _ = set_background_color(cx, MAIN_WINDOW_KEY, 0xFF1F_1F1E);
         });
         let img = draw(cx);
         let pixel = img.get_pixel(img.width() / 2, img.height() / 2);
