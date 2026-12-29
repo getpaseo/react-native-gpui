@@ -25,21 +25,23 @@ PackagerConnection::PackagerConnection(
 }
 
 PackagerConnection::~PackagerConnection() noexcept {
+  isDestroyed_.store(true, std::memory_order_release);
   reconnectThread_.quit();
-  if (websocket_) {
-    websocket_->setOnClosedCallback(nullptr);
-    websocket_->setOnMessageCallback(nullptr);
-    websocket_->close("PackagerConnection destroyed");
-  }
+  // Destroy before member teardown so any in-flight WebSocket callback finishes
+  // while `reconnectThread_` and the atomic flags are still alive.
+  websocket_.reset();
 }
 
 void PackagerConnection::attemptConnection() {
-  if (websocket_) {
-    websocket_->setOnClosedCallback(nullptr);
-    websocket_->close("reconnecting");
+  if (isDestroyed_.load(std::memory_order_acquire)) {
+    return;
   }
+  websocket_.reset();
   websocket_ = webSocketClientFactory_();
   websocket_->setOnMessageCallback([this](const std::string& message) {
+    if (isDestroyed_.load(std::memory_order_acquire)) {
+      return;
+    }
     LOG(INFO) << "Received message from packager: " << message;
     auto json = nlohmann::json::parse(message, nullptr, false);
     if (json.is_discarded() || json.is_null() || json["version"] != 2) {
@@ -53,12 +55,18 @@ void PackagerConnection::attemptConnection() {
     }
   });
   websocket_->setOnClosedCallback([this](const std::string& reason) {
+    if (isDestroyed_.load(std::memory_order_acquire)) {
+      return;
+    }
     LOG(INFO) << "PackagerConnection closed: " << reason;
     scheduleReconnect();
   });
   websocket_->connect(
       packagerConnectionUrl_,
       [this](bool success, const std::string& /*error*/) {
+        if (isDestroyed_.load(std::memory_order_acquire)) {
+          return;
+        }
         if (success) {
           if (!isInitialConnection_) {
             LOG(INFO)
@@ -75,6 +83,9 @@ void PackagerConnection::attemptConnection() {
 }
 
 void PackagerConnection::scheduleReconnect() {
+  if (isDestroyed_.load(std::memory_order_acquire)) {
+    return;
+  }
   if (reconnectPending_.exchange(true)) {
     return;
   }

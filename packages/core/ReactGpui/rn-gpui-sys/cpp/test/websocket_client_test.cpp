@@ -567,6 +567,22 @@ void checkReentrantDestroyInsideOnConnect() {
     check(fired, "reentrant-onconnect: invalid URL callback destroyed client");
   }
 
+  // CRLF injection in handshake subprotocols must be rejected before connect.
+  {
+    bool rejected = false;
+    std::string errorMsg;
+    auto client = std::make_unique<facebook::react::WebSocketClient>();
+    client->setHandshake({}, {"chat.v1", "bad\r\nX-Injected: 1"});
+    client->connect(
+        "ws://127.0.0.1:1/never", [&](bool ok, const std::string& msg) {
+          rejected = !ok;
+          errorMsg = msg;
+        });
+    check(
+        rejected,
+        "handshake: CRLF in protocol rejected (msg=" + errorMsg + ")");
+  }
+
   // Successful connect + destroy inside onConnect callback.
   LoopbackServer server;
   std::thread serverThread([&] {

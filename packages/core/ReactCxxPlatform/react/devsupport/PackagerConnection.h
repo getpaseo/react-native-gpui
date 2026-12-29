@@ -40,10 +40,12 @@ class PackagerConnection {
   const std::string packagerConnectionUrl_;
   const LiveReloadCallback liveReloadCallback_;
   const ShowDevMenuCallback showDevMenuCallback_;
-  std::unique_ptr<IWebSocketClient> websocket_;
   std::atomic<bool> isInitialConnection_{true};
   std::atomic<bool> reconnectPending_{false};
+  std::atomic<bool> isDestroyed_{false};
   TaskDispatchThread reconnectThread_{"PackagerReconnect"};
+  // Declared last so it is destroyed before members its callbacks reference.
+  std::unique_ptr<IWebSocketClient> websocket_;
 };
 
 } // namespace facebook::react

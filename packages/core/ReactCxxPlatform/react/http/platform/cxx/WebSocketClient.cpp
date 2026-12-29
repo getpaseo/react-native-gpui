@@ -357,6 +357,12 @@ void WebSocketClient::connect(
       return;
     }
   }
+  for (const auto& protocol : impl_->protocols_) {
+    if (breaksLine(protocol)) {
+      impl_->failed("A WebSocket protocol contains a line break");
+      return;
+    }
+  }
 
   impl_->post([](Impl& impl) { impl.open(); });
   static std::atomic<int32_t> threadCount{0};

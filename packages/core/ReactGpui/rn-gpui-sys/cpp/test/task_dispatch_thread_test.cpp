@@ -102,18 +102,21 @@ void checkFifoOrderingAndPreemptionSafety() {
       "fifo: equal-deadline tasks executed in exact FIFO order");
 
   // Inserting an earlier-deadline task while a task runs must not drop the new
-  // task or run the outer task twice.
+  // task or run the outer task twice. The negative delay forces inner onto
+  // queue_.top() while outer is executing (inner.dispatchTime < outer's).
   std::atomic<int> outerRuns{0};
   std::atomic<int> innerRuns{0};
   dispatcher.runAsync([&] {
-    outerRuns.fetch_add(1);
-    dispatcher.runAsync([&] { innerRuns.fetch_add(1); });
+    if (outerRuns.fetch_add(1) == 0) {
+      dispatcher.runAsync(
+          [&] { innerRuns.fetch_add(1); }, std::chrono::milliseconds(-100));
+    }
   });
   dispatcher.runSync([] {});
   dispatcher.runSync([] {});
   check(
       outerRuns.load() == 1 && innerRuns.load() == 1,
-      "fifo: task queued from running task executes once (outer=" +
+      "fifo: earlier-deadline task queued from running task executes once (outer=" +
           std::to_string(outerRuns.load()) +
           ", inner=" + std::to_string(innerRuns.load()) + ")");
 }

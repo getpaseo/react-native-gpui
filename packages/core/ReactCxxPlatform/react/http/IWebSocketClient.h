@@ -24,6 +24,12 @@ class IWebSocketClient {
   using OnMessageFrameCallback = std::function<void(const std::string &, bool)>;
   using OnClosedFrameCallback = std::function<void(uint16_t, const std::string &)>;
 
+  /**
+   * Destroying the client detaches all callbacks, waits for any in-flight
+   * callback to finish, and aborts the connection immediately without blocking
+   * on the peer. Owners must destroy the client (or declare it last) before
+   * tearing down state referenced by callbacks.
+   */
   virtual ~IWebSocketClient() = default;
 
   virtual void setOnClosedCallback(OnClosedCallback &&callback) noexcept = 0;
@@ -54,6 +60,11 @@ class IWebSocketClient {
 
   virtual void connect(const std::string &url, OnConnectCallback && = nullptr) = 0;
 
+  /**
+   * Initiates an asynchronous close and returns without blocking the caller.
+   * Registered callbacks may continue to fire until the close completes or the
+   * client is destroyed.
+   */
   virtual void close(const std::string &reason) = 0;
 
   virtual void close(uint16_t code, const std::string &reason) {

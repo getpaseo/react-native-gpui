@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 extern "C" uint64_t rn_gpui_http_requests_in_flight() noexcept;
@@ -43,8 +44,32 @@ void sliceInit(void* self, const void* ptr, std::size_t len) noexcept {
 } // namespace rust::cxxbridge1
 
 namespace facebook::react {
-std::optional<std::string> readBlob(const std::string&, uint64_t, uint64_t) {
-  return std::nullopt;
+namespace {
+std::mutex g_blobsMutex;
+std::unordered_map<std::string, std::string> g_blobs;
+} // namespace
+
+void testStoreBlob(std::string blobId, std::string bytes) {
+  std::lock_guard<std::mutex> lock(g_blobsMutex);
+  g_blobs[std::move(blobId)] = std::move(bytes);
+}
+
+void testEraseBlob(const std::string& blobId) {
+  std::lock_guard<std::mutex> lock(g_blobsMutex);
+  g_blobs.erase(blobId);
+}
+
+std::optional<std::string>
+readBlob(const std::string& blobId, uint64_t offset, uint64_t size) {
+  std::lock_guard<std::mutex> lock(g_blobsMutex);
+  const auto it = g_blobs.find(blobId);
+  if (it == g_blobs.end() || offset > it->second.size()) {
+    return std::nullopt;
+  }
+  const size_t available = it->second.size() - static_cast<size_t>(offset);
+  const size_t length =
+      size < available ? static_cast<size_t>(size) : available;
+  return it->second.substr(static_cast<size_t>(offset), length);
 }
 } // namespace facebook::react
 
@@ -284,7 +309,114 @@ void checkBase64PostBodyArrivesIntact() {
           std::to_string(receivedBody.size()) + " bytes)");
 }
 
-// 3. Canceling an in-flight GpuiHttpBridge request against a hung server must
+// 3. Blob POST body must be read eagerly inside sendRequest() so erasing the
+//    blob immediately after sendRequest() returns still delivers the full body.
+void checkBlobPostBodyEagerReadArrivesIntact() {
+  boost::asio::io_context io;
+  tcp::acceptor acceptor(
+      io, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+  const uint16_t port = acceptor.local_endpoint().port();
+
+  std::string expectedBody;
+  expectedBody.reserve(4096);
+  for (int i = 0; i < 4096; ++i) {
+    expectedBody.push_back(static_cast<char>((i * 53 + 7) & 0xFF));
+  }
+
+  std::string receivedBody;
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(io);
+      acceptor.accept(sock);
+      boost::asio::streambuf buf;
+      boost::asio::read_until(sock, buf, "\r\n\r\n");
+      std::string data(
+          boost::asio::buffers_begin(buf.data()),
+          boost::asio::buffers_end(buf.data()));
+      const auto headerEnd = data.find("\r\n\r\n");
+      std::string headers = data.substr(0, headerEnd);
+      receivedBody = data.substr(headerEnd + 4);
+
+      size_t contentLength = 0;
+      const std::string key = "Content-Length:";
+      auto pos = headers.find(key);
+      if (pos == std::string::npos) {
+        pos = headers.find("content-length:");
+      }
+      if (pos != std::string::npos) {
+        contentLength = std::stoull(headers.substr(pos + key.size()));
+      }
+      while (receivedBody.size() < contentLength) {
+        char chunk[1024];
+        const size_t n = sock.read_some(boost::asio::buffer(chunk));
+        if (n == 0) {
+          break;
+        }
+        receivedBody.append(chunk, n);
+      }
+      const std::string reply =
+          "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+      boost::asio::write(sock, boost::asio::buffer(reply));
+    } catch (...) {
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool done = false;
+  uint16_t status = 0;
+  std::string errorText;
+
+  const std::string blobId = "eager-blob-1";
+  facebook::react::testStoreBlob(blobId, expectedBody);
+
+  auto client = rngpui::gpui_http_client_factory()();
+  facebook::react::http::NetworkCallbacks callbacks;
+  callbacks.onResponse = [&](uint16_t code,
+                             facebook::react::http::Headers,
+                             std::string) { status = code; };
+  callbacks.onResponseComplete = [&](std::string err, bool) {
+    std::lock_guard<std::mutex> lock(mutex);
+    errorText = std::move(err);
+    done = true;
+    cv.notify_all();
+  };
+
+  facebook::react::http::Body body;
+  body.blob = facebook::react::http::BlobReference{
+      blobId, 0, static_cast<uint64_t>(expectedBody.size())};
+
+  auto token = client->sendRequest(
+      std::move(callbacks),
+      "POST",
+      "http://127.0.0.1:" + std::to_string(port) + "/upload-blob",
+      {{"Content-Type", "application/octet-stream"}},
+      std::move(body),
+      5000);
+
+  // Release the blob immediately after sendRequest() returns, mimicking JS
+  // releasing the Blob while the worker thread transfers the body.
+  facebook::react::testEraseBlob(blobId);
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ok =
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; });
+    check(ok, "http-blob: request completed");
+  }
+  serverThread.join();
+
+  check(
+      status == 200 && errorText.empty(),
+      "http-blob: status=200 and no error (status=" + std::to_string(status) +
+          ", err=" + errorText + ")");
+  check(
+      receivedBody == expectedBody,
+      "http-blob: received body matches expected 4096 bytes (got " +
+          std::to_string(receivedBody.size()) + " bytes)");
+}
+
+// 4. Canceling an in-flight GpuiHttpBridge request against a hung server must
 //    abort libcurl promptly instead of leaking threads forever.
 void checkHttpBridgeCancelAbortsCurl() {
   boost::asio::io_context io;
@@ -369,6 +501,7 @@ void checkHttpBridgeCancelAbortsCurl() {
 int main() {
   checkTimeoutIsMilliseconds();
   checkBase64PostBodyArrivesIntact();
+  checkBlobPostBodyEagerReadArrivesIntact();
   checkHttpBridgeCancelAbortsCurl();
 
   if (failures != 0) {

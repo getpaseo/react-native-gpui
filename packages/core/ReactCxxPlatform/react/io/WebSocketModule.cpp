@@ -53,10 +53,12 @@ WebSocketModule::~WebSocketModule() {
 }
 
 void WebSocketModule::releaseConnection(int32_t socketID) {
-  // Only the JS thread owns connections_. Destroying a client joins its IO
-  // thread, so terminal callbacks must dispatch here rather than delete it
-  // from that IO thread. RN's JS WebSocket is already CLOSED when it receives
-  // a terminal event and does not call the native close method afterward.
+  // Only the JS thread owns connections_. Terminal callbacks dispatch here so
+  // the client is destroyed on the JS thread (where ~WebSocketClient() detaches
+  // callbacks, waits for any in-flight callback, and posts an immediate
+  // non-blocking abort) rather than from the WebSocket I/O thread. RN's JS
+  // WebSocket is already CLOSED when it receives a terminal event and does not
+  // call the native close method afterward.
   auto it = connections_.find(socketID);
   if (it == connections_.end()) {
     return;
