@@ -41,7 +41,9 @@ struct Result {
 
 /// The handle a cancelled request is found by.
 struct InFlight {
-  std::atomic<bool> cancelled{false};
+  std::mutex mutex;
+  bool cancelled{false};
+  std::unique_ptr<http::IRequestToken> token;
 };
 
 std::mutex g_requestsMutex;
@@ -152,13 +154,34 @@ void rn_gpui_http_request(
         if (!bodyText.empty()) {
           requestBody.string = bodyText;
         }
+        bool cancelledBeforeStart = false;
+        {
+          std::lock_guard<std::mutex> lock(state->mutex);
+          cancelledBeforeStart = state->cancelled;
+        }
+        if (cancelledBeforeStart) {
+          std::lock_guard<std::mutex> mapLock(g_requestsMutex);
+          g_requests.erase(request_id);
+          return;
+        }
+
         auto client = gpui_http_client_factory()();
-        client->sendRequest(
+        auto token = client->sendRequest(
             std::move(callbacks),
             methodText,
             urlText,
             parseHeaders(headersText),
             std::move(requestBody));
+        {
+          std::lock_guard<std::mutex> lock(state->mutex);
+          if (state->cancelled) {
+            if (token) {
+              token->cancel();
+            }
+          } else {
+            state->token = std::move(token);
+          }
+        }
 
         // `sendRequest` returns as soon as the transfer has been started on its
         // own thread, so the response is awaited here rather than assumed.
@@ -170,7 +193,13 @@ void rn_gpui_http_request(
           std::lock_guard<std::mutex> lock(g_requestsMutex);
           g_requests.erase(request_id);
         }
-        if (state->cancelled.load(std::memory_order_relaxed)) {
+        bool wasCancelled = false;
+        {
+          std::lock_guard<std::mutex> lock(state->mutex);
+          wasCancelled = state->cancelled;
+          state->token.reset();
+        }
+        if (wasCancelled) {
           return;
         }
         const auto serialized = serializeHeaders(result->headers);
@@ -189,10 +218,21 @@ void rn_gpui_http_request(
 }
 
 void rn_gpui_http_request_cancel(std::uint64_t request_id) {
-  std::lock_guard<std::mutex> lock(g_requestsMutex);
-  const auto it = g_requests.find(request_id);
-  if (it != g_requests.end()) {
-    it->second->cancelled.store(true, std::memory_order_relaxed);
+  std::shared_ptr<InFlight> state;
+  {
+    std::lock_guard<std::mutex> lock(g_requestsMutex);
+    const auto it = g_requests.find(request_id);
+    if (it != g_requests.end()) {
+      state = it->second;
+    }
+  }
+  if (!state) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(state->mutex);
+  state->cancelled = true;
+  if (state->token) {
+    state->token->cancel();
   }
 }
 

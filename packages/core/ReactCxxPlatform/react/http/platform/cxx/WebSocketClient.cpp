@@ -7,26 +7,33 @@
 
 #include "WebSocketClient.h"
 
+#include <boost/asio/connect.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/ssl.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/ssl.hpp>
 #include <boost/beast/websocket.hpp>
-#include <folly/Synchronized.h>
 #include <folly/Uri.h>
 #include <folly/system/ThreadName.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <react/debug/react_native_assert.h>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <mutex>
-#include <queue>
+#include <optional>
+#include <thread>
+#include <utility>
 #include <variant>
+#include <vector>
 #if defined(__APPLE__)
 #include <Security/Security.h>
 #endif
 #if defined(_WIN32)
 #include <openssl/err.h>
-#include <openssl/x509.h>
 #include <wincrypt.h>
 #include <windows.h>
 #endif
@@ -130,117 +137,317 @@ void loadWindowsSystemRoots(boost::asio::ssl::context& context) {
   }
 }
 #endif
+
+// Counts a message until it is written or dropped.
+struct MessageInFlight {
+  MessageInFlight() {
+    webSocketMessagesInFlight.fetch_add(1, std::memory_order_relaxed);
+  }
+  ~MessageInFlight() {
+    webSocketMessagesInFlight.fetch_sub(1, std::memory_order_relaxed);
+  }
+  MessageInFlight(const MessageInFlight&) = delete;
+  MessageInFlight& operator=(const MessageInFlight&) = delete;
+};
+
+struct OutgoingMessage {
+  std::string data;
+  bool binary;
+  MessageInFlight counted;
+
+  OutgoingMessage(std::string bytes, bool isBinary)
+      : data(std::move(bytes)), binary(isBinary) {}
+};
+
+// RFC 6455 close reason payloads are limited to 123 UTF-8 bytes; never split a
+// multi-byte UTF-8 sequence.
+std::string truncateCloseReason(const std::string& reason) {
+  size_t length = std::min<size_t>(reason.size(), 123);
+  while (length < reason.size() && length > 0 &&
+         (static_cast<unsigned char>(reason[length]) & 0xC0) == 0x80) {
+    --length;
+  }
+  return reason.substr(0, length);
+}
+
 } // namespace
 
 extern "C" uint64_t rn_gpui_websocket_messages_in_flight() noexcept {
   return webSocketMessagesInFlight.load(std::memory_order_relaxed);
 }
 
+// Everything below `post` runs exclusively on the socket's I/O thread, so the
+// socket, timer, resolver, and outgoing queue need no lock.
 struct WebSocketClient::Impl final : public std::enable_shared_from_this<Impl> {
-  void onResolveCompleted(
-      boost::system::error_code ec,
-      const boost::asio::ip::tcp::resolver::results_type& results);
+  explicit Impl(Timeouts timeouts) noexcept : timeouts_(timeouts) {}
 
-  void onConnectionCompleted(boost::system::error_code ec);
+  template <typename Work>
+  void post(Work&& work) {
+    // Weak, so work posted after the I/O thread exits cannot resurrect Impl.
+    boost::asio::post(
+        ioContext_,
+        [weak = weak_from_this(), work = std::forward<Work>(work)]() {
+          if (auto self = weak.lock()) {
+            work(*self);
+          }
+        });
+  }
 
-  void onTlsHandshakeCompleted(boost::system::error_code ec);
+  template <typename Work>
+  void withSocket(Work&& work) {
+    std::visit(std::forward<Work>(work), *ws_);
+  }
 
-  void onHandshakeCompleted(boost::system::error_code ec);
+  bool isDetached() const noexcept {
+    return detached_.load(std::memory_order_acquire);
+  }
 
+  void send(std::shared_ptr<OutgoingMessage> message);
+  void open();
+  void handshake();
+  void opened(boost::system::error_code ec);
+  void failed(const std::string& error);
   void listen();
-
   void write();
+  void startClose(uint16_t code, const std::string& reason);
+  void sendClose();
+  void abort();
+  void closed(uint16_t code, const std::string& reason);
+  void shutDown();
 
-  void onConnectCallback(bool connected, const std::string& error);
-  void onClosed(uint16_t code, const std::string& reason);
+  // Runs `callback` unless the client is being destroyed. `~WebSocketClient()`
+  // locks the same mutex and clears callbacks, so no callback runs after it
+  // returns and re-entrant destroy/close inside a callback cannot deadlock.
+  template <typename Callback, typename... Args>
+  void notify(const Callback& callback, const Args&... args) {
+    std::lock_guard<std::recursive_mutex> lock(callbacksMutex_);
+    if (!isDetached() && callback) {
+      // Copy first: the callback may replace itself or destroy the client.
+      const Callback current = callback;
+      current(args...);
+    }
+  }
 
-  // Callbacks and Uri
+  const Timeouts timeouts_;
+
+  mutable std::recursive_mutex callbacksMutex_;
+  std::atomic<bool> detached_{false};
+  std::atomic<bool> acceptingSends_{true};
   OnConnectCallback onConnectCallback_;
   OnClosedCallback onClosedCallback_;
   OnMessageCallback onMessageCallback_;
   OnMessageFrameCallback onMessageFrameCallback_;
   OnClosedFrameCallback onClosedFrameCallback_;
-  std::optional<folly::Uri> uri_;
 
-  // Boost Beast WebSocket Client
+  std::optional<folly::Uri> uri_;
+  std::vector<std::pair<std::string, std::string>> headers_;
+  std::vector<std::string> protocols_;
+  std::string protocol_;
+
   boost::asio::io_context ioContext_;
   boost::asio::ip::tcp::resolver resolver_{ioContext_};
-  boost::beast::multi_buffer buffer_;
+  boost::asio::steady_timer deadline_{ioContext_};
   boost::asio::ssl::context tlsContext_{boost::asio::ssl::context::tls_client};
-  folly::Synchronized<AnyWebSocket> ws_{
-      AnyWebSocket{PlainWebSocket{ioContext_}}};
+  std::optional<AnyWebSocket> ws_;
+  boost::beast::multi_buffer buffer_;
+  boost::beast::websocket::response_type response_;
 
-  // Input and Output handling
-  std::mutex mutexOut_;
-  std::queue<std::pair<std::string, bool>> messagesOut_;
-  std::atomic<bool> isWriting_{false};
-  std::atomic<bool> isClosing_{false};
-  std::atomic<bool> didReportClosed_{false};
+  std::deque<std::shared_ptr<OutgoingMessage>> messagesOut_;
+  bool isOpen_{false};
+  bool isWriting_{false};
+  bool isPinging_{false};
+  bool isClosing_{false};
+  bool isCloseSent_{false};
+  bool isClosed_{false};
+  uint16_t closeCode_{1000};
+  std::string closeReason_;
+  std::atomic<bool> started_{false};
 };
 
-WebSocketClient::WebSocketClient() noexcept
-    : impl_(std::make_shared<WebSocketClient::Impl>()) {}
+WebSocketClient::WebSocketClient() noexcept : WebSocketClient(Timeouts{}) {}
+
+WebSocketClient::WebSocketClient(Timeouts timeouts) noexcept
+    : impl_(std::make_shared<WebSocketClient::Impl>(timeouts)) {}
 
 WebSocketClient::~WebSocketClient() {
-  WebSocketClient::close("Force close as WebSocketClient being destroyed");
+  impl_->acceptingSends_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::recursive_mutex> lock(impl_->callbacksMutex_);
+    impl_->detached_.store(true, std::memory_order_release);
+    impl_->onConnectCallback_ = nullptr;
+    impl_->onClosedCallback_ = nullptr;
+    impl_->onMessageCallback_ = nullptr;
+    impl_->onMessageFrameCallback_ = nullptr;
+    impl_->onClosedFrameCallback_ = nullptr;
+  }
+  impl_->post([](Impl& impl) { impl.abort(); });
 }
 
 void WebSocketClient::setOnClosedCallback(
     OnClosedCallback&& callback) noexcept {
+  std::lock_guard<std::recursive_mutex> lock(impl_->callbacksMutex_);
   impl_->onClosedCallback_ = std::move(callback);
 }
 
 void WebSocketClient::setOnMessageCallback(
     OnMessageCallback&& callback) noexcept {
+  std::lock_guard<std::recursive_mutex> lock(impl_->callbacksMutex_);
   impl_->onMessageCallback_ = std::move(callback);
 }
 
 void WebSocketClient::setOnMessageFrameCallback(
     OnMessageFrameCallback&& callback) noexcept {
+  std::lock_guard<std::recursive_mutex> lock(impl_->callbacksMutex_);
   impl_->onMessageFrameCallback_ = std::move(callback);
 }
 
 void WebSocketClient::setOnClosedFrameCallback(
     OnClosedFrameCallback&& callback) noexcept {
+  std::lock_guard<std::recursive_mutex> lock(impl_->callbacksMutex_);
   impl_->onClosedFrameCallback_ = std::move(callback);
+}
+
+void WebSocketClient::setHandshake(
+    std::vector<std::pair<std::string, std::string>> headers,
+    std::vector<std::string> protocols) {
+  impl_->headers_ = std::move(headers);
+  impl_->protocols_ = std::move(protocols);
+}
+
+std::string WebSocketClient::protocol() const {
+  std::lock_guard<std::recursive_mutex> lock(impl_->callbacksMutex_);
+  return impl_->protocol_;
 }
 
 void WebSocketClient::connect(
     const std::string& url,
     OnConnectCallback&& callback) {
-  if (thread_) {
+  if (impl_->started_.exchange(true)) {
     react_native_assert(false && "WebSocketClient::connect() called twice");
     return;
   }
+  {
+    std::lock_guard<std::recursive_mutex> lock(impl_->callbacksMutex_);
+    impl_->onConnectCallback_ = std::move(callback);
+  }
 
-  impl_->onConnectCallback_ = std::move(callback);
-  impl_->uri_ = folly::Uri{url};
   // React Native hands its own clients http(s) URLs (Metro's HMR client opens
   // `http://host:port/hot`) and every platform's socket takes them as ws(s).
-  if (impl_->uri_->scheme() == "http") {
-    impl_->uri_ = folly::Uri{"ws" + url.substr(4)};
-  } else if (impl_->uri_->scheme() == "https") {
-    impl_->uri_ = folly::Uri{"wss" + url.substr(5)};
+  std::string address = url;
+  if (address.starts_with("http:") || address.starts_with("https:")) {
+    address.replace(0, 4, "ws");
   }
-  if (impl_->uri_->scheme() != "ws" && impl_->uri_->scheme() != "wss") {
-    impl_->onConnectCallback(false, "WebSocket URL must use ws:// or wss://");
+  try {
+    impl_->uri_ = folly::Uri{address};
+  } catch (const std::exception&) {
+    impl_->failed("The WebSocket URL is not valid");
     return;
   }
-  if (impl_->uri_->scheme() == "wss") {
-    try {
-      impl_->tlsContext_.set_default_verify_paths();
-    } catch (const std::exception& error) {
-      LOG(WARNING) << "[gpui-ws] OpenSSL default trust paths unavailable: "
-                   << error.what();
+  if (impl_->uri_->scheme() != "ws" && impl_->uri_->scheme() != "wss") {
+    impl_->failed("WebSocket URL must use ws:// or wss://");
+    return;
+  }
+  const auto breaksLine = [](const std::string& text) {
+    return text.find_first_of("\r\n") != std::string::npos;
+  };
+  for (const auto& [name, value] : impl_->headers_) {
+    if (breaksLine(name) || breaksLine(value)) {
+      impl_->failed("A WebSocket header contains a line break");
+      return;
     }
-    impl_->tlsContext_.set_verify_mode(boost::asio::ssl::verify_peer);
+  }
+
+  impl_->post([](Impl& impl) { impl.open(); });
+  static std::atomic<int32_t> threadCount{0};
+  std::thread([impl = impl_, id = threadCount++]() {
+    folly::setThreadName("WebSocket" + std::to_string(id));
+    try {
+      impl->ioContext_.run();
+    } catch (const std::exception& error) {
+      if (!impl->isDetached()) {
+        LOG(ERROR) << "[gpui-ws] " << error.what();
+      }
+    }
+  }).detach();
+}
+
+void WebSocketClient::close(const std::string& reason) {
+  close(1000, reason);
+}
+
+void WebSocketClient::close(uint16_t code, const std::string& reason) {
+  impl_->acceptingSends_.store(false, std::memory_order_release);
+  impl_->post([code, reason](Impl& impl) { impl.startClose(code, reason); });
+}
+
+void WebSocketClient::send(const std::string& message) {
+  if (!impl_->acceptingSends_.load(std::memory_order_acquire)) {
+    return;
+  }
+  impl_->send(std::make_shared<OutgoingMessage>(message, false));
+}
+
+void WebSocketClient::sendBinary(const std::string& bytes) {
+  if (!impl_->acceptingSends_.load(std::memory_order_acquire)) {
+    return;
+  }
+  impl_->send(std::make_shared<OutgoingMessage>(bytes, true));
+}
+
+void WebSocketClient::ping() {
+  impl_->post([](Impl& impl) {
+    if (!impl.isOpen_ || impl.isClosing_ || impl.isClosed_ || impl.isPinging_) {
+      return;
+    }
+    impl.isPinging_ = true;
+    impl.withSocket([self = impl.shared_from_this()](auto& socket) {
+      socket.async_ping({}, [self](boost::beast::error_code ec) {
+        self->isPinging_ = false;
+        if (ec && !self->isClosing_ && !self->isDetached()) {
+          LOG(ERROR) << "Error pinging websocket: " << ec.message();
+        }
+      });
+    });
+  });
+}
+
+void WebSocketClient::Impl::send(std::shared_ptr<OutgoingMessage> message) {
+  post([message = std::move(message)](Impl& impl) {
+    if (!impl.isClosing_ && !impl.isClosed_) {
+      impl.messagesOut_.push_back(message);
+      impl.write();
+    }
+  });
+}
+
+void WebSocketClient::Impl::open() {
+  if (isClosing_ || isClosed_) {
+    return;
+  }
+  deadline_.expires_after(timeouts_.connect);
+  deadline_.async_wait([weak = weak_from_this()](boost::system::error_code ec) {
+    if (auto self = weak.lock(); self && !ec && !self->isOpen_) {
+      self->failed("The connection timed out");
+    }
+  });
+
+  const bool secure = uri_->scheme() == "wss";
+  const auto hostname = uri_->hostname();
+  if (secure) {
+    try {
+      tlsContext_.set_default_verify_paths();
+    } catch (const std::exception& error) {
+      if (!isDetached()) {
+        LOG(WARNING) << "[gpui-ws] OpenSSL default trust paths unavailable: "
+                     << error.what();
+      }
+    }
+    tlsContext_.set_verify_mode(boost::asio::ssl::verify_peer);
 #if defined(_WIN32)
-    loadWindowsSystemRoots(impl_->tlsContext_);
+    loadWindowsSystemRoots(tlsContext_);
 #endif
-    auto ws = impl_->ws_.wlock();
-    ws->emplace<TlsWebSocket>(impl_->ioContext_, impl_->tlsContext_);
-    auto& tls = std::get<TlsWebSocket>(*ws);
-    const auto hostname = impl_->uri_->hostname();
+    ws_.emplace(std::in_place_type<TlsWebSocket>, ioContext_, tlsContext_);
+    auto& tls = std::get<TlsWebSocket>(*ws_);
     tls.next_layer().set_verify_callback(
         [hostname](
             bool preverified, boost::asio::ssl::verify_context& verifyContext) {
@@ -256,347 +463,290 @@ void WebSocketClient::connect(
 #endif
         });
     if (SSL_set_tlsext_host_name(
-            tls.next_layer().native_handle(),
-            impl_->uri_->hostname().c_str()) != 1) {
-      impl_->onConnectCallback(false, "Could not configure TLS server name");
+            tls.next_layer().native_handle(), hostname.c_str()) != 1) {
+      failed("Could not configure TLS server name");
       return;
     }
+  } else {
+    ws_.emplace(std::in_place_type<PlainWebSocket>, ioContext_);
   }
 
-  // Resolve the domain name
-  impl_->resolver_.async_resolve(
-      impl_->uri_->hostname(),
-      std::to_string(
-          impl_->uri_->port() == 0 ? (impl_->uri_->scheme() == "wss" ? 443 : 80)
-                                   : impl_->uri_->port()),
-      [weakImpl = std::weak_ptr(impl_)](
+  const auto port = uri_->port() == 0 ? (secure ? 443 : 80) : uri_->port();
+  resolver_.async_resolve(
+      hostname,
+      std::to_string(port),
+      [self = shared_from_this()](
           boost::system::error_code ec,
           const boost::asio::ip::tcp::resolver::results_type& results) {
-        if (auto impl = weakImpl.lock()) {
-          impl->onResolveCompleted(ec, results);
+        if (self->isClosing_ || self->isClosed_) {
+          return;
         }
-      });
-
-  // Start the I/O thread
-  static int32_t s_threadId = 0;
-  thread_ = std::make_unique<std::thread>(
-      [weakImpl = std::weak_ptr(impl_), tid = s_threadId++]() {
-        folly::setThreadName("WebSocket" + std::to_string(tid));
-        if (auto impl = weakImpl.lock()) {
-          impl->ioContext_.run();
+        if (ec) {
+          self->failed("Failed to resolve host: " + ec.message());
+          return;
         }
-      });
-}
-
-void WebSocketClient::close(const std::string& reason) {
-  close(1000, reason);
-}
-
-void WebSocketClient::close(uint16_t code, const std::string& reason) {
-  if (!impl_->isClosing_.exchange(true)) {
-    impl_->onClosed(code, reason);
-    {
-      std::lock_guard<std::mutex> lock(impl_->mutexOut_);
-      const auto queued = impl_->messagesOut_.size();
-      while (!impl_->messagesOut_.empty()) impl_->messagesOut_.pop();
-      if (queued > 0)
-        webSocketMessagesInFlight.fetch_sub(queued, std::memory_order_relaxed);
-    }
-    {
-      auto ws = impl_->ws_.wlock();
-      std::visit(
-          [code, &reason](auto& socket) {
-            if (socket.is_open()) {
-              boost::beast::websocket::close_reason closeReason;
-              closeReason.code =
-                  static_cast<boost::beast::websocket::close_code>(code);
-              closeReason.reason = reason;
-              socket.async_close(closeReason, [](auto&&) {});
-            } else {
-              boost::system::error_code ignored;
-              boost::beast::get_lowest_layer(socket).close(ignored);
-            }
-          },
-          *ws);
-    }
-    // Outside the lock: the I/O thread takes it in every completion handler,
-    // so joining while holding it deadlocks against a connection that is
-    // still being set up.
-    if (thread_) {
-      thread_->join();
-    }
-  }
-  thread_ = nullptr;
-}
-
-void WebSocketClient::send(const std::string& message) {
-  {
-    std::lock_guard<std::mutex> lock(impl_->mutexOut_);
-    if (impl_->isClosing_) return;
-    impl_->messagesOut_.emplace(message, false);
-    webSocketMessagesInFlight.fetch_add(1, std::memory_order_relaxed);
-  }
-  impl_->write();
-}
-
-void WebSocketClient::sendBinary(const std::string& bytes) {
-  {
-    std::lock_guard<std::mutex> lock(impl_->mutexOut_);
-    if (impl_->isClosing_) return;
-    impl_->messagesOut_.emplace(bytes, true);
-    webSocketMessagesInFlight.fetch_add(1, std::memory_order_relaxed);
-  }
-  impl_->write();
-}
-
-void WebSocketClient::ping() {
-  auto ws = impl_->ws_.wlock();
-  std::visit(
-      [weakImpl = std::weak_ptr(impl_)](auto& socket) {
-        socket.async_ping({}, [weakImpl](boost::beast::error_code ec) {
-          auto impl = weakImpl.lock();
-          if (!impl || impl->isClosing_) {
-            return;
-          }
-          if (ec) {
-            LOG(ERROR) << "Error pinging websocket: " << ec.message();
-          }
+        self->withSocket([&](auto& socket) {
+          boost::asio::async_connect(
+              boost::beast::get_lowest_layer(socket),
+              results,
+              [self](boost::system::error_code connectError, const auto&) {
+                if (self->isClosing_ || self->isClosed_) {
+                  return;
+                }
+                if (connectError) {
+                  self->failed("Failed to connect: " + connectError.message());
+                  return;
+                }
+                self->withSocket([](auto& connectedSocket) {
+                  boost::system::error_code ignored;
+                  boost::beast::get_lowest_layer(connectedSocket)
+                      .set_option(
+                          boost::asio::socket_base::keep_alive(true), ignored);
+                });
+                if (!std::holds_alternative<TlsWebSocket>(*self->ws_)) {
+                  self->handshake();
+                  return;
+                }
+                std::get<TlsWebSocket>(*self->ws_)
+                    .next_layer()
+                    .async_handshake(
+                        boost::asio::ssl::stream_base::client,
+                        [self](boost::system::error_code tlsError) {
+                          if (self->isClosing_ || self->isClosed_) {
+                            return;
+                          }
+                          if (tlsError) {
+                            self->failed(
+                                "TLS handshake failed: " + tlsError.message());
+                            return;
+                          }
+                          self->handshake();
+                        });
+              });
         });
-      },
-      *ws);
+      });
 }
 
-void WebSocketClient::Impl::onResolveCompleted(
-    boost::system::error_code ec,
-    const boost::asio::ip::tcp::resolver::results_type& results) {
-  if (ec) {
-    // TODO: Handle retry logic here
-    onConnectCallback(false, "Failed to resolve host");
-    return;
-  }
-  if (isClosing_) {
-    // `close()` already closed the socket; connecting now would reopen it and
-    // keep `close()` waiting on this thread until the attempt fails.
-    return;
-  }
-
-  auto ws = ws_.wlock();
-  std::visit(
-      [weakImpl = weak_from_this(), &results](auto& socket) {
-        boost::asio::async_connect(
-            boost::beast::get_lowest_layer(socket),
-            results.begin(),
-            results.end(),
-            [weakImpl](boost::system::error_code connectError, const auto&) {
-              if (auto impl = weakImpl.lock()) {
-                impl->onConnectionCompleted(connectError);
-              }
-            });
-      },
-      *ws);
-}
-
-void WebSocketClient::Impl::onConnectionCompleted(
-    boost::system::error_code ec) {
-  if (ec) {
-    // TODO: Handle retry logic here
-    onConnectCallback(false, "Failed to connect");
-    return;
-  }
-
-  {
-    auto ws = ws_.wlock();
-    if (std::holds_alternative<TlsWebSocket>(*ws)) {
-      std::get<TlsWebSocket>(*ws).next_layer().async_handshake(
-          boost::asio::ssl::stream_base::client,
-          [weakImpl =
-               weak_from_this()](boost::system::error_code handshakeError) {
-            if (auto impl = weakImpl.lock()) {
-              impl->onTlsHandshakeCompleted(handshakeError);
-            }
-          });
-      return;
-    }
-  }
-  // Outside the lock: `onTlsHandshakeCompleted` takes it again, and it is not
-  // recursive, so a plain ws:// connection would stop here for good.
-  onTlsHandshakeCompleted({});
-}
-
-void WebSocketClient::Impl::onTlsHandshakeCompleted(
-    boost::system::error_code ec) {
-  if (ec) {
-    onConnectCallback(false, "TLS handshake failed: " + ec.message());
-    onClosed(1006, ec.message());
-    return;
-  }
-  auto ws = ws_.wlock();
-  // https://datatracker.ietf.org/doc/html/rfc6455#section-3:
-  // > The "resource-name" (also known as /resource name/ in
-  // > https://datatracker.ietf.org/doc/html/rfc6455#section-4.1)
-  // > can be constructed by concatenating the following:
-  // >
-  // > o  "/" if the path component is empty
-  // >
-  // > o  the path component
-  // >
-  // > o  "?" if the query component is non-empty
-  // >
-  // > o  the query component
-  auto resourceName = (uri_->path().empty() ? "/" : uri_->path()) +
+void WebSocketClient::Impl::handshake() {
+  // https://datatracker.ietf.org/doc/html/rfc6455#section-3: the resource name
+  // is the path, or "/" without one, and the query.
+  const auto resourceName = (uri_->path().empty() ? "/" : uri_->path()) +
       (uri_->query().empty() ? "" : "?" + uri_->query());
-  // Perform the websocket handshake
-  const auto port =
-      uri_->port() == 0 ? (uri_->scheme() == "wss" ? 443 : 80) : uri_->port();
-  const auto host = uri_->host() + ":" + std::to_string(port);
-  std::visit(
-      [weakImpl = weak_from_this(), host, resourceName](auto& socket) {
-        socket.async_handshake(
-            host,
-            resourceName,
-            [weakImpl](boost::system::error_code handshakeError) {
-              if (auto impl = weakImpl.lock()) {
-                impl->onHandshakeCompleted(handshakeError);
-              }
-            });
-      },
-      *ws);
+  const auto host = uri_->port() == 0
+      ? uri_->host()
+      : uri_->host() + ":" + std::to_string(uri_->port());
+  withSocket([&, self = shared_from_this()](auto& socket) {
+    // Capture headers/protocols by value rather than `self`: the stream stores
+    // its decorator for its lifetime, so capturing `shared_ptr<Impl>` here
+    // would form a reference cycle (`Impl -> ws_ -> decorator -> Impl`) and
+    // leak every socket's `io_context` file descriptors.
+    socket.set_option(boost::beast::websocket::stream_base::decorator(
+        [headers = headers_, protocols = protocols_](
+            boost::beast::websocket::request_type& request) {
+          for (const auto& [name, value] : headers) {
+            request.set(name, value);
+          }
+          std::string joined;
+          for (const auto& protocol : protocols) {
+            joined += (joined.empty() ? "" : ", ") + protocol;
+          }
+          if (!joined.empty()) {
+            request.set(
+                boost::beast::http::field::sec_websocket_protocol, joined);
+          }
+        }));
+    socket.async_handshake(
+        response_,
+        host,
+        resourceName,
+        [self](boost::system::error_code ec) { self->opened(ec); });
+  });
 }
 
-void WebSocketClient::Impl::onHandshakeCompleted(boost::system::error_code ec) {
-  if (ec) {
-    // TODO: Handle retry logic here
-    onConnectCallback(false, "Failed to handshake");
+void WebSocketClient::Impl::opened(boost::system::error_code ec) {
+  if (isClosing_ || isClosed_) {
     return;
   }
-
-  onConnectCallback(true, "Connected");
-  // Listen for any messages from the server
+  if (ec) {
+    failed("Failed to handshake: " + ec.message());
+    return;
+  }
+  isOpen_ = true;
+  deadline_.cancel();
+  const auto chosen =
+      response_[boost::beast::http::field::sec_websocket_protocol];
+  {
+    std::lock_guard<std::recursive_mutex> lock(callbacksMutex_);
+    protocol_ = std::string(chosen.data(), chosen.size());
+  }
+  notify(onConnectCallback_, true, std::string("Connected"));
+  if (isClosing_ || isClosed_ || isDetached()) {
+    return;
+  }
   listen();
-
-  // Start writing any buffered messages
   write();
 }
 
-void WebSocketClient::Impl::listen() {
-  if (isClosing_) {
+void WebSocketClient::Impl::failed(const std::string& error) {
+  if (isClosing_ || isClosed_) {
     return;
   }
-  auto ws = ws_.wlock();
-  std::visit(
-      [this, weakImpl = weak_from_this()](auto& socket) {
-        socket.async_read(
-            buffer_,
-            [weakImpl](
-                boost::beast::error_code ec, std::size_t bytes_transferred) {
-              auto impl = weakImpl.lock();
-              if (!impl || impl->isClosing_) {
-                return;
+  isClosing_ = true;
+  if (!isDetached()) {
+    LOG(WARNING) << "WebSocket " << (uri_ ? uri_->host() : "")
+                 << " did not connect: " << error;
+  }
+  shutDown();
+  notify(onConnectCallback_, false, error);
+}
+
+void WebSocketClient::Impl::listen() {
+  if (isClosed_ || isDetached()) {
+    return;
+  }
+  withSocket([self = shared_from_this()](auto& socket) {
+    socket.async_read(
+        self->buffer_,
+        [self, &socket](boost::beast::error_code ec, std::size_t /*size*/) {
+          if (ec) {
+            const bool cleanTlsTruncated =
+                ec == boost::asio::ssl::error::stream_truncated &&
+                socket.reason().code !=
+                    boost::beast::websocket::close_code::none;
+            if (ec == boost::beast::websocket::error::closed ||
+                cleanTlsTruncated) {
+              const auto& reason = socket.reason();
+              self->closed(
+                  static_cast<uint16_t>(reason.code),
+                  std::string(reason.reason.data(), reason.reason.size()));
+            } else if (!self->isClosing_) {
+              if (!self->isDetached()) {
+                LOG(ERROR) << "Error reading from websocket: " << ec.message();
               }
-              if (ec) {
-                if (ec == boost::beast::websocket::error::closed) {
-                  auto ws = impl->ws_.rlock();
-                  const auto& reason = std::visit(
-                      [](const auto& current) -> const auto& {
-                        return current.reason();
-                      },
-                      *ws);
-                  impl->onClosed(
-                      static_cast<uint16_t>(reason.code),
-                      std::string(reason.reason.data(), reason.reason.size()));
-                } else {
-                  LOG(ERROR)
-                      << "Error reading from websocket: " << ec.message();
-                  impl->onClosed(1006, ec.message());
-                }
-                return;
-              }
-              std::string message(
-                  boost::beast::buffers_to_string(impl->buffer_.data()));
-              const bool isBinary = std::visit(
-                  [](const auto& current) { return !current.got_text(); },
-                  *impl->ws_.rlock());
-              if (impl->onMessageCallback_) {
-                impl->onMessageCallback_(message);
-              }
-              if (impl->onMessageFrameCallback_) {
-                impl->onMessageFrameCallback_(message, isBinary);
-              }
-              impl->buffer_.consume(bytes_transferred);
-              impl->listen();
-            });
-      },
-      *ws);
+              self->closed(1006, ec.message());
+            }
+            return;
+          }
+          const std::string message =
+              boost::beast::buffers_to_string(self->buffer_.data());
+          const bool isBinary = !socket.got_text();
+          self->buffer_.consume(self->buffer_.size());
+          if (!self->isClosing_ && !self->isClosed_) {
+            self->notify(self->onMessageCallback_, message);
+            self->notify(self->onMessageFrameCallback_, message, isBinary);
+          }
+          if (!self->isClosing_ && !self->isClosed_ && !self->isDetached()) {
+            self->listen();
+          }
+        });
+  });
 }
 
 void WebSocketClient::Impl::write() {
-  // `send()` calls this on the caller's thread and a finished write calls it
-  // on the I/O thread. Beast allows one write in flight per stream, so
-  // claiming the write slot and taking the message happen together under
-  // `mutexOut_`: two threads can't both start a write, and a message queued
-  // while a write finishes isn't left behind.
-  std::shared_ptr<std::pair<std::string, bool>> message;
-  {
-    std::lock_guard<std::mutex> lock(mutexOut_);
-    if (isClosing_ || isWriting_ || messagesOut_.empty()) {
-      return;
-    }
-    isWriting_ = true;
-    message = std::make_shared<std::pair<std::string, bool>>(
-        std::move(messagesOut_.front()));
-    messagesOut_.pop();
-  }
-
-  auto ws = ws_.wlock();
-  std::visit(
-      [message, weakImpl = weak_from_this()](auto& socket) {
-        socket.binary(message->second);
-        socket.async_write(
-            boost::beast::net::buffer(message->first),
-            [message, weakImpl](
-                boost::beast::error_code ec,
-                std::size_t /*bytes_transferred*/) mutable {
-              webSocketMessagesInFlight.fetch_sub(1, std::memory_order_relaxed);
-              auto impl = weakImpl.lock();
-              if (!impl) {
-                return;
-              }
-              {
-                std::lock_guard<std::mutex> lock(impl->mutexOut_);
-                impl->isWriting_ = false;
-              }
-              if (ec) {
-                LOG(ERROR) << "Error writing to websocket: " << ec.message();
-                return;
-              }
-              impl->write();
-              message.reset(); // Release the message after it's been sent
-            });
-      },
-      *ws);
-}
-
-void WebSocketClient::Impl::onConnectCallback(
-    bool connected,
-    const std::string& error) {
-  if (!connected) {
-    LOG(WARNING) << "WebSocket " << (uri_ ? uri_->host() : "") << " did not connect: " << error;
-  }
-  if (onConnectCallback_) {
-    onConnectCallback_(connected, error);
-  }
-}
-
-void WebSocketClient::Impl::onClosed(uint16_t code, const std::string& reason) {
-  if (didReportClosed_.exchange(true)) {
+  // Beast allows one write in flight per stream.
+  if (!isOpen_ || isClosed_ || isWriting_) {
     return;
   }
-  if (onClosedFrameCallback_) {
-    onClosedFrameCallback_(code, reason);
+  if (messagesOut_.empty()) {
+    if (isClosing_) {
+      sendClose();
+    }
+    return;
   }
-  if (onClosedCallback_) {
-    onClosedCallback_(reason);
+  isWriting_ = true;
+  const auto message = messagesOut_.front();
+  messagesOut_.pop_front();
+  withSocket([self = shared_from_this(), message](auto& socket) {
+    socket.binary(message->binary);
+    socket.async_write(
+        boost::asio::buffer(message->data),
+        [self, message](boost::beast::error_code ec, std::size_t /*size*/) {
+          self->isWriting_ = false;
+          if (ec) {
+            if (!self->isClosing_ && !self->isDetached()) {
+              LOG(ERROR) << "Error writing to websocket: " << ec.message();
+            }
+            self->closed(1006, ec.message());
+            return;
+          }
+          self->write();
+        });
+  });
+}
+
+void WebSocketClient::Impl::startClose(
+    uint16_t code,
+    const std::string& reason) {
+  if (isClosing_ || isClosed_) {
+    return;
   }
+  isClosing_ = true;
+  closeCode_ = code;
+  closeReason_ = reason;
+  if (!isOpen_) {
+    closed(1006, reason);
+    return;
+  }
+  deadline_.expires_after(timeouts_.close);
+  deadline_.async_wait([weak = weak_from_this()](boost::system::error_code ec) {
+    if (auto self = weak.lock(); self && !ec) {
+      self->closed(1006, "The server did not answer the close");
+    }
+  });
+  // What was sent before the close goes first.
+  if (!isWriting_) {
+    write();
+  }
+}
+
+void WebSocketClient::Impl::sendClose() {
+  if (isClosed_ || isCloseSent_) {
+    return;
+  }
+  isCloseSent_ = true;
+  boost::beast::websocket::close_reason reason;
+  reason.code = static_cast<boost::beast::websocket::close_code>(closeCode_);
+  reason.reason = truncateCloseReason(closeReason_);
+  withSocket([self = shared_from_this(), &reason](auto& socket) {
+    socket.async_close(reason, [self, &socket](boost::beast::error_code ec) {
+      const bool cleanTlsTruncated =
+          ec == boost::asio::ssl::error::stream_truncated &&
+          socket.reason().code != boost::beast::websocket::close_code::none;
+      self->closed(
+          (!ec || cleanTlsTruncated) ? self->closeCode_ : 1006,
+          self->closeReason_);
+    });
+  });
+}
+
+void WebSocketClient::Impl::abort() {
+  isClosing_ = true;
+  shutDown();
+}
+
+void WebSocketClient::Impl::closed(uint16_t code, const std::string& reason) {
+  if (isClosed_) {
+    return;
+  }
+  isClosing_ = true;
+  shutDown();
+  notify(onClosedFrameCallback_, code, reason);
+  notify(onClosedCallback_, reason);
+}
+
+// Ends what is pending, after which the I/O thread has nothing left to run.
+void WebSocketClient::Impl::shutDown() {
+  isClosed_ = true;
+  acceptingSends_.store(false, std::memory_order_release);
+  deadline_.cancel();
+  resolver_.cancel();
+  if (ws_) {
+    withSocket([](auto& socket) {
+      boost::system::error_code ignored;
+      boost::beast::get_lowest_layer(socket).close(ignored);
+    });
+  }
+  messagesOut_.clear();
 }
 
 WebSocketClientFactory getWebSocketClientFactory() {

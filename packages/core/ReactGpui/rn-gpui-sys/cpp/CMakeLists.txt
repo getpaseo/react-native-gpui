@@ -677,6 +677,60 @@ if(TARGET jsi AND TARGET glog)
   add_test(NAME gpui_turbo_module_queue COMMAND gpui_turbo_module_test)
 endif()
 
+if(TARGET react_cxx_platform_react_http AND TARGET glog AND TARGET OpenSSL::SSL)
+  add_executable(websocket_client_test
+    test/websocket_client_test.cpp)
+  target_include_directories(websocket_client_test PRIVATE
+    "${REACT_CXX_PLATFORM_DIR}"
+    "${REACT_COMMON_DIR}")
+  target_link_libraries(websocket_client_test PRIVATE
+    react_cxx_platform_react_http
+    folly_runtime
+    OpenSSL::SSL
+    glog)
+  add_test(NAME websocket_client COMMAND websocket_client_test)
+endif()
+
+if(TARGET CURL::libcurl AND TARGET folly_runtime AND TARGET glog
+   AND RN_GPUI_CXXBRIDGE_INCLUDE_DIR
+   AND EXISTS "${RN_GPUI_CXXBRIDGE_INCLUDE_DIR}/rust/cxx.h")
+  add_executable(gpui_http_client_test
+    test/gpui_http_client_test.cpp
+    GpuiHttpClient.cpp
+    GpuiHttpBridge.cpp)
+  target_include_directories(gpui_http_client_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${REACT_CXX_PLATFORM_DIR}"
+    "${REACT_COMMON_DIR}"
+    "${REACT_COMMON_DIR}/callinvoker"
+    "${REACT_COMMON_DIR}/jsi"
+    "${REACT_COMMON_DIR}/react/bridging"
+    "${REACT_COMMON_DIR}/react/nativemodule/core"
+    "${RN_GPUI_GENERATED_RNCORE_DIR}/jni"
+    "${RN_GPUI_GENERATED_RNCORE_DIR}/jni/react/renderer/components"
+    "${RN_GPUI_CXXBRIDGE_INCLUDE_DIR}")
+  target_link_libraries(gpui_http_client_test PRIVATE
+    CURL::libcurl
+    folly_runtime
+    OpenSSL::SSL
+    glog)
+  set_target_properties(gpui_http_client_test PROPERTIES UNITY_BUILD OFF)
+  add_test(NAME gpui_http_client COMMAND gpui_http_client_test)
+endif()
+
+if(TARGET react_cxx_platform_react_threading AND TARGET folly_runtime)
+  add_executable(task_dispatch_thread_test
+    test/task_dispatch_thread_test.cpp)
+  target_include_directories(task_dispatch_thread_test PRIVATE
+    "${REACT_CXX_PLATFORM_DIR}"
+    "${REACT_COMMON_DIR}")
+  target_link_libraries(task_dispatch_thread_test PRIVATE
+    react_cxx_platform_react_threading
+    folly_runtime
+    glog)
+  add_test(NAME task_dispatch_thread COMMAND task_dispatch_thread_test)
+endif()
+
 # The engine packages' own smoke tests (for example a VM smoke test) are
 # added by their desktop/CMakeLists.txt, which autolink includes below.
 

@@ -403,13 +403,18 @@ void performRequest(
     curl_easy_setopt(curl.handle, CURLOPT_HTTPHEADER, curl.headers);
   }
   if (timeout > 0) {
-    // The interface documents a timeout in seconds, 0 meaning "no timeout".
-    curl_easy_setopt(curl.handle, CURLOPT_TIMEOUT, static_cast<long>(timeout));
+    // `XMLHttpRequest.timeout` is in milliseconds, 0 meaning "no timeout".
+    curl_easy_setopt(
+        curl.handle, CURLOPT_TIMEOUT_MS, static_cast<long>(timeout));
+  } else {
+    curl_easy_setopt(curl.handle, CURLOPT_CONNECTTIMEOUT_MS, 30000L);
   }
+  curl_easy_setopt(curl.handle, CURLOPT_TCP_KEEPALIVE, 1L);
   if (method != "GET" && method != "get") {
     curl_easy_setopt(curl.handle, CURLOPT_CUSTOMREQUEST, method.c_str());
   }
-  std::optional<std::string> requestBodyBlob;
+  // libcurl reads CURLOPT_POSTFIELDS during the transfer, without a copy.
+  std::optional<std::string> requestBodyBuffer;
   if (requestBody.formData) {
     curl.mime = curl_mime_init(curl.handle);
     if (curl.mime == nullptr ||
@@ -427,23 +432,25 @@ void performRequest(
       complete("Blob request body is no longer available", false);
       return;
     }
-    requestBodyBlob = std::move(*blob);
-    curl_easy_setopt(curl.handle, CURLOPT_POSTFIELDS, requestBodyBlob->data());
+    requestBodyBuffer = std::move(*blob);
+    curl_easy_setopt(
+        curl.handle, CURLOPT_POSTFIELDS, requestBodyBuffer->data());
     curl_easy_setopt(
         curl.handle,
         CURLOPT_POSTFIELDSIZE_LARGE,
-        static_cast<curl_off_t>(requestBodyBlob->size()));
+        static_cast<curl_off_t>(requestBodyBuffer->size()));
   } else if (requestBody.base64) {
-    auto decoded = decodeBase64(*requestBody.base64);
-    if (!decoded) {
+    requestBodyBuffer = decodeBase64(*requestBody.base64);
+    if (!requestBodyBuffer) {
       complete("Invalid base64 request body", false);
       return;
     }
-    curl_easy_setopt(curl.handle, CURLOPT_POSTFIELDS, decoded->data());
+    curl_easy_setopt(
+        curl.handle, CURLOPT_POSTFIELDS, requestBodyBuffer->data());
     curl_easy_setopt(
         curl.handle,
         CURLOPT_POSTFIELDSIZE_LARGE,
-        static_cast<curl_off_t>(decoded->size()));
+        static_cast<curl_off_t>(requestBodyBuffer->size()));
   } else if (requestBody.string.has_value()) {
     curl_easy_setopt(
         curl.handle, CURLOPT_POSTFIELDS, requestBody.string->data());
@@ -512,6 +519,16 @@ class CurlHttpClient final : public IHttpClient {
     transfer.cancellation = cancellation;
     transfer.callbacks = std::move(callbacks);
 
+    // Read before returning: JavaScript can release the blob after that.
+    http::Body requestBody = body;
+    if (body.blob) {
+      if (auto bytes =
+              readBlob(body.blob->blobId, body.blob->offset, body.blob->size)) {
+        requestBody.string = std::move(*bytes);
+        requestBody.blob.reset();
+      }
+    }
+
     // The request runs to completion on its own thread: callers block on a
     // future that these callbacks resolve, so the request must not occupy the
     // calling thread.
@@ -521,7 +538,7 @@ class CurlHttpClient final : public IHttpClient {
         method,
         url,
         headers,
-        body,
+        std::move(requestBody),
         timeout)
         .detach();
 
