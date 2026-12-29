@@ -27,6 +27,9 @@ function attachWebSocketPeer(server: http.Server) {
   const sockets = new Set<Duplex>();
   server.on('upgrade', (request, socket) => {
     sockets.add(socket);
+    // Aborted client sockets (such as /blackhole and /hang-upgrade) reset the
+    // TCP connection on Windows, emitting ECONNRESET on the server socket.
+    socket.on('error', () => {});
     socket.on('close', () => sockets.delete(socket));
 
     if (request.url === '/reject') {
