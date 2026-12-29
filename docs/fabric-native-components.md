@@ -216,6 +216,7 @@ The node becomes focusable, and keeps `onFocus`, `onBlur`, `onKeyDown` and `onKe
 - `on_key_up` runs for every release. Return `true` to keep it from `onKeyUp`.
 - `on_edit_command` receives Undo, Redo, Cut, Copy, Paste and Select All from the Edit menu and its accelerators, with or without a text selection. Return `false` for a command the component does not handle.
 - For typed and composed text, call `window.handle_input` from `handle_input`, which runs on every paint of the node, and return `true` from `takes_text`. The node then counts as a text input: a [keyboard shortcut](desktop-keyboard-shortcuts) fires while it has focus only if it sets `allowInTextInput`, and Space and Enter are typed instead of pressing an `accessible` view.
+- If the component embeds a GPUI view that owns and tracks its own `FocusHandle`, return that handle from `focus_handle`. Core adopts it on the node (including when created lazily during frame 1 `render`), skips outer `track_focus` and `handle_input` so the embedded view owns both, and keeps click-to-focus, `Edit` menu commands, key bubbling (`onKeyDown`/`onKeyUp`), focus restoration, and the test driver wired to that handle.
 
 A `ComponentRenderer` returns the same trait from `interactive`. A component in a [native tree](#native-trees) has no node of its own and cannot use it.
 

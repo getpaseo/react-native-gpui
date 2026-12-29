@@ -1066,7 +1066,7 @@ pub(crate) fn notify_boundary_and_parent(tree: &Rc<RefCell<NodeTree>>, tag: i32,
 }
 
 /// Ensures `tag` has a `FocusHandle` and `FocusRegistry` subscriptions. Drops
-/// `tree` borrow before touching `FocusRegistry`.
+/// `tree` borrow before touching `FocusRegistry` or external hooks.
 pub(crate) fn ensure_focus_handle(
     tree: &Rc<RefCell<NodeTree>>,
     focus_registry: &WeakEntity<FocusRegistry>,
@@ -1074,19 +1074,37 @@ pub(crate) fn ensure_focus_handle(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<FocusHandle> {
-    let (existing, takes_focus, is_text_input) = {
+    let (existing, existing_is_external, interactive, takes_focus, is_text_input) = {
         let tree = tree.borrow();
         let node = tree.nodes.get(&tag)?;
         (
             node.focus_handle.clone(),
+            node.focus_handle_is_external,
+            node.interactive.clone(),
             node.takes_focus(),
             node.component == "TextInput",
         )
     };
-    if let Some(handle) = existing {
-        return Some(handle);
+    let external = interactive.and_then(|component| component.focus_handle(cx));
+    let (handle, is_external) = match external {
+        Some(ext) => {
+            if existing.as_ref() == Some(&ext) && existing_is_external {
+                return Some(ext);
+            }
+            (ext, true)
+        }
+        None => {
+            if let Some(handle) = existing.filter(|_| !existing_is_external) {
+                return Some(handle);
+            }
+            (cx.focus_handle().tab_stop(takes_focus), false)
+        }
+    };
+    // Drop previous FocusRegistry subscriptions before registering on the
+    // replacement handle so old handles never leak or fire duplicate events.
+    if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
+        node.focus_subscriptions.clear();
     }
-    let handle = cx.focus_handle().tab_stop(takes_focus);
     let subscriptions = focus_registry
         .upgrade()
         .map(|registry| {
@@ -1095,9 +1113,23 @@ pub(crate) fn ensure_focus_handle(
             })
         })
         .unwrap_or_default();
-    if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
-        node.focus_handle = Some(handle.clone());
-        node.focus_subscriptions = subscriptions;
+    let is_focused = handle.is_focused(window);
+    {
+        let mut tree = tree.borrow_mut();
+        if let Some(node) = tree.nodes.get_mut(&tag) {
+            node.focus_handle = Some(handle.clone());
+            node.focus_subscriptions = subscriptions;
+            node.focus_handle_is_external = is_external;
+            node.focused.set(is_focused);
+            if is_focused {
+                tree.focused_tag.set(Some(tag));
+            } else {
+                node.focus_visible.set(false);
+                if tree.focused_tag.get() == Some(tag) {
+                    tree.focused_tag.set(None);
+                }
+            }
+        }
     }
     Some(handle)
 }

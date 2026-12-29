@@ -212,6 +212,7 @@ pub struct RNNode {
     pub(crate) renderer_decoration: Option<crate::extensions::Decoration>,
     pub(crate) inherited: Inherited,
     pub(crate) focus_handle: Option<FocusHandle>,
+    pub(crate) focus_handle_is_external: bool,
     pub(crate) focus_subscriptions: Vec<Subscription>,
     pub(crate) interactive: Option<std::rc::Rc<dyn crate::extensions::InteractiveComponent>>,
 }
@@ -1584,6 +1585,7 @@ impl RNNode {
             renderer_decoration: None,
             inherited: Inherited::default(),
             focus_handle: None,
+            focus_handle_is_external: false,
             focus_subscriptions: Vec::new(),
             interactive: None,
             extension_props: shared_extension_props(extension_props),
@@ -1779,6 +1781,7 @@ impl RNNode {
                 || self.interactive.is_some();
             if !self.focusable {
                 self.focus_handle = None;
+                self.focus_handle_is_external = false;
                 self.focus_subscriptions.clear();
             }
             self.state_styles = style::StateStyles::from_flat(&self.view);

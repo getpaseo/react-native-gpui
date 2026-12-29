@@ -1,10 +1,13 @@
-//! A custom component that takes keyboard and text input on its node's own
-//! focus handle: a canvas, a code editor, a terminal.
+//! A custom component that takes keyboard and text input on its node's focus
+//! handle: a canvas, a code editor, a terminal.
 //!
 //! A `ComponentRenderer` returns one from `interactive`, and a host component
 //! reports one with `HostContext::set_interactive`. The node is then focusable,
-//! and the hooks below run while it, not a descendant, has focus. Unlike a
-//! component with a focus handle of its own, unclaimed keys still reach JS.
+//! and the hooks below run while it, not a descendant, has focus. When the
+//! component embeds a GPUI view that owns its own `FocusHandle`, returning it
+//! from [`InteractiveComponent::focus_handle`] adopts that handle on the node
+//! so focus tracking, Edit commands, and unclaimed key bubbling stay wired to
+//! it.
 
 use std::rc::Rc;
 
@@ -16,6 +19,17 @@ use gpui::{
 use super::input::EditCommand;
 
 pub trait InteractiveComponent: 'static {
+    /// If this component embeds a GPUI view that owns and tracks its own
+    /// `FocusHandle`, return it here so core binds focus state, click-to-focus,
+    /// `FocusRegistry`, Edit-menu dispatch, key bubbling, focus restore, and
+    /// `test_driver` to that handle instead of allocating a separate one.
+    ///
+    /// When this returns `Some`, core skips `track_focus` and `handle_input` on
+    /// the outer node wrapper because the embedded view owns both.
+    fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> {
+        None
+    }
+
     /// Whether this key press belongs to the component. A claimed press reaches
     /// `on_key_down` and nothing else: not a menu accelerator, a shortcut, back
     /// and forward navigation or JS. An unclaimed press behaves as on any other
