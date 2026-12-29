@@ -176,4 +176,12 @@ export function platform(): string | null {
   return NativeGpuiDesktop?.platform() ?? null;
 }
 
+/**
+ * Sets the renderer-level default UI font stack used for text that omits
+ * `fontFamily`. Pass an empty string to restore the platform system UI font.
+ */
+export function setDefaultFontFamily(family: string): void {
+  NativeGpuiDesktop?.setDefaultFontFamily(family);
+}
+
 export type { DesktopCapabilities };

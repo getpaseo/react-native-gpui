@@ -186,10 +186,11 @@ struct ParagraphLookup<'a> {
     fit: Option<u32>,
     scale: u32,
     empty_line: bool,
+    font_generation: u64,
 }
 
 impl<'a> ParagraphLookup<'a> {
-    fn new(paragraph: &'a ParagraphFlat, width: f32) -> Self {
+    fn new(paragraph: &'a ParagraphFlat, width: f32, generation: u64) -> Self {
         let width_bits = width.to_bits();
         let text_align = resolve_alignment(paragraph.text_align);
         let ellipsize = paragraph.ellipsize;
@@ -231,6 +232,7 @@ impl<'a> ParagraphLookup<'a> {
             fit,
             scale,
             empty_line,
+            font_generation: generation,
         }
     }
 
@@ -264,6 +266,7 @@ struct ShapedParagraph {
     height: f32,
     visual_lines: usize,
     text_align: TextAlign,
+    font_generation: u64,
 }
 
 impl ShapedParagraph {
@@ -368,6 +371,10 @@ struct TextService {
     paragraphs: RwLock<ParagraphCache>,
     /// Small shared pool of GPUI `WindowTextSystem`s for fast re-wrapping.
     shapers: Mutex<ShaperPool>,
+    /// Cached installed display family names, invalidated when fonts are added.
+    installed_fonts: RwLock<Option<Arc<InstalledFonts>>>,
+    /// Incremented whenever this service forgets shaped text or fonts change.
+    font_generation: AtomicU64,
     activity_generation: AtomicU64,
     has_idle_work: AtomicBool,
 }
@@ -383,11 +390,13 @@ const ROUNDING_SLACK: f32 = 0.5;
 pub struct PreparedParagraph {
     shaped: Arc<ShapedParagraph>,
     width: f32,
+    font_generation: u64,
 }
 
 impl PreparedParagraph {
     pub(crate) fn fits(&self, width: f32) -> bool {
-        (self.width - width).abs() <= 0.05
+        let current_generation = TEXT_SERVICE.get().map(|service| service.font_generation());
+        current_generation == Some(self.font_generation) && (self.width - width).abs() <= 0.05
     }
 }
 
@@ -395,7 +404,14 @@ impl PreparedParagraph {
 pub(crate) fn take_prepared(handle: u64, width: f32) -> Option<PreparedParagraph> {
     rn_gpui_sys::take_prepared(handle)
         .and_then(|any| any.downcast::<ShapedParagraph>().ok())
-        .map(|shaped| PreparedParagraph { shaped, width })
+        .map(|shaped| {
+            let font_generation = shaped.font_generation;
+            PreparedParagraph {
+                shaped,
+                width,
+                font_generation,
+            }
+        })
 }
 
 static TEXT_SERVICE: OnceLock<Arc<TextService>> = OnceLock::new();
@@ -561,7 +577,12 @@ pub(crate) fn install_fonts(cx: &mut App) {
                 })
                 .collect();
             match cx.text_system().add_fonts(fonts) {
-                Ok(()) => log::info!("registered {} bundled desktop font(s)", files.len()),
+                Ok(()) => {
+                    if let Some(service) = TEXT_SERVICE.get() {
+                        service.invalidate_fonts();
+                    }
+                    log::info!("registered {} bundled desktop font(s)", files.len());
+                }
                 Err(error) => log::warn!("failed to register desktop font assets: {error:#}"),
             }
         }
@@ -630,7 +651,7 @@ fn install_custom_font(text_system: &gpui::TextSystem, alias: &str, bytes: &[u8]
     remember_font(alias, None, bytes);
     log::info!("registered runtime font {alias}");
     if let Some(service) = TEXT_SERVICE.get() {
-        service.forget();
+        service.invalidate_fonts();
     }
     true
 }
@@ -715,6 +736,266 @@ const MONOSPACE_FAMILY: &str = "Consolas";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const MONOSPACE_FAMILY: &str = "DejaVu Sans Mono";
 
+/// What the generic `serif` family resolves to.
+#[cfg(target_os = "macos")]
+const SERIF_FAMILY: &str = "Georgia";
+#[cfg(target_os = "windows")]
+const SERIF_FAMILY: &str = "Times New Roman";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const SERIF_FAMILY: &str = "DejaVu Serif";
+
+const SYSTEM_UI_FONT: &str = ".SystemUIFont";
+
+static DEFAULT_FONT_FAMILY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn default_font_family_lock() -> &'static RwLock<Option<String>> {
+    DEFAULT_FONT_FAMILY.get_or_init(|| RwLock::new(None))
+}
+
+fn normalize_default_font_family(family: &str) -> Option<String> {
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+struct InstalledFonts {
+    names: Vec<String>,
+    by_lower: HashMap<String, String>,
+}
+
+impl InstalledFonts {
+    fn from_names(names: Vec<String>) -> Self {
+        let mut by_lower = HashMap::with_capacity(names.len());
+        for name in &names {
+            by_lower
+                .entry(name.to_lowercase())
+                .or_insert_with(|| name.clone());
+        }
+        Self { names, by_lower }
+    }
+
+    fn find(&self, candidate: &str) -> Option<&str> {
+        self.by_lower
+            .get(&candidate.to_lowercase())
+            .map(String::as_str)
+    }
+}
+
+/// Returns the cached display family names of all installed and runtime-loaded fonts.
+pub fn all_font_names() -> Vec<String> {
+    TEXT_SERVICE
+        .get()
+        .map(|service| service.installed_fonts().names.clone())
+        .unwrap_or_default()
+}
+
+/// Returns the configured renderer-level default UI font stack, or `None` when unset.
+pub fn default_font_family() -> Option<String> {
+    default_font_family_lock()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Sets the renderer-level default UI font stack used for text that omits `fontFamily`.
+/// Passing an empty or whitespace-only string restores `".SystemUIFont"`.
+/// Idempotent: no cache flush or window refresh occurs when the normalized value is unchanged.
+pub fn set_default_font_family(family: &str) {
+    let next = normalize_default_font_family(family);
+    let changed = {
+        let mut slot = default_font_family_lock()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *slot == next {
+            false
+        } else {
+            *slot = next;
+            true
+        }
+    };
+    if changed {
+        if let Some(service) = TEXT_SERVICE.get() {
+            service.forget();
+        }
+        crate::desktop::post_to_main(Box::new(|cx| {
+            cx.refresh_windows();
+        }));
+    }
+}
+
+fn strip_matching_quotes(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+            || (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"'))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+fn virtual_system_font(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        ".systemuifont" => Some(".SystemUIFont"),
+        ".applesystemuifont" => Some(".AppleSystemUIFont"),
+        ".applesystemuifontmonospaced" => Some(".AppleSystemUIFontMonospaced"),
+        ".zedmono" => Some(".ZedMono"),
+        ".zedsans" => Some(".ZedSans"),
+        _ => None,
+    }
+}
+
+fn split_css_font_list(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    for (idx, byte) in input.bytes().enumerate() {
+        match (quote, byte) {
+            (None, b'\'' | b'"') => quote = Some(byte),
+            (Some(q), b) if b == q => quote = None,
+            (None, b',') => {
+                out.push(&input[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&input[start..]);
+    out
+}
+
+fn push_unique_family(families: &mut Vec<String>, family: String) {
+    if !families
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&family))
+    {
+        families.push(family);
+    }
+}
+
+fn resolve_css_candidates(
+    css_list: &str,
+    installed: &InstalledFonts,
+    aliases: &HashMap<String, String>,
+) -> (Vec<String>, bool, bool) {
+    let mut families: Vec<String> = Vec::new();
+    let mut saw_monospace = false;
+    let mut saw_serif = false;
+
+    let list = aliases
+        .get(css_list)
+        .map(String::as_str)
+        .unwrap_or(css_list);
+
+    for raw in split_css_font_list(list) {
+        let trimmed = raw.trim();
+        let unquoted = strip_matching_quotes(trimmed).trim();
+        if unquoted.is_empty() {
+            continue;
+        }
+        let aliased = aliases.get(unquoted).map(String::as_str);
+        let candidate = aliased.unwrap_or(unquoted);
+        let matched = match candidate.to_ascii_lowercase().as_str() {
+            "normal" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "sans-serif" => {
+                Some(SYSTEM_UI_FONT.to_owned())
+            }
+            "monospace" | "ui-monospace" => {
+                saw_monospace = true;
+                installed.find(MONOSPACE_FAMILY).map(str::to_owned)
+            }
+            "serif" => {
+                saw_serif = true;
+                installed.find(SERIF_FAMILY).map(str::to_owned)
+            }
+            _ => virtual_system_font(candidate)
+                .map(str::to_owned)
+                .or_else(|| installed.find(candidate).map(str::to_owned))
+                .or_else(|| aliased.map(str::to_owned)),
+        };
+        if let Some(family) = matched {
+            push_unique_family(&mut families, family);
+        }
+    }
+
+    (families, saw_monospace, saw_serif)
+}
+
+fn resolve_font_with(
+    css_list: &str,
+    default_fallback: &str,
+    installed: &InstalledFonts,
+    aliases: &HashMap<String, String>,
+) -> Font {
+    let effective_input = if css_list.trim().is_empty() {
+        default_fallback
+    } else {
+        css_list
+    };
+    let (mut families, saw_monospace, saw_serif) =
+        resolve_css_candidates(effective_input, installed, aliases);
+
+    if families.is_empty() {
+        if saw_monospace {
+            families.push(MONOSPACE_FAMILY.to_owned());
+        } else if saw_serif {
+            families.push(SERIF_FAMILY.to_owned());
+        } else if effective_input != default_fallback && !default_fallback.trim().is_empty() {
+            let (fallback_families, fallback_mono, fallback_serif) =
+                resolve_css_candidates(default_fallback, installed, aliases);
+            families = fallback_families;
+            if families.is_empty() {
+                if fallback_mono
+                    || default_fallback
+                        .trim()
+                        .eq_ignore_ascii_case(MONOSPACE_FAMILY)
+                {
+                    families.push(MONOSPACE_FAMILY.to_owned());
+                } else if fallback_serif
+                    || default_fallback.trim().eq_ignore_ascii_case(SERIF_FAMILY)
+                {
+                    families.push(SERIF_FAMILY.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut iter = families.into_iter();
+    let primary = iter.next().unwrap_or_else(|| SYSTEM_UI_FONT.to_owned());
+    let mut resolved = font(primary);
+    let fallbacks: Vec<String> = iter.collect();
+    if !fallbacks.is_empty() {
+        resolved.fallbacks = Some(gpui::FontFallbacks::from_fonts(fallbacks));
+    }
+    resolved
+}
+
+/// Resolves a CSS font list against cached installed fonts and generic aliases.
+///
+/// The first matched installed family becomes `Font::family`, and remaining
+/// matched families (deduplicated) are attached as `Font::fallbacks`.
+/// When `css_list` is empty or contains no installed matches, falls back to
+/// the generic monospace/serif family if requested, otherwise `default_fallback`
+/// (or the platform system UI font).
+pub fn resolve_font(css_list: &str, default_fallback: &str) -> Font {
+    let empty_installed;
+    let cached_installed = TEXT_SERVICE.get().map(|service| service.installed_fonts());
+    let installed = match cached_installed.as_deref() {
+        Some(fonts) => fonts,
+        None => {
+            empty_installed = InstalledFonts::from_names(Vec::new());
+            &empty_installed
+        }
+    };
+    let aliases = font_aliases()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    resolve_font_with(css_list, default_fallback, installed, &aliases)
+}
+
 fn font_size_of(size: f32) -> f32 {
     if size.is_finite() && size > 0.0 {
         size
@@ -773,18 +1054,12 @@ pub(crate) fn fragment_text(fragment: &TextFragmentFlat) -> std::borrow::Cow<'_,
 }
 
 fn font_of(fragment: &TextFragmentFlat) -> Font {
-    let family = font_aliases()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&fragment.font_family)
-        .cloned()
-        .unwrap_or_else(|| fragment.font_family.clone());
-    let family = match family.as_str() {
-        "" => ".SystemUIFont",
-        "monospace" => MONOSPACE_FAMILY,
-        family => family,
+    let mut font = if fragment.font_family.trim().is_empty() {
+        let configured = default_font_family();
+        resolve_font(configured.as_deref().unwrap_or(""), SYSTEM_UI_FONT)
+    } else {
+        resolve_font(&fragment.font_family, SYSTEM_UI_FONT)
     };
-    let mut font = font(family);
     font.weight = FontWeight(f32::from(fragment.font_weight));
     if fragment.italic {
         font.style = FontStyle::Italic;
@@ -1171,17 +1446,51 @@ impl TextService {
             text_system,
             paragraphs: RwLock::default(),
             shapers: Mutex::new(shapers),
+            installed_fonts: RwLock::new(None),
+            font_generation: AtomicU64::new(0),
             activity_generation: AtomicU64::new(0),
             has_idle_work: AtomicBool::new(false),
         }
+    }
+
+    fn font_generation(&self) -> u64 {
+        self.font_generation.load(Ordering::Acquire)
     }
 
     fn note_activity(&self) {
         self.activity_generation.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn installed_fonts(&self) -> Arc<InstalledFonts> {
+        if let Some(cached) = self
+            .installed_fonts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return cached;
+        }
+        let built = Arc::new(InstalledFonts::from_names(
+            self.text_system.all_font_names(),
+        ));
+        let mut guard = self
+            .installed_fonts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.get_or_insert(built).clone()
+    }
+
+    fn invalidate_fonts(&self) {
+        *self
+            .installed_fonts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.forget();
+    }
+
     /// Drops everything shaped, for when the fonts change.
     fn forget(&self) {
+        self.font_generation.fetch_add(1, Ordering::Release);
         self.paragraphs
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1245,6 +1554,9 @@ impl TextService {
     }
 
     fn keep(&self, lookup: &ParagraphLookup<'_>, shaped: Arc<ShapedParagraph>) {
+        if lookup.font_generation != self.font_generation() {
+            return;
+        }
         self.paragraphs
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1282,7 +1594,7 @@ impl TextService {
         } else {
             f32::MAX
         };
-        let lookup = ParagraphLookup::new(paragraph, width);
+        let lookup = ParagraphLookup::new(paragraph, width, self.font_generation());
         if let Some(shaped) = self
             .paragraphs
             .read()
@@ -1387,6 +1699,7 @@ impl TextService {
             height: measured_height,
             visual_lines,
             text_align: align,
+            font_generation: lookup.font_generation,
         });
         self.keep(&lookup, shaped.clone());
         shaped
@@ -1534,7 +1847,7 @@ pub fn install_measure_handler(cx: &mut App) {
 /// How a piece of text is set, for a host component that measures it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
-    /// The font family; empty for the system font.
+    /// The font family or CSS font list; empty for the default UI font.
     pub family: String,
     pub size: f32,
     /// 100 to 900.
@@ -1599,7 +1912,7 @@ pub fn measure_text(text: &str, style: &TextStyle, max_width: Option<f32>) -> Op
 #[derive(Clone, Debug, PartialEq)]
 pub struct RichTextRun {
     pub text: String,
-    /// Font family; empty uses the system UI font and `"monospace"` uses the monospace stack.
+    /// Font family or CSS font list; empty uses the default UI font.
     pub family: String,
     pub size: f32,
     /// 100 to 900.
@@ -1784,6 +2097,7 @@ impl ParagraphPainter {
                     width,
                     height,
                     text_align: text_align(resolve_alignment(paragraph.text_align)),
+                    font_generation: TEXT_SERVICE.get().map_or(0, |s| s.font_generation()),
                 })
             });
         log::debug!(
@@ -2683,5 +2997,422 @@ mod empty_line_tests {
 
         let guard = state.lock().unwrap();
         assert!(matches!(&*guard, FontLoaderState::Ready(_)));
+    }
+}
+
+#[cfg(test)]
+mod font_resolution_tests {
+    use super::resolve_font_with;
+    use super::{
+        default_font_family, font_aliases, font_of, install_measure_handler,
+        set_default_font_family, InstalledFonts, TextService, MONOSPACE_FAMILY, SERIF_FAMILY,
+        SYSTEM_UI_FONT, TEXT_SERVICE,
+    };
+    use rn_gpui_sys::ffi::{ParagraphFlat, TextFragmentFlat};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static FONT_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ResetDefaultFont;
+
+    impl Drop for ResetDefaultFont {
+        fn drop(&mut self) {
+            set_default_font_family("");
+        }
+    }
+
+    fn installed(names: &[&str]) -> InstalledFonts {
+        InstalledFonts::from_names(names.iter().map(|name| (*name).to_string()).collect())
+    }
+
+    fn fragment(family: &str) -> TextFragmentFlat {
+        TextFragmentFlat {
+            text: "hello".to_string(),
+            font_family: family.to_string(),
+            font_size: 14.0,
+            font_weight: 400,
+            color: 0xFF00_0000,
+            ..Default::default()
+        }
+    }
+
+    fn paragraph(family: &str) -> ParagraphFlat {
+        ParagraphFlat {
+            fragments: vec![fragment(family)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolves_single_installed_font_case_insensitively() {
+        let fonts = installed(&["JetBrains Mono", "Inter", MONOSPACE_FAMILY]);
+        let aliases = HashMap::new();
+
+        let exact = resolve_font_with("JetBrains Mono", SYSTEM_UI_FONT, &fonts, &aliases);
+        assert_eq!(exact.family.as_ref(), "JetBrains Mono");
+        assert!(exact.fallbacks.is_none());
+
+        let lower = resolve_font_with("jetbrains mono", SYSTEM_UI_FONT, &fonts, &aliases);
+        assert_eq!(lower.family.as_ref(), "JetBrains Mono");
+        assert!(lower.fallbacks.is_none());
+    }
+
+    #[test]
+    fn strips_matching_quotes_and_preserves_unmatched() {
+        let fonts = installed(&["Fira Code", "Inter"]);
+        let aliases = HashMap::new();
+
+        let single = resolve_font_with("'Fira Code'", SYSTEM_UI_FONT, &fonts, &aliases);
+        assert_eq!(single.family.as_ref(), "Fira Code");
+
+        let double = resolve_font_with("  \"Fira Code\"  ", SYSTEM_UI_FONT, &fonts, &aliases);
+        assert_eq!(double.family.as_ref(), "Fira Code");
+
+        let unmatched = resolve_font_with("'Fira Code", SYSTEM_UI_FONT, &fonts, &aliases);
+        assert_eq!(unmatched.family.as_ref(), SYSTEM_UI_FONT);
+    }
+
+    #[test]
+    fn resolves_comma_stack_with_missing_primary_and_deduped_fallbacks() {
+        let fonts = installed(&["JetBrains Mono", "Symbols Nerd Font", MONOSPACE_FAMILY]);
+        let aliases = HashMap::new();
+
+        let font = resolve_font_with(
+            "\"NoSuchFont\", 'jetbrains mono', 'SYMBOLS NERD FONT', jetbrains mono, ui-monospace, monospace",
+            SYSTEM_UI_FONT,
+            &fonts,
+            &aliases,
+        );
+        assert_eq!(font.family.as_ref(), "JetBrains Mono");
+        assert_eq!(
+            font.fallbacks
+                .as_ref()
+                .map(|fb| fb.fallback_list().to_vec()),
+            Some(vec![
+                "Symbols Nerd Font".to_string(),
+                MONOSPACE_FAMILY.to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn resolves_generic_css_and_rn_tokens() {
+        let fonts = installed(&[MONOSPACE_FAMILY, SERIF_FAMILY]);
+        let aliases = HashMap::new();
+
+        for token in [
+            "normal",
+            "system-ui",
+            "-apple-system",
+            "BlinkMacSystemFont",
+            "sans-serif",
+            "",
+        ] {
+            let resolved = resolve_font_with(token, SYSTEM_UI_FONT, &fonts, &aliases);
+            assert_eq!(
+                resolved.family.as_ref(),
+                SYSTEM_UI_FONT,
+                "token {token:?} should resolve to {SYSTEM_UI_FONT}"
+            );
+        }
+
+        for token in ["monospace", "ui-monospace"] {
+            let resolved = resolve_font_with(token, SYSTEM_UI_FONT, &fonts, &aliases);
+            assert_eq!(resolved.family.as_ref(), MONOSPACE_FAMILY);
+        }
+
+        let serif = resolve_font_with("serif", SYSTEM_UI_FONT, &fonts, &aliases);
+        assert_eq!(serif.family.as_ref(), SERIF_FAMILY);
+    }
+
+    #[test]
+    fn monospace_fallback_never_hits_proportional_system_font() {
+        let fonts = installed(&["Inter"]);
+        let aliases = HashMap::new();
+
+        let resolved = resolve_font_with(
+            "\"NoSuchMono\", ui-monospace, monospace",
+            SYSTEM_UI_FONT,
+            &fonts,
+            &aliases,
+        );
+        assert_eq!(resolved.family.as_ref(), MONOSPACE_FAMILY);
+        assert_ne!(resolved.family.as_ref(), "Helvetica");
+        assert_ne!(resolved.family.as_ref(), SYSTEM_UI_FONT);
+    }
+
+    #[test]
+    fn passes_through_virtual_system_names() {
+        let fonts = installed(&[]);
+        let aliases = HashMap::new();
+
+        assert_eq!(
+            resolve_font_with(".SystemUIFont", SYSTEM_UI_FONT, &fonts, &aliases)
+                .family
+                .as_ref(),
+            ".SystemUIFont"
+        );
+        assert_eq!(
+            resolve_font_with(".AppleSystemUIFont", SYSTEM_UI_FONT, &fonts, &aliases)
+                .family
+                .as_ref(),
+            ".AppleSystemUIFont"
+        );
+    }
+
+    #[test]
+    fn checks_font_aliases_before_generic_and_installed_matching() {
+        let fonts = installed(&["CustomMono", MONOSPACE_FAMILY]);
+        let mut aliases = HashMap::new();
+        aliases.insert("MyAlias".to_string(), "CustomMono".to_string());
+        aliases.insert("Whole, Alias".to_string(), "CustomMono".to_string());
+
+        let token = resolve_font_with("'MyAlias', monospace", SYSTEM_UI_FONT, &fonts, &aliases);
+        assert_eq!(token.family.as_ref(), "CustomMono");
+        assert_eq!(
+            token
+                .fallbacks
+                .as_ref()
+                .map(|fb| fb.fallback_list().to_vec()),
+            Some(vec![MONOSPACE_FAMILY.to_string()])
+        );
+
+        let whole = resolve_font_with("Whole, Alias", SYSTEM_UI_FONT, &fonts, &aliases);
+        assert_eq!(whole.family.as_ref(), "CustomMono");
+    }
+
+    #[gpui::test]
+    fn set_default_font_family_overrides_empty_leaves_explicit_and_is_idempotent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = FONT_STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = ResetDefaultFont;
+        cx.update(install_measure_handler);
+
+        set_default_font_family("");
+        assert_eq!(default_font_family(), None);
+        assert_eq!(font_of(&fragment("")).family.as_ref(), SYSTEM_UI_FONT);
+
+        // Register a test alias so the font resolves deterministically on any OS.
+        font_aliases()
+            .write()
+            .unwrap()
+            .insert("TestUIFont".to_string(), "TestUIResolved".to_string());
+
+        set_default_font_family("'TestUIFont', sans-serif");
+        assert_eq!(
+            default_font_family().as_deref(),
+            Some("'TestUIFont', sans-serif")
+        );
+        assert_eq!(font_of(&fragment("")).family.as_ref(), "TestUIResolved");
+        assert_eq!(font_of(&fragment("   ")).family.as_ref(), "TestUIResolved");
+        assert_eq!(
+            font_of(&fragment("monospace")).family.as_ref(),
+            MONOSPACE_FAMILY
+        );
+
+        let service = TEXT_SERVICE.get().expect("text service installed");
+        let probe = ParagraphFlat {
+            fragments: vec![TextFragmentFlat {
+                text: "__default_font_cache_eviction_probe__".to_string(),
+                font_family: String::new(),
+                font_size: 14.0,
+                font_weight: 400,
+                color: 0xFF00_0000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        service.shape(&probe, 300.0);
+        let lookup_probe = super::ParagraphLookup::new(&probe, 300.0, service.font_generation());
+        assert!(service
+            .paragraphs
+            .read()
+            .unwrap()
+            .get(&lookup_probe)
+            .is_some());
+        let gen_before = service.font_generation();
+
+        // Same normalized string is a no-op: no cache clear, no generation bump.
+        set_default_font_family("  'TestUIFont', sans-serif  ");
+        assert_eq!(service.font_generation(), gen_before);
+        assert!(service
+            .paragraphs
+            .read()
+            .unwrap()
+            .get(&lookup_probe)
+            .is_some());
+
+        // Changing the stack clears cached paragraphs and advances font generation.
+        set_default_font_family("monospace");
+        assert!(service.font_generation() > gen_before);
+        assert!(service
+            .paragraphs
+            .read()
+            .unwrap()
+            .get(&lookup_probe)
+            .is_none());
+        assert_eq!(font_of(&fragment("")).family.as_ref(), MONOSPACE_FAMILY);
+
+        // Resetting back to empty restores SYSTEM_UI_FONT.
+        set_default_font_family("   ");
+        assert_eq!(default_font_family(), None);
+        assert_eq!(font_of(&fragment("")).family.as_ref(), SYSTEM_UI_FONT);
+
+        font_aliases().write().unwrap().remove("TestUIFont");
+    }
+
+    #[test]
+    fn default_fallback_preserves_platform_generic_when_installed_is_empty() {
+        let fonts = installed(&[]);
+        let aliases = HashMap::new();
+
+        assert_eq!(
+            resolve_font_with("MissingMono", MONOSPACE_FAMILY, &fonts, &aliases)
+                .family
+                .as_ref(),
+            MONOSPACE_FAMILY
+        );
+        assert_eq!(
+            resolve_font_with("MissingSerif", SERIF_FAMILY, &fonts, &aliases)
+                .family
+                .as_ref(),
+            SERIF_FAMILY
+        );
+    }
+
+    #[test]
+    fn installed_font_cache_refreshes_on_invalidation() {
+        let _guard = FONT_STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use gpui::{
+            Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout,
+            NoopTextSystem, Pixels, PlatformTextSystem, RenderGlyphParams, Size, TextRenderingMode,
+        };
+        use std::borrow::Cow;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct DynamicFontSystem {
+            names: Arc<Mutex<Vec<String>>>,
+            queries: Arc<AtomicUsize>,
+        }
+
+        impl PlatformTextSystem for DynamicFontSystem {
+            fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> gpui::Result<()> {
+                self.names.lock().unwrap().push("AddedFont".to_string());
+                Ok(())
+            }
+            fn all_font_names(&self) -> Vec<String> {
+                self.queries.fetch_add(1, Ordering::Relaxed);
+                self.names.lock().unwrap().clone()
+            }
+            fn font_id(&self, font: &Font) -> gpui::Result<FontId> {
+                NoopTextSystem.font_id(font)
+            }
+            fn font_metrics(&self, font: FontId) -> FontMetrics {
+                NoopTextSystem.font_metrics(font)
+            }
+            fn typographic_bounds(
+                &self,
+                font: FontId,
+                glyph: GlyphId,
+            ) -> gpui::Result<Bounds<f32>> {
+                NoopTextSystem.typographic_bounds(font, glyph)
+            }
+            fn advance(&self, font: FontId, glyph: GlyphId) -> gpui::Result<Size<f32>> {
+                NoopTextSystem.advance(font, glyph)
+            }
+            fn glyph_for_char(&self, font: FontId, ch: char) -> Option<GlyphId> {
+                NoopTextSystem.glyph_for_char(font, ch)
+            }
+            fn glyph_raster_bounds(
+                &self,
+                params: &RenderGlyphParams,
+            ) -> gpui::Result<Bounds<DevicePixels>> {
+                NoopTextSystem.glyph_raster_bounds(params)
+            }
+            fn rasterize_glyph(
+                &self,
+                params: &RenderGlyphParams,
+                bounds: Bounds<DevicePixels>,
+            ) -> gpui::Result<(Size<DevicePixels>, Vec<u8>)> {
+                NoopTextSystem.rasterize_glyph(params, bounds)
+            }
+            fn layout_line(&self, text: &str, size: Pixels, runs: &[FontRun]) -> LineLayout {
+                NoopTextSystem.layout_line(text, size, runs)
+            }
+            fn recommended_rendering_mode(&self, font: FontId, size: Pixels) -> TextRenderingMode {
+                NoopTextSystem.recommended_rendering_mode(font, size)
+            }
+        }
+
+        let names = Arc::new(Mutex::new(vec!["InitialFont".to_string()]));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let text_system = Arc::new(gpui::TextSystem::new(Arc::new(DynamicFontSystem {
+            names,
+            queries: queries.clone(),
+        })));
+        let service = TextService::new(text_system.clone());
+
+        assert_eq!(service.installed_fonts().names, vec!["InitialFont"]);
+        assert_eq!(queries.load(Ordering::Relaxed), 1);
+        // Second call uses the cache without hitting platform all_font_names again.
+        assert_eq!(service.installed_fonts().names, vec!["InitialFont"]);
+        assert_eq!(queries.load(Ordering::Relaxed), 1);
+
+        // Adding a font and invalidating refreshes the cached map and clears shaped paragraphs.
+        service.shape(&paragraph("InitialFont"), 200.0);
+        assert!(service.paragraph_entries() > 0);
+        let gen_before = service.font_generation();
+
+        text_system.add_fonts(vec![]).unwrap();
+        service.invalidate_fonts();
+
+        assert!(service.font_generation() > gen_before);
+        assert_eq!(service.paragraph_entries(), 0);
+        assert_eq!(
+            service.installed_fonts().names,
+            vec!["AddedFont", "InitialFont"]
+        );
+        assert_eq!(
+            resolve_font_with(
+                "addedfont",
+                SYSTEM_UI_FONT,
+                &service.installed_fonts(),
+                &HashMap::new()
+            )
+            .family
+            .as_ref(),
+            "AddedFont"
+        );
+        assert_eq!(queries.load(Ordering::Relaxed), 2);
+    }
+
+    #[gpui::test]
+    fn prepared_paragraph_is_invalidated_when_default_font_changes(cx: &mut gpui::TestAppContext) {
+        let _guard = FONT_STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = ResetDefaultFont;
+        cx.update(install_measure_handler);
+
+        let service = TEXT_SERVICE.get().expect("text service installed");
+        let shaped = service.shape(&paragraph(""), 200.0);
+        let prepared = super::PreparedParagraph {
+            shaped,
+            width: 200.0,
+            font_generation: service.font_generation(),
+        };
+        assert!(prepared.fits(200.0));
+
+        set_default_font_family("monospace");
+        assert!(!prepared.fits(200.0));
     }
 }

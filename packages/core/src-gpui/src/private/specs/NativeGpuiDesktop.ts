@@ -72,6 +72,12 @@ export interface Spec extends TurboModule {
 
   appInfo(): Promise<DesktopAppInfo>;
 
+  /**
+   * Sets the renderer-level default UI font stack used for text that omits
+   * `fontFamily`. Pass an empty string to restore the platform system UI font.
+   */
+  setDefaultFontFamily(family: string): void;
+
   addListener(eventName: string): void;
   removeListeners(count: number): void;
 }
