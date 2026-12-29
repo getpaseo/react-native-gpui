@@ -2177,6 +2177,7 @@ pub struct SurfaceRootView {
     pub(crate) render_count: Cell<u64>,
     pub root_tags: Vec<i32>,
     native_surfaces: u32,
+    background_color: Option<u32>,
     app_content: Option<gpui::AnyView>,
     pub overlay_host: Option<Entity<OverlayHost>>,
     pub perf_monitor: Option<Entity<crate::desktop::perf_monitor::PerfMonitor>>,
@@ -2199,6 +2200,7 @@ impl SurfaceRootView {
             render_count: Cell::new(0),
             root_tags: Vec::new(),
             native_surfaces: 0,
+            background_color: None,
             app_content: None,
             overlay_host: None,
             perf_monitor: None,
@@ -2217,6 +2219,19 @@ impl SurfaceRootView {
     pub fn with_overlay_host(mut self, overlay_host: Entity<OverlayHost>) -> Self {
         self.overlay_host = Some(overlay_host);
         self
+    }
+
+    pub fn with_background_color(mut self, argb: Option<u32>) -> Self {
+        self.background_color = argb;
+        self
+    }
+
+    pub fn set_background_color(&mut self, argb: Option<u32>) -> bool {
+        if self.background_color == argb {
+            return false;
+        }
+        self.background_color = argb;
+        true
     }
 
     #[cfg(all(target_os = "macos", feature = "visual-capture"))]
@@ -2575,6 +2590,9 @@ impl Render for SurfaceRootView {
                     cx.stop_propagation();
                 }
             });
+        if let Some(argb) = self.background_color {
+            window_root = window_root.bg(crate::style::color(argb));
+        }
         if let Some(tooltip) = crate::tooltip::drawn_element(window) {
             window_root = window_root.child(tooltip);
         }
@@ -6666,5 +6684,68 @@ mod test_app_context_tests {
         assert_eq!(letter[0]["code"], "KeyW");
         assert_eq!(letter[0]["metaKey"], true);
         assert_eq!(letter[0]["shiftKey"], true);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    fn surface_root_view_paints_initial_background_color_on_frame_zero(cx: &mut TestAppContext) {
+        cx.enable_rendering(gpui_platform::cpu_test_rendering());
+        let overlay_host = cx.new(|_| OverlayHost::new());
+        let window = cx.open_window(gpui::size(px(120.0), px(100.0)), {
+            let overlay_host = overlay_host.clone();
+            move |_, _| {
+                SurfaceRootView::new(1)
+                    .with_overlay_host(overlay_host)
+                    .with_background_color(Some(0xFF1F_1F1E))
+            }
+        });
+        let root = window.root(cx).expect("surface root exists");
+        let any_window: gpui::AnyWindowHandle = window.into();
+
+        assert!(
+            cx.read_entity(&root, |root, _| root.root_tags.is_empty()),
+            "root_tags must be empty before React's first commit"
+        );
+
+        let image = cx
+            .update_window(any_window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            })
+            .unwrap()
+            .expect("render_to_image");
+        let check_rgb = |image: &image::RgbaImage, expected: [u8; 3], label: &str| {
+            for (x, y) in [(10, 10), (image.width() / 2, image.height() / 2)] {
+                let pixel = image.get_pixel(x, y);
+                for channel in 0..3 {
+                    assert!(
+                        pixel[channel].abs_diff(expected[channel]) <= 1,
+                        "{label}: pixel ({x},{y}) got {:?}, expected {expected:?}",
+                        pixel.0
+                    );
+                }
+            }
+        };
+        check_rgb(&image, [0x1F, 0x1F, 0x1E], "frame 0 Claude theme");
+
+        let changed = root.update(cx, |root, cx| {
+            let changed = root.set_background_color(Some(0xFFFF_FFFF));
+            cx.notify();
+            changed
+        });
+        assert!(changed);
+        assert!(
+            !root.update(cx, |root, _| root.set_background_color(Some(0xFFFF_FFFF))),
+            "setting the same background color must report no change"
+        );
+
+        let light = cx
+            .update_window(any_window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            })
+            .unwrap()
+            .expect("render_to_image");
+        check_rgb(&light, [0xFF, 0xFF, 0xFF], "updated Light theme");
     }
 }

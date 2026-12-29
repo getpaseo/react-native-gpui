@@ -750,6 +750,55 @@ pub fn clamp_traffic_light_position(x: f32, y: f32, width: f32, height: f32) -> 
     (clamp(x, width), clamp(y, height))
 }
 
+/// Initial native window background color and chrome appearance applied before
+/// the root window is shown and painted on frame 0 before React's first commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitialWindowAppearance {
+    /// Background color in `0xAARRGGBB` format, matching
+    /// `DesktopWindow.setBackgroundColor` and `processColor`.
+    pub background_color: u32,
+    /// Native chrome appearance override (`Some(true)` for dark, `Some(false)`
+    /// for light, `None` to follow the system).
+    pub is_dark: Option<bool>,
+}
+
+type InitialWindowAppearanceResolver =
+    Box<dyn FnOnce(gpui::WindowAppearance) -> InitialWindowAppearance + Send + 'static>;
+
+fn resolve_initial_window_appearance(
+    config: &mut DesktopAppConfig,
+    appearance: gpui::WindowAppearance,
+) -> Option<InitialWindowAppearance> {
+    config
+        .initial_window_appearance
+        .take()
+        .map(|resolve| resolve(appearance))
+}
+
+fn should_defer_root_reveal(
+    want_show: bool,
+    has_initial_appearance: bool,
+    show_behind: bool,
+    is_macos: bool,
+) -> bool {
+    is_macos && want_show && has_initial_appearance && !show_behind
+}
+
+fn apply_initial_window_appearance(window: &mut gpui::Window, appearance: InitialWindowAppearance) {
+    if let Err(error) =
+        crate::desktop::platform_window::set_background_color(window, appearance.background_color)
+    {
+        log::debug!("[window-appearance] initial background color unsupported: {error}");
+    }
+    if let Some(is_dark) = appearance.is_dark {
+        if let Err(error) =
+            crate::desktop::platform_window::set_chrome_appearance(window, Some(is_dark))
+        {
+            log::debug!("[window-appearance] initial chrome appearance unsupported: {error}");
+        }
+    }
+}
+
 /// Builds the GPUI view that is a GPUI-first app's main window content.
 type GpuiRootHook = Box<dyn FnOnce(&mut App, crate::runtime::ReactRuntime) -> gpui::AnyView>;
 
@@ -780,6 +829,10 @@ pub struct DesktopAppConfig {
     pub quit_on_last_window_closed: bool,
     pub title_bar: WindowTitleBar,
     pub background: WindowBackground,
+    /// Optional resolver for the root window's frame-0 background color and
+    /// initial native chrome appearance, evaluated against
+    /// `cx.window_appearance()` right before the root window opens.
+    pub initial_window_appearance: Option<InitialWindowAppearanceResolver>,
     /// Whether macOS draws the traffic lights.
     pub window_buttons: bool,
     /// Whether the window has the system shadow.
@@ -840,6 +893,7 @@ impl DesktopAppConfig {
             quit_on_last_window_closed: true,
             title_bar: WindowTitleBar::Default,
             background: WindowBackground::Opaque,
+            initial_window_appearance: None,
             window_buttons: true,
             shadow: true,
             dev_menu: None,
@@ -1033,6 +1087,30 @@ impl DesktopAppConfig {
     pub fn background(mut self, background: WindowBackground) -> Self {
         self.background = background;
         self
+    }
+
+    /// Resolves the root window's initial background color (`0xAARRGGBB`,
+    /// matching `DesktopWindow.setBackgroundColor`) and optional chrome
+    /// appearance against `cx.window_appearance()` right before the root window
+    /// opens.
+    #[must_use]
+    pub fn initial_window_appearance(
+        mut self,
+        resolver: impl FnOnce(gpui::WindowAppearance) -> InitialWindowAppearance + Send + 'static,
+    ) -> Self {
+        self.initial_window_appearance = Some(Box::new(resolver));
+        self
+    }
+
+    /// Sets a fixed initial root window background color in `0xAARRGGBB` format
+    /// (matching `DesktopWindow.setBackgroundColor`) while leaving native
+    /// chrome appearance to follow the system.
+    #[must_use]
+    pub fn initial_background_color(self, argb: u32) -> Self {
+        self.initial_window_appearance(move |_| InitialWindowAppearance {
+            background_color: argb,
+            is_dark: None,
+        })
     }
 
     /// Whether macOS draws the traffic lights. Other systems ignore it.
@@ -1681,8 +1759,13 @@ pub fn run_with(mut config: DesktopAppConfig) {
         // The overlay slot (LogBox) has to be in the app root's element tree from the
         // first frame: GPUI only re-renders entities the window tracked while drawing.
         let overlay_host = cx.new(|_| OverlayHost::new());
-        let root_view =
-            SurfaceRootView::new(APP_SURFACE_ID).with_overlay_host(overlay_host.clone());
+        let initial_appearance =
+            resolve_initial_window_appearance(&mut config, cx.window_appearance());
+        let root_view = SurfaceRootView::new(APP_SURFACE_ID)
+            .with_overlay_host(overlay_host.clone())
+            .with_background_color(
+                initial_appearance.map(|appearance| appearance.background_color),
+            );
         #[cfg(all(target_os = "macos", feature = "visual-capture"))]
         let root_view = if env_bool("RN_GPUI_NATIVE_WEBVIEW_PROBE", false) {
             root_view
@@ -1810,12 +1893,32 @@ pub fn run_with(mut config: DesktopAppConfig) {
                 .get_or_insert_with(Default::default)
                 .appears_transparent = true;
         }
+        let want_show = window_options.show;
+        let want_focus = window_options.focus;
+        let defer_reveal = should_defer_root_reveal(
+            want_show,
+            initial_appearance.is_some(),
+            show_behind,
+            cfg!(target_os = "macos"),
+        );
+        if defer_reveal {
+            // `MacWindow::open` calls `makeKeyAndOrderFront_` before the root
+            // view builder runs `set_background_color`; opening hidden and
+            // revealing after frame 0 avoids a hardcoded black flash.
+            window_options.show = false;
+            window_options.focus = false;
+        }
         #[cfg(target_os = "windows")]
         let opens_hidden = !window_options.show;
         crate::app_hooks::run_app_init(cx);
         let window = crate::app_hooks::open_root_window(cx, window_options, {
             let root = root.clone();
-            move |_window, _cx| root
+            move |window, _cx| {
+                if let Some(appearance) = initial_appearance {
+                    apply_initial_window_appearance(window, appearance);
+                }
+                root
+            }
         })
         .expect("failed to open the GPUI window");
         startup_trace("window open");
@@ -2100,6 +2203,16 @@ pub fn run_with(mut config: DesktopAppConfig) {
             window,
             crate::desktop::windows::MAIN_WINDOW_KEY,
         );
+
+        if defer_reveal {
+            if let Err(error) = crate::desktop::windows::show_initial(
+                cx,
+                crate::desktop::windows::MAIN_WINDOW_KEY,
+                want_focus,
+            ) {
+                log::warn!("could not reveal the initial window: {}", error.message);
+            }
+        }
 
         #[cfg(feature = "visual-capture")]
         if !clicks.is_empty() {
@@ -3124,6 +3237,82 @@ mod tests {
 
         let enabled = disabled.font_smoothing(true);
         assert_eq!(enabled.font_smoothing, Some(true));
+    }
+
+    #[test]
+    fn initial_window_appearance_resolves_light_and_dark_appearances() {
+        let mut dark_config = DesktopAppConfig::from_env_with_defaults("App", "com.example.app")
+            .initial_window_appearance(|appearance| match appearance {
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark => {
+                    InitialWindowAppearance {
+                        background_color: 0xFF00_0000,
+                        is_dark: Some(true),
+                    }
+                }
+                gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight => {
+                    InitialWindowAppearance {
+                        background_color: 0xFFFF_FFFF,
+                        is_dark: Some(false),
+                    }
+                }
+            });
+        assert_eq!(
+            resolve_initial_window_appearance(&mut dark_config, gpui::WindowAppearance::Dark),
+            Some(InitialWindowAppearance {
+                background_color: 0xFF00_0000,
+                is_dark: Some(true),
+            })
+        );
+        assert_eq!(
+            resolve_initial_window_appearance(&mut dark_config, gpui::WindowAppearance::Light),
+            None,
+            "resolver is consumed once"
+        );
+
+        let mut light_config = DesktopAppConfig::from_env_with_defaults("App", "com.example.app")
+            .initial_window_appearance(|appearance| match appearance {
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark => {
+                    InitialWindowAppearance {
+                        background_color: 0xFF1F_1F1E,
+                        is_dark: Some(true),
+                    }
+                }
+                gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight => {
+                    InitialWindowAppearance {
+                        background_color: 0xFFFF_FFFF,
+                        is_dark: Some(false),
+                    }
+                }
+            });
+        assert_eq!(
+            resolve_initial_window_appearance(&mut light_config, gpui::WindowAppearance::Light),
+            Some(InitialWindowAppearance {
+                background_color: 0xFFFF_FFFF,
+                is_dark: Some(false),
+            })
+        );
+    }
+
+    #[test]
+    fn initial_background_color_sets_fixed_argb_with_system_chrome() {
+        let mut config = DesktopAppConfig::from_env_with_defaults("App", "com.example.app")
+            .initial_background_color(0xFF1F_1F1E);
+        assert_eq!(
+            resolve_initial_window_appearance(&mut config, gpui::WindowAppearance::Light),
+            Some(InitialWindowAppearance {
+                background_color: 0xFF1F_1F1E,
+                is_dark: None,
+            })
+        );
+    }
+
+    #[test]
+    fn defer_root_reveal_only_applies_to_visible_macos_window_with_initial_appearance() {
+        assert!(should_defer_root_reveal(true, true, false, true));
+        assert!(!should_defer_root_reveal(false, true, false, true));
+        assert!(!should_defer_root_reveal(true, false, false, true));
+        assert!(!should_defer_root_reveal(true, true, true, true));
+        assert!(!should_defer_root_reveal(true, true, false, false));
     }
 
     use super::*;

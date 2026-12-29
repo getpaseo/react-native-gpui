@@ -59,6 +59,8 @@ fn main() {
 | `tray(TrayConfig)`                 | A [tray](desktop-tray) icon.                                                                                                      |
 | `dev_menu(bool)`                   | Whether the [dev menu](debugging) is available. On in debug builds by default.                                                    |
 | `font_smoothing(bool)`             | Overrides canvas font smoothing (`None` by default; `false` disables macOS glyph dilation without changing `AppleFontSmoothing`). |
+| `initial_window_appearance(fn)`    | Resolves initial `0xAARRGGBB` background color and optional chrome appearance from `cx.window_appearance()` before showing.       |
+| `initial_background_color(argb)`   | Sets a fixed initial `0xAARRGGBB` background color painted on frame 0 while leaving chrome appearance to follow the system.       |
 | `js_engine(name)`                  | The [JavaScript engine](js-engines) to use when several are installed.                                                            |
 | `code_cache_dir(dir)`              | Where the engine keeps its [code cache](js-engines#code-cache). The app's own cache folder by default; `None` turns it off.       |
 | `configure_window(callback)`       | Changes GPUI's public `WindowOptions` before the window opens.                                                                    |

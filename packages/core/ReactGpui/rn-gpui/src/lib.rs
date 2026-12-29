@@ -68,7 +68,8 @@ mod resources;
 pub use animation_policy::animations_disabled;
 pub use app_hooks::{register_app_init, register_asset_source, register_root_wrapper};
 pub use bootstrap::{
-    run, run_with, set_desktop_defaults, DesktopAppConfig, WindowBackground, WindowTitleBar,
+    run, run_with, set_desktop_defaults, DesktopAppConfig, InitialWindowAppearance,
+    WindowBackground, WindowTitleBar,
 };
 pub use desktop::tray::TrayConfig;
 /// The runtime a Rust TurboModule is written against.
