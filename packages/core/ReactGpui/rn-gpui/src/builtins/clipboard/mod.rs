@@ -56,6 +56,54 @@ impl NativeGpuiClipboardSpec for ClipboardModule {
         })
         .await
     }
+
+    async fn set_image_from_uri(&self, uri: String) -> Result<(), ModuleError> {
+        let (executor, client) =
+            on_main(|cx| (cx.background_executor().clone(), cx.http_client())).await?;
+        let normalized = executor
+            .spawn(async move {
+                let bytes = crate::image_loader::load_bytes(&uri, client).await?;
+                image::normalize_image_bytes_to_png(&bytes)
+            })
+            .await
+            .map_err(ModuleError::new)?;
+        on_main(move |cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_image(&normalized));
+        })
+        .await
+    }
+
+    async fn save_image_from_uri(
+        &self,
+        uri: String,
+        suggested_name: Option<String>,
+    ) -> Result<Option<String>, ModuleError> {
+        let (executor, client) =
+            on_main(|cx| (cx.background_executor().clone(), cx.http_client())).await?;
+        let bytes = executor
+            .spawn(async move { crate::image_loader::load_bytes(&uri, client).await })
+            .await
+            .map_err(ModuleError::new)?;
+        let sanitized_name = image::sanitize_suggested_name(suggested_name.as_deref(), &bytes);
+        let directory = image::default_save_directory();
+        let receiver =
+            on_main(move |cx| cx.prompt_for_new_path(&directory, Some(&sanitized_name))).await?;
+        let Some(dest_path) = receiver
+            .await
+            .map_err(|_| ModuleError::new("the save dialog was closed"))?
+            .map_err(|error| ModuleError::new(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let saved_path = executor
+            .spawn(async move {
+                image::write_file_atomic(&dest_path, &bytes)?;
+                Ok::<String, String>(dest_path.to_string_lossy().into_owned())
+            })
+            .await
+            .map_err(ModuleError::new)?;
+        Ok(Some(saved_path))
+    }
 }
 
 pub fn register() {
@@ -329,6 +377,250 @@ mod tests {
                 None
             );
         });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Inserts a minimal EXIF APP1 segment with Orientation = 6 (90° CW) into a JPEG.
+    fn inject_exif_rotate_90(jpeg: &[u8]) -> Vec<u8> {
+        assert!(jpeg.len() >= 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8);
+        // Little-endian TIFF header + 1 IFD0 entry (tag 0x0112 Orientation = SHORT 1 = 6).
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II"); // little-endian
+        tiff.extend_from_slice(&42u16.to_le_bytes()); // TIFF magic
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // offset to IFD0
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // entry count
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes()); // count
+        tiff.extend_from_slice(&6u16.to_le_bytes()); // Rotate90
+        tiff.extend_from_slice(&0u16.to_le_bytes()); // padding
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"Exif\0\0");
+        payload.extend_from_slice(&tiff);
+        let seg_len = (payload.len() + 2) as u16;
+
+        let mut out = Vec::with_capacity(jpeg.len() + payload.len() + 4);
+        out.extend_from_slice(&jpeg[..2]); // SOI
+        out.extend_from_slice(&[0xFF, 0xE1]); // APP1
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[gpui::test]
+    fn set_image_from_uri_normalizes_data_uri_file_uri_webp_gif_and_exif_jpeg(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "rn-gpui-clip-uri-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (executor, client) =
+            cx.update(|app| (app.background_executor().clone(), app.http_client()));
+
+        // 1. data:image/png;base64,... -> valid PNG with matching dimensions.
+        let png = encode_rgba_fixture(3, 2, ::image::ImageFormat::Png);
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        );
+        let from_data = futures::executor::block_on(async {
+            let bytes = crate::image_loader::load_bytes(&data_uri, client.clone())
+                .await
+                .expect("data URI should load");
+            clip_img::normalize_image_bytes_to_png(&bytes).expect("PNG should normalize")
+        });
+        assert_eq!(from_data.format, gpui::ImageFormat::Png);
+        let decoded = ::image::load_from_memory(&from_data.bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (3, 2));
+
+        // 2. file:// URI -> valid PNG written to clipboard.
+        let file_path = dir.join("sample.png");
+        std::fs::write(&file_path, &png).unwrap();
+        let file_uri = clip_img::path_to_file_uri(&file_path);
+        let from_file = futures::executor::block_on(async {
+            let bytes = crate::image_loader::load_bytes(&file_uri, client.clone())
+                .await
+                .expect("file URI should load");
+            clip_img::normalize_image_bytes_to_png(&bytes).expect("file PNG should normalize")
+        });
+        cx.update(|app| {
+            app.write_to_clipboard(gpui::ClipboardItem::new_image(&from_file));
+            let read_back =
+                clip_img::read_clipboard_image(app.read_from_clipboard().as_ref(), None)
+                    .unwrap()
+                    .expect("clipboard should contain normalized PNG");
+            assert_eq!(read_back.mime_type, "image/png");
+            assert_eq!((read_back.width, read_back.height), (3.0, 2.0));
+        });
+
+        // 3. EXIF-rotated 2x4 JPEG (Orientation::Rotate90) -> 4x2 PNG.
+        // Paint top-left pixel (0, 0) bright red; after 90° CW it lands at (3, 0).
+        let mut raw_rgb = ::image::RgbImage::from_pixel(2, 4, ::image::Rgb([0, 0, 255]));
+        raw_rgb.put_pixel(0, 0, ::image::Rgb([255, 0, 0]));
+        let mut jpeg_bytes = Vec::new();
+        ::image::DynamicImage::ImageRgb8(raw_rgb)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg_bytes),
+                ::image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let rotated_jpeg = inject_exif_rotate_90(&jpeg_bytes);
+        let from_exif =
+            clip_img::normalize_image_bytes_to_png(&rotated_jpeg).expect("EXIF JPEG should decode");
+        assert_eq!(from_exif.format, gpui::ImageFormat::Png);
+        assert_eq!(
+            ::image::guess_format(&from_exif.bytes).unwrap(),
+            ::image::ImageFormat::Png
+        );
+        let rotated_png = ::image::load_from_memory(&from_exif.bytes)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!((rotated_png.width(), rotated_png.height()), (4, 2));
+        let top_right = rotated_png.get_pixel(3, 0);
+        let top_left = rotated_png.get_pixel(0, 0);
+        assert!(
+            top_right[0] > 180 && top_right[2] < 80,
+            "expected rotated red pixel at (3, 0), got {top_right:?}"
+        );
+        assert!(
+            top_left[2] > 180 && top_left[0] < 80,
+            "expected blue pixel at (0, 0), got {top_left:?}"
+        );
+
+        // 4. WebP -> PNG normalization.
+        let webp = encode_rgba_fixture(5, 3, ::image::ImageFormat::WebP);
+        let from_webp = clip_img::normalize_image_bytes_to_png(&webp).expect("WebP should decode");
+        assert_eq!(from_webp.format, gpui::ImageFormat::Png);
+        assert_eq!(
+            ::image::guess_format(&from_webp.bytes).unwrap(),
+            ::image::ImageFormat::Png
+        );
+        let decoded_webp = ::image::load_from_memory(&from_webp.bytes).unwrap();
+        assert_eq!((decoded_webp.width(), decoded_webp.height()), (5, 3));
+
+        // 5. GIF -> PNG normalization (first frame).
+        let gif = encode_rgba_fixture(4, 2, ::image::ImageFormat::Gif);
+        let from_gif = clip_img::normalize_image_bytes_to_png(&gif).expect("GIF should decode");
+        assert_eq!(from_gif.format, gpui::ImageFormat::Png);
+        let decoded_gif = ::image::load_from_memory(&from_gif.bytes).unwrap();
+        assert_eq!((decoded_gif.width(), decoded_gif.height()), (4, 2));
+
+        // 6. SVG and corrupt bytes return clean descriptive errors.
+        let svg_err = clip_img::normalize_image_bytes_to_png(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#,
+        )
+        .expect_err("SVG should return an error without resvg");
+        assert!(
+            svg_err.to_ascii_lowercase().contains("svg"),
+            "expected SVG error message, got {svg_err}"
+        );
+        assert!(clip_img::normalize_image_bytes_to_png(b"not an image").is_err());
+
+        // 7. Missing file URI returns a clean error.
+        let missing_uri = clip_img::path_to_file_uri(&dir.join("does-not-exist.png"));
+        let missing_task = executor
+            .spawn(async move { crate::image_loader::load_bytes(&missing_uri, client).await });
+        cx.run_until_parked();
+        assert!(futures::executor::block_on(missing_task).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_suggested_name_handles_traversal_empty_control_chars_and_extensions() {
+        let png = encode_rgba_fixture(2, 2, ::image::ImageFormat::Png);
+        let jpeg = encode_rgba_fixture(2, 2, ::image::ImageFormat::Jpeg);
+        let webp = encode_rgba_fixture(2, 2, ::image::ImageFormat::WebP);
+        let svg = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"></svg>"#;
+
+        assert_eq!(
+            clip_img::sanitize_suggested_name(Some("../../foo/bar.png"), &png),
+            "bar.png"
+        );
+        assert_eq!(
+            clip_img::sanitize_suggested_name(Some(r"..\..\win\dir\shot.webp"), &webp),
+            "shot.webp"
+        );
+        assert_eq!(clip_img::sanitize_suggested_name(None, &png), "image.png");
+        assert_eq!(
+            clip_img::sanitize_suggested_name(Some(""), &png),
+            "image.png"
+        );
+        assert_eq!(
+            clip_img::sanitize_suggested_name(Some("   "), &jpeg),
+            "image.jpg"
+        );
+        assert_eq!(
+            clip_img::sanitize_suggested_name(Some("../.."), &png),
+            "image.png"
+        );
+        assert_eq!(
+            clip_img::sanitize_suggested_name(Some("."), &png),
+            "image.png"
+        );
+        assert_eq!(
+            clip_img::sanitize_suggested_name(Some("photo"), &jpeg),
+            "photo.jpg"
+        );
+        assert_eq!(
+            clip_img::sanitize_suggested_name(Some("photo."), &jpeg),
+            "photo.jpg"
+        );
+        assert_eq!(
+            clip_img::sanitize_suggested_name(Some("photo.png"), &jpeg),
+            "photo.png"
+        );
+        assert_eq!(
+            clip_img::sanitize_suggested_name(Some("a\0b\nc.png"), &png),
+            "abc.png"
+        );
+        assert_eq!(
+            clip_img::sanitize_suggested_name(Some("vector"), svg),
+            "vector.svg"
+        );
+        assert_eq!(
+            clip_img::sanitize_suggested_name(Some("../../.png"), &png),
+            "image.png"
+        );
+    }
+
+    #[test]
+    fn write_file_atomic_preserves_exact_bytes_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "rn-gpui-save-atomic-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let original_jpeg = encode_rgba_fixture(4, 3, ::image::ImageFormat::Jpeg);
+        let dest = dir.join("saved.jpg");
+        clip_img::write_file_atomic(&dest, &original_jpeg).expect("atomic write should succeed");
+        assert_eq!(std::fs::read(&dest).unwrap(), original_jpeg);
+
+        // Overwrite existing file cleanly.
+        let replacement = encode_rgba_fixture(2, 2, ::image::ImageFormat::Png);
+        clip_img::write_file_atomic(&dest, &replacement).expect("atomic overwrite should succeed");
+        assert_eq!(std::fs::read(&dest).unwrap(), replacement);
+
+        // No leftover temp files in destination directory.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["saved.jpg".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

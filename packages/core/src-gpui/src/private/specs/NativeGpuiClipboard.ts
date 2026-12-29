@@ -19,6 +19,11 @@ export interface Spec extends TurboModule {
     format?: ClipboardImageFormat,
   ) => Promise<ClipboardImage | null>;
   readonly setImage: (base64Image: string) => Promise<void>;
+  readonly setImageFromUri: (uri: string) => Promise<void>;
+  readonly saveImageFromUri: (
+    uri: string,
+    suggestedName?: string | null,
+  ) => Promise<string | null>;
 }
 
 export default TurboModuleRegistry.getEnforcing<Spec>('Clipboard');

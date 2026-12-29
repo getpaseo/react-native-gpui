@@ -135,6 +135,11 @@ export type {
   PointerDragStartOptions,
 } from './src-gpui/src/private/desktop/pointerDrag';
 export { App } from './src-gpui/src/private/desktop/app';
+export { Clipboard } from './src-gpui/src/private/desktop/clipboard';
+export type {
+  ClipboardImage,
+  ClipboardImageFormat,
+} from './src-gpui/src/private/desktop/clipboard';
 export { Tray } from './src-gpui/src/private/desktop/tray';
 
 export type {
