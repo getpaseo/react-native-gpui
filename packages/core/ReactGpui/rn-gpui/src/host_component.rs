@@ -801,7 +801,8 @@ impl MeasureConstraint {
 }
 
 pub use crate::text::{
-    measure_rich_text, measure_text, rich_text_element, rich_text_index_at, rich_text_range_rects,
+    all_font_names, default_font_family, measure_rich_text, measure_text, resolve_font,
+    rich_text_element, rich_text_index_at, rich_text_range_rects, set_default_font_family,
     RichParagraph, RichTextAlign, RichTextRun, TextExtent, TextStyle,
 };
 

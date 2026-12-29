@@ -78,3 +78,4 @@ pub use rn_gpui_module as module;
 pub use rn_gpui_module::{register as register_module, ModuleError, ModuleThread, Value};
 pub use runtime::ReactRuntime;
 pub use surface::{ReactSurface, SurfaceSizing};
+pub use text::{all_font_names, default_font_family, resolve_font, set_default_font_family};

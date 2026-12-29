@@ -181,7 +181,11 @@ export type {
 // that imports this desktop entry needs nothing further.
 import type {} from './types';
 
-import { capabilities, request } from './src-gpui/src/private/desktop';
+import {
+  capabilities,
+  request,
+  setDefaultFontFamily,
+} from './src-gpui/src/private/desktop';
 import type { DesktopAppInfo } from './src-gpui/src/private/specs/NativeGpuiDesktop';
 
 export type { DesktopAppInfo };
@@ -189,4 +193,5 @@ export type { DesktopAppInfo };
 export const Desktop = {
   getInfo: () => request(native => native.appInfo()),
   capabilities,
+  setDefaultFontFamily,
 };

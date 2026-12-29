@@ -69,6 +69,10 @@ impl NativeGpuiDesktopSpec for GpuiDesktopModule {
         })
     }
 
+    fn set_default_font_family(&self, family: String) {
+        crate::text::set_default_font_family(&family);
+    }
+
     fn add_listener(&self, _event_name: String) {}
 
     fn remove_listeners(&self, _count: f64) {}
