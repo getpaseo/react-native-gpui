@@ -1379,9 +1379,10 @@ pub fn set_chrome_appearance(
 /// Prepares to show a window, returning what does it. The operating system
 /// reports activation and size changes while it shows a window, and those
 /// reach GPUI's window callbacks, which borrow the window; so the caller runs
-/// the returned action once its own borrow of the window has ended.
+/// the returned action once its own borrow of the window has ended. When
+/// `focus` is true, the window is also made key once ordered front.
 #[cfg(target_os = "macos")]
-pub fn show_later(window: &mut gpui::Window) -> Result<Box<dyn FnOnce()>, String> {
+pub fn show_later(window: &mut gpui::Window, focus: bool) -> Result<Box<dyn FnOnce()>, String> {
     use cocoa::base::{id, nil};
     use objc::{msg_send, sel, sel_impl};
 
@@ -1412,7 +1413,11 @@ pub fn show_later(window: &mut gpui::Window) -> Result<Box<dyn FnOnce()>, String
                 if !visible {
                     let _: () = msg_send![native, setAlphaValue: 0.0f64];
                 }
-                let _: () = msg_send![native, orderFront: nil];
+                if focus {
+                    let _: () = msg_send![native, makeKeyAndOrderFront: nil];
+                } else {
+                    let _: () = msg_send![native, orderFront: nil];
+                }
             }
         }
     }))
@@ -1479,8 +1484,11 @@ pub fn show_behind(_window: &mut gpui::Window) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn show_later(window: &mut gpui::Window) -> Result<Box<dyn FnOnce()>, String> {
+pub fn show_later(window: &mut gpui::Window, focus: bool) -> Result<Box<dyn FnOnce()>, String> {
     show(window)?;
+    if focus {
+        window.activate_window();
+    }
     Ok(Box::new(|| {}))
 }
 

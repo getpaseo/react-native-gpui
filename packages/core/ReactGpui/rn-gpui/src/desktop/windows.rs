@@ -907,6 +907,23 @@ pub fn set_zoom_factor(cx: &mut App, key: u32, factor: f32) -> DesktopResult {
 
 /// Paints the window's own background, behind the content.
 pub fn set_background_color(cx: &mut App, key: u32, argb: u32) -> DesktopResult {
+    if let Some(surface_id) = cx
+        .global::<DesktopWindowsGlobal>()
+        .0
+        .get(key)
+        .map(|entry| entry.surface_id)
+    {
+        let root = cx
+            .try_global::<StoreGlobal>()
+            .and_then(|store| store.0.read(cx).roots.get(&surface_id).cloned());
+        if let Some(root) = root {
+            root.update(cx, |root, cx| {
+                if root.set_background_color(Some(argb)) {
+                    cx.notify();
+                }
+            });
+        }
+    }
     with_window(cx, key, move |window| {
         platform_window::set_background_color(window, argb).map_err(DesktopError::unsupported)
     })
@@ -1077,18 +1094,33 @@ fn run_outside_update(cx: &mut App, run: Box<dyn FnOnce()>) {
 }
 
 pub fn show(cx: &mut App, key: u32) -> DesktopResult {
+    show_and_reveal(cx, key, false, true)
+}
+
+/// Shows a root window that opened hidden for zero-flash initial coloring and
+/// reveals it after frame 0 is drawn, keeping `focus` aligned with startup options.
+pub(crate) fn show_initial(cx: &mut App, key: u32, focus: bool) -> DesktopResult {
+    show_and_reveal(cx, key, focus, false)
+}
+
+fn show_and_reveal(cx: &mut App, key: u32, focus: bool, report_state: bool) -> DesktopResult {
     let later = std::cell::RefCell::new(None);
     let result = with_window(cx, key, |window| {
         *later.borrow_mut() =
-            Some(platform_window::show_later(window).map_err(DesktopError::unsupported)?);
+            Some(platform_window::show_later(window, focus).map_err(DesktopError::unsupported)?);
         Ok(())
     });
     if let Some(run) = later.take() {
-        run_outside_update(cx, run);
-        recheck_window_state_later(cx, key);
-        reveal_later(cx, key);
+        cx.spawn(async move |cx| {
+            run();
+            let _ = cx.update(|cx| {
+                recheck_window_state_later(cx, key);
+                reveal_later(cx, key);
+            });
+        })
+        .detach();
     }
-    if result.is_ok() {
+    if result.is_ok() && report_state {
         report_state_change(cx, key, &[("isVisible", json!(true))]);
         super::app_state::schedule(cx);
     }
@@ -1883,5 +1915,92 @@ mod tests {
     #[test]
     fn an_app_that_quits_with_its_last_window_keeps_none() {
         assert!(!should_hide_on_close(true, true, WindowRole::Main, false));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    fn runtime_set_background_color_updates_surface_root_backdrop_and_skips_noops(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.enable_rendering(gpui_platform::cpu_test_rendering());
+        let overlay_host = cx.new(|_| crate::store::OverlayHost::new());
+        let window = cx.open_window(gpui::size(px(80.0), px(60.0)), {
+            let overlay_host = overlay_host.clone();
+            move |_, _| {
+                SurfaceRootView::new(1)
+                    .with_overlay_host(overlay_host)
+                    .with_background_color(Some(0xFF00_0000))
+            }
+        });
+        let root = window.root(cx).expect("surface root exists");
+        let any_window: AnyWindowHandle = window.into();
+        let host = crate::host::Host::test_stub();
+        let frame_hook = crate::frame::FrameHook::new(host.clone());
+        let store = cx.new(|cx| {
+            crate::store::ViewStore::new(
+                host,
+                any_window,
+                frame_hook,
+                overlay_host,
+                crate::store::LayoutEventOwner::ShadowTree,
+                cx,
+            )
+        });
+        store.update(cx, |store, _| store.register_root(1, root.clone()));
+        cx.update(|cx| {
+            cx.set_global(StoreGlobal(store.clone()));
+            let mut windows = DesktopWindows::new();
+            windows.adopt(
+                MAIN_WINDOW_KEY,
+                any_window,
+                1,
+                "App".to_string(),
+                json!({}),
+                WindowRole::Main,
+            );
+            cx.set_global(DesktopWindowsGlobal(windows));
+        });
+
+        let draw = |cx: &mut gpui::TestAppContext| {
+            cx.update_window(any_window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.render_to_image()
+            })
+            .unwrap()
+            .expect("render_to_image")
+        };
+
+        let _ = draw(cx);
+        let before = cx.read_entity(&root, |root, _| root.render_count.get());
+
+        // On non-macOS test runners `platform_window::set_background_color` returns
+        // unsupported, but the root fallback backdrop still updates for runtime theme switches.
+        cx.update(|cx| {
+            let result = set_background_color(cx, MAIN_WINDOW_KEY, 0xFF1F_1F1E);
+            if cfg!(target_os = "macos") {
+                assert!(result.is_ok(), "{result:?}");
+            }
+        });
+        let img = draw(cx);
+        let pixel = img.get_pixel(img.width() / 2, img.height() / 2);
+        for (channel, expected) in [0x1F_u8, 0x1F, 0x1E].into_iter().enumerate() {
+            assert!(
+                pixel[channel].abs_diff(expected) <= 1,
+                "pixel got {:?}, expected #1f1f1e",
+                pixel.0
+            );
+        }
+        let after_change = cx.read_entity(&root, |root, _| root.render_count.get());
+        assert_eq!(after_change, before + 1);
+
+        // Repeating the same color must not notify/rerender SurfaceRootView.
+        cx.update(|cx| {
+            let _ = set_background_color(cx, MAIN_WINDOW_KEY, 0xFF1F_1F1E);
+        });
+        let _ = draw(cx);
+        assert_eq!(
+            cx.read_entity(&root, |root, _| root.render_count.get()),
+            after_change
+        );
     }
 }
