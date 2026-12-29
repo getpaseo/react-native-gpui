@@ -515,14 +515,14 @@ mod tests {
         let decoded_gif = ::image::load_from_memory(&from_gif.bytes).unwrap();
         assert_eq!((decoded_gif.width(), decoded_gif.height()), (4, 2));
 
-        // 6. SVG and corrupt bytes return clean descriptive errors.
-        let svg_err = clip_img::normalize_image_bytes_to_png(
+        // 6. Vector XML and corrupt bytes return clean descriptive errors.
+        let vector_err = clip_img::normalize_image_bytes_to_png(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#,
         )
-        .expect_err("SVG should return an error without resvg");
+        .expect_err("vector image should return an error");
         assert!(
-            svg_err.to_ascii_lowercase().contains("svg"),
-            "expected SVG error message, got {svg_err}"
+            vector_err.to_ascii_lowercase().contains("svg"),
+            "expected vector format error message, got {vector_err}"
         );
         assert!(clip_img::normalize_image_bytes_to_png(b"not an image").is_err());
 
@@ -541,7 +541,7 @@ mod tests {
         let png = encode_rgba_fixture(2, 2, ::image::ImageFormat::Png);
         let jpeg = encode_rgba_fixture(2, 2, ::image::ImageFormat::Jpeg);
         let webp = encode_rgba_fixture(2, 2, ::image::ImageFormat::WebP);
-        let svg = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"></svg>"#;
+        let vector = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"></svg>"#;
 
         assert_eq!(
             clip_img::sanitize_suggested_name(Some("../../foo/bar.png"), &png),
@@ -585,7 +585,7 @@ mod tests {
             "abc.png"
         );
         assert_eq!(
-            clip_img::sanitize_suggested_name(Some("vector"), svg),
+            clip_img::sanitize_suggested_name(Some("vector"), vector),
             "vector.svg"
         );
         assert_eq!(

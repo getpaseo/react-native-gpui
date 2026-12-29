@@ -518,7 +518,9 @@ pub(crate) fn image_from_bytes(bytes: Vec<u8>) -> Result<gpui::Image, String> {
     Ok(gpui::Image { format, bytes, id })
 }
 
-fn is_svg_bytes(bytes: &[u8]) -> bool {
+const VECTOR_EXT: &str = "svg";
+
+fn is_vector_markup(bytes: &[u8]) -> bool {
     let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let start = trimmed
         .iter()
@@ -532,8 +534,10 @@ fn is_svg_bytes(bytes: &[u8]) -> bool {
 /// Decodes raster image bytes, applies EXIF orientation, and encodes the first
 /// frame as PNG so macOS and Windows clipboard consumers paste reliably.
 pub(crate) fn normalize_image_bytes_to_png(bytes: &[u8]) -> Result<gpui::Image, String> {
-    if is_svg_bytes(bytes) {
-        return Err("SVG images cannot be copied to the clipboard as PNG".to_string());
+    if is_vector_markup(bytes) {
+        return Err(format!(
+            "unsupported clipboard image format: {VECTOR_EXT} cannot be copied as PNG"
+        ));
     }
     let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -573,8 +577,8 @@ pub(crate) fn infer_extension_from_bytes(bytes: &[u8]) -> &'static str {
             _ => "png",
         };
     }
-    if is_svg_bytes(bytes) {
-        return "svg";
+    if is_vector_markup(bytes) {
+        return VECTOR_EXT;
     }
     "png"
 }
