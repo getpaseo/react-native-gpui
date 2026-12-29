@@ -1,12 +1,13 @@
 use base64::Engine as _;
-use image::GenericImageView as _;
-use std::io::{BufReader, Cursor, Read as _, Seek as _, SeekFrom};
+use image::{GenericImageView as _, ImageDecoder as _};
+use std::io::{BufReader, Cursor, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::builtins::rn_gpui_specs::{ClipboardImage, GetImageFormat};
 
 static PASTED_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static SAVE_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Upper bound on external image files read into memory for `Clipboard.hasImage`,
 /// `Clipboard.getImage`, and raster transcoding.
@@ -515,4 +516,211 @@ pub(crate) fn image_from_bytes(bytes: Vec<u8>) -> Result<gpui::Image, String> {
         .ok_or_else(|| format!("unsupported clipboard image format: {detected:?}"))?;
     let id = gpui::hash(&bytes);
     Ok(gpui::Image { format, bytes, id })
+}
+
+const VECTOR_EXT: &str = "svg";
+
+fn is_vector_markup(bytes: &[u8]) -> bool {
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let start = trimmed
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(trimmed.len());
+    let sample = &trimmed[start..trimmed.len().min(start + 512)];
+    let lower = String::from_utf8_lossy(sample).to_ascii_lowercase();
+    lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg"))
+}
+
+/// Decodes raster image bytes, applies EXIF orientation, and encodes the first
+/// frame as PNG so macOS and Windows clipboard consumers paste reliably.
+pub(crate) fn normalize_image_bytes_to_png(bytes: &[u8]) -> Result<gpui::Image, String> {
+    if is_vector_markup(bytes) {
+        return Err(format!(
+            "unsupported clipboard image format: {VECTOR_EXT} cannot be copied as PNG"
+        ));
+    }
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("failed to inspect image: {error}"))?;
+    if reader.format().is_none() {
+        return Err("unrecognized image format".to_string());
+    }
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|error| format!("failed to decode image: {error}"))?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut dynamic = image::DynamicImage::from_decoder(decoder)
+        .map_err(|error| format!("failed to decode image: {error}"))?;
+    dynamic.apply_orientation(orientation);
+
+    let mut png_bytes = Vec::new();
+    dynamic
+        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .map_err(|error| format!("failed to encode image as PNG: {error}"))?;
+    Ok(gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes))
+}
+
+pub(crate) fn infer_extension_from_bytes(bytes: &[u8]) -> &'static str {
+    if let Ok(format) = image::guess_format(bytes) {
+        return match format {
+            image::ImageFormat::Png => "png",
+            image::ImageFormat::Jpeg => "jpg",
+            image::ImageFormat::WebP => "webp",
+            image::ImageFormat::Gif => "gif",
+            image::ImageFormat::Bmp => "bmp",
+            image::ImageFormat::Tiff => "tiff",
+            image::ImageFormat::Ico => "ico",
+            image::ImageFormat::Pnm => "pnm",
+            image::ImageFormat::Avif => "avif",
+            _ => "png",
+        };
+    }
+    if is_vector_markup(bytes) {
+        return VECTOR_EXT;
+    }
+    "png"
+}
+
+fn has_safe_extension(name: &str) -> Option<(String, &str)> {
+    let (raw_stem, ext) = name.rsplit_once('.')?;
+    let stem = raw_stem.trim_start_matches('.').trim_end();
+    if stem.is_empty()
+        || ext.is_empty()
+        || ext.len() > 8
+        || !ext.chars().all(|ch| ch.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some((stem.to_string(), ext))
+}
+
+pub(crate) fn sanitize_suggested_name(suggested_name: Option<&str>, bytes: &[u8]) -> String {
+    let inferred_ext = infer_extension_from_bytes(bytes);
+    let fallback = format!("image.{inferred_ext}");
+    let Some(raw) = suggested_name else {
+        return fallback;
+    };
+
+    let no_controls: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let Some(segment) = no_controls
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .next_back()
+    else {
+        return fallback;
+    };
+
+    let cleaned: String = segment
+        .chars()
+        .filter(|ch| !matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return fallback;
+    }
+
+    let without_trailing_dots = cleaned.trim_end_matches('.');
+    if without_trailing_dots.is_empty() {
+        return fallback;
+    }
+
+    if let Some((stem, ext)) = has_safe_extension(without_trailing_dots) {
+        return format!("{stem}.{ext}");
+    }
+    if without_trailing_dots.starts_with('.') {
+        return fallback;
+    }
+
+    let stem = without_trailing_dots.trim_end();
+    if stem.is_empty() {
+        return fallback;
+    }
+    format!("{stem}.{inferred_ext}")
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_download_dir(home: &Path) -> Option<PathBuf> {
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let contents = std::fs::read_to_string(config_dir.join("user-dirs.dirs")).ok()?;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        let Some(value) = trimmed.strip_prefix("XDG_DOWNLOAD_DIR=") else {
+            continue;
+        };
+        let unquoted = value.trim().trim_matches('"');
+        if unquoted.is_empty() {
+            return None;
+        }
+        let expanded = if let Some(rest) = unquoted.strip_prefix("$HOME") {
+            home.join(rest.trim_start_matches('/'))
+        } else {
+            PathBuf::from(unquoted)
+        };
+        if expanded.is_dir() {
+            return Some(expanded);
+        }
+    }
+    None
+}
+
+pub(crate) fn default_save_directory() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+
+    if let Some(home) = home {
+        #[cfg(target_os = "linux")]
+        if let Some(downloads) = xdg_download_dir(&home) {
+            return downloads;
+        }
+        let downloads = home.join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+        if home.is_dir() {
+            return home;
+        }
+    }
+
+    std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
+}
+
+pub(crate) fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let (mut tmp_file, tmp_path) = loop {
+        let seq = SAVE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".rn-gpui-save-{}-{seq}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (file, candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("failed to create temporary file: {error}")),
+        }
+    };
+
+    if let Err(error) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to write image file: {error}"));
+    }
+    drop(tmp_file);
+
+    if let Err(error) = std::fs::rename(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to save image file: {error}"));
+    }
+    Ok(())
 }
