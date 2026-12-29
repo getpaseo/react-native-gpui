@@ -92,6 +92,7 @@ class GpuiHost {
   set_display_metrics(float screenWidth, float screenHeight, float fontScale);
   void emitDimensions() const;
   void set_app_state(rust::Str state);
+  void start_accessibility_observing() const;
   void emit_memory_warning() const;
   void notify_engine_memory_pressure(bool critical) const;
   void set_window_top_inset(float top);

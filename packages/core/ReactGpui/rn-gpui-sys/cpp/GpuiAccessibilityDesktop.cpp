@@ -153,6 +153,10 @@ void observe() {
 
 } // namespace
 
+extern "C" bool rn_gpui_accessibility_ready() {
+  return true;
+}
+
 extern "C" bool rn_gpui_get_reduce_motion() {
   return readReduceMotion();
 }

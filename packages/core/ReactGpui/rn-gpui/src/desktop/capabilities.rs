@@ -179,6 +179,20 @@ pub fn wait_for_window_decorations() {
 #[cfg(not(target_os = "linux"))]
 pub fn wait_for_window_decorations() {}
 
+/// Unblocks any JS thread waiting in [`wait_for_window_decorations`] when the
+/// app aborts startup before opening its main window.
+#[cfg(target_os = "linux")]
+pub fn abort_wait_for_window_decorations() {
+    *DECORATIONS_NOTED
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    DECORATIONS_NOTED.1.notify_all();
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn abort_wait_for_window_decorations() {}
+
 /// What the newest window's decorations are, once known.
 #[cfg(target_os = "linux")]
 pub fn observed_client_decorations() -> Option<bool> {

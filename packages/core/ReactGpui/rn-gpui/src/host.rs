@@ -1,19 +1,18 @@
 use rn_gpui_sys::ffi;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// The live host, for the paths that must reach C++ without an `App`.
-static LIVE_HOST: OnceLock<Host> = OnceLock::new();
+static LIVE_HOST: Mutex<Option<Host>> = Mutex::new(None);
 
 /// Stops a surface by id, for code that has no `App`.
 pub(crate) fn stop_surface_without_app(id: i32) {
-    if let Some(host) = LIVE_HOST.get() {
+    let host = LIVE_HOST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(host) = host {
         host.stop_surface(id);
     }
-}
-
-/// The app's host, if one has been made.
-pub(crate) fn live_host() -> Option<&'static Host> {
-    LIVE_HOST.get()
 }
 
 // Unit tests build a Rust-only GPUI TestAppContext without the consuming app's
@@ -33,6 +32,8 @@ pub struct Host {
     device_events: Arc<Mutex<Vec<String>>>,
     #[cfg(test)]
     device_json_events: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    #[cfg(test)]
+    shutdowns: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Host {
@@ -72,9 +73,45 @@ impl Host {
                     code_cache_dir,
                 ))),
             };
-            let _ = LIVE_HOST.set(host.clone());
+            *LIVE_HOST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host.clone());
             host
         }
+    }
+
+    /// Stops all surfaces and tears down the underlying C++ `GpuiHost` (and
+    /// its JS thread) cleanly. Idempotent; any subsequent call on cloned
+    /// `Host` handles becomes a no-op.
+    pub fn shutdown(&self) {
+        #[cfg(test)]
+        {
+            self.shutdowns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(not(test))]
+        {
+            {
+                let mut live = LIVE_HOST
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if live
+                    .as_ref()
+                    .is_some_and(|existing| Arc::ptr_eq(&existing.inner, &self.inner))
+                {
+                    *live = None;
+                }
+            }
+            let mut guard = self.lock();
+            if !guard.is_null() {
+                *guard = cxx::UniquePtr::null();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown_count(&self) -> usize {
+        self.shutdowns.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The C++ host. A panic in another thread while it held the lock leaves
@@ -86,6 +123,29 @@ impl Host {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    #[cfg(not(test))]
+    fn with_host_mut<R>(
+        &self,
+        default: R,
+        f: impl FnOnce(std::pin::Pin<&mut ffi::GpuiHost>) -> R,
+    ) -> R {
+        let mut guard = self.lock();
+        if guard.is_null() {
+            return default;
+        }
+        f(guard.pin_mut())
+    }
+
+    #[cfg(not(test))]
+    fn with_host<R>(&self, default: R, f: impl FnOnce(&ffi::GpuiHost) -> R) -> R {
+        let guard = self.lock();
+        if let Some(host) = guard.as_ref() {
+            f(host)
+        } else {
+            default
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_stub() -> Self {
         Self {
@@ -95,6 +155,7 @@ impl Host {
             frames: Arc::default(),
             device_events: Arc::default(),
             device_json_events: Arc::default(),
+            shutdowns: Arc::default(),
         }
     }
 
@@ -131,7 +192,7 @@ impl Host {
             false
         }
         #[cfg(not(test))]
-        self.lock().pin_mut().load_script(bundle, url)
+        self.with_host_mut(false, |host| host.load_script(bundle, url))
     }
 
     pub fn start_surface(&self, id: i32, module: &str, w: f32, h: f32, scale: f32) {
@@ -139,7 +200,7 @@ impl Host {
         #[cfg(test)]
         let _ = (self, id, module, w, h, scale);
         #[cfg(not(test))]
-        self.lock().pin_mut().start_surface(id, module, w, h, scale)
+        self.with_host_mut((), |host| host.start_surface(id, module, w, h, scale))
     }
 
     pub fn start_surface_with_props(
@@ -155,9 +216,9 @@ impl Host {
         #[cfg(test)]
         let _ = (self, id, module, props_json, w, h, scale);
         #[cfg(not(test))]
-        self.lock()
-            .pin_mut()
-            .start_surface_with_props(id, module, props_json, w, h, scale)
+        self.with_host_mut((), |host| {
+            host.start_surface_with_props(id, module, props_json, w, h, scale)
+        })
     }
 
     pub fn set_surface_size(&self, id: i32, w: f32, h: f32, scale: f32) {
@@ -165,7 +226,7 @@ impl Host {
         #[cfg(test)]
         let _ = (self, id, w, h, scale);
         #[cfg(not(test))]
-        self.lock().pin_mut().set_surface_size(id, w, h, scale)
+        self.with_host_mut((), |host| host.set_surface_size(id, w, h, scale))
     }
 
     /// Starts a surface whose size is a range, not a point.
@@ -186,9 +247,11 @@ impl Host {
             self, id, module, props_json, min_width, min_height, max_width, max_height, scale,
         );
         #[cfg(not(test))]
-        self.lock().pin_mut().start_surface_with_constraints(
-            id, module, props_json, min_width, min_height, max_width, max_height, scale,
-        )
+        self.with_host_mut((), |host| {
+            host.start_surface_with_constraints(
+                id, module, props_json, min_width, min_height, max_width, max_height, scale,
+            )
+        })
     }
 
     /// Changes a running surface's constraints, which resizes an embedded
@@ -208,23 +271,23 @@ impl Host {
             self, id, min_width, min_height, max_width, max_height, scale,
         );
         #[cfg(not(test))]
-        self.lock()
-            .pin_mut()
-            .set_surface_constraints(id, min_width, min_height, max_width, max_height, scale)
+        self.with_host_mut((), |host| {
+            host.set_surface_constraints(id, min_width, min_height, max_width, max_height, scale)
+        })
     }
 
     pub fn stop_surface(&self, id: i32) {
         #[cfg(test)]
         let _ = (self, id);
         #[cfg(not(test))]
-        self.lock().pin_mut().stop_surface(id)
+        self.with_host_mut((), |host| host.stop_surface(id))
     }
 
     pub fn set_window_top_inset(&self, top: f32) {
         #[cfg(test)]
         let _ = (self, top);
         #[cfg(not(test))]
-        self.lock().pin_mut().set_window_top_inset(top)
+        self.with_host_mut((), |host| host.set_window_top_inset(top))
     }
 
     pub fn set_window_metrics(&self, w: f32, h: f32, scale: f32) {
@@ -232,37 +295,46 @@ impl Host {
         #[cfg(test)]
         let _ = (self, w, h, scale);
         #[cfg(not(test))]
-        self.lock().pin_mut().set_window_metrics(w, h, scale)
+        self.with_host_mut((), |host| host.set_window_metrics(w, h, scale))
     }
 
     pub fn set_display_metrics(&self, screen_width: f32, screen_height: f32, font_scale: f32) {
         #[cfg(test)]
         let _ = (self, screen_width, screen_height, font_scale);
         #[cfg(not(test))]
-        self.lock()
-            .pin_mut()
-            .set_display_metrics(screen_width, screen_height, font_scale)
+        self.with_host_mut((), |host| {
+            host.set_display_metrics(screen_width, screen_height, font_scale)
+        })
     }
 
     pub fn set_app_state(&self, state: &str) {
         #[cfg(test)]
         let _ = (self, state);
         #[cfg(not(test))]
-        self.lock().pin_mut().set_app_state(state)
+        self.with_host_mut((), |host| host.set_app_state(state))
+    }
+
+    /// Starts OS accessibility-setting observers once the application run loop
+    /// is live (after `applicationDidFinishLaunching:` on macOS).
+    pub fn start_accessibility_observing(&self) {
+        #[cfg(test)]
+        let _ = self;
+        #[cfg(not(test))]
+        self.with_host((), |host| host.start_accessibility_observing())
     }
 
     pub fn emit_memory_warning(&self) {
         #[cfg(test)]
         let _ = self;
         #[cfg(not(test))]
-        self.lock().emit_memory_warning()
+        self.with_host((), |host| host.emit_memory_warning())
     }
 
     pub fn request_reload(&self) {
         #[cfg(test)]
         let _ = self;
         #[cfg(not(test))]
-        self.lock().pin_mut().request_reload()
+        self.with_host_mut((), |host| host.request_reload())
     }
 
     pub fn set_dev_server(&self, host: &str, port: u32) -> bool {
@@ -272,7 +344,7 @@ impl Host {
             false
         }
         #[cfg(not(test))]
-        self.lock().pin_mut().set_dev_server(host, port)
+        self.with_host_mut(false, |inner| inner.set_dev_server(host, port))
     }
 
     pub fn dev_server_address(&self) -> String {
@@ -282,14 +354,14 @@ impl Host {
             String::new()
         }
         #[cfg(not(test))]
-        self.lock().dev_server_address()
+        self.with_host(String::new(), |host| host.dev_server_address())
     }
 
     pub fn open_debugger(&self) {
         #[cfg(test)]
         let _ = self;
         #[cfg(not(test))]
-        self.lock().open_debugger()
+        self.with_host((), |host| host.open_debugger())
     }
 
     pub fn js_frame_probe(&self) -> u64 {
@@ -299,7 +371,7 @@ impl Host {
             0
         }
         #[cfg(not(test))]
-        self.lock().js_frame_probe()
+        self.with_host(0, |host| host.js_frame_probe())
     }
 
     pub fn js_heap_bytes(&self) -> u64 {
@@ -309,19 +381,19 @@ impl Host {
             0
         }
         #[cfg(not(test))]
-        self.lock().js_heap_bytes()
+        self.with_host(0, |host| host.js_heap_bytes())
     }
 
     pub fn set_system_appearance(&self, appearance: &str) {
         #[cfg(test)]
         let _ = (self, appearance);
         #[cfg(not(test))]
-        self.lock().pin_mut().set_system_appearance(appearance)
+        self.with_host_mut((), |host| host.set_system_appearance(appearance))
     }
 
     pub fn on_render(&self) {
         #[cfg(not(test))]
-        if let Err(error) = self.lock().on_render() {
+        if let Err(error) = self.with_host(Ok(()), |host| host.on_render()) {
             log::error!("[event-beat] {error}");
         }
     }
@@ -334,7 +406,7 @@ impl Host {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         #[cfg(not(test))]
-        if let Err(error) = self.lock().on_frame(timestamp) {
+        if let Err(error) = self.with_host(Ok(()), |host| host.on_frame(timestamp)) {
             log::error!("[animation-frame] {error}");
         }
     }
@@ -343,7 +415,7 @@ impl Host {
         #[cfg(test)]
         let _ = timestamp;
         #[cfg(not(test))]
-        if let Err(error) = self.lock().on_pointer_frame(timestamp) {
+        if let Err(error) = self.with_host(Ok(()), |host| host.on_pointer_frame(timestamp)) {
             log::error!("[gesture-frame] {error}");
         }
     }
@@ -355,7 +427,9 @@ impl Host {
             .unwrap()
             .push((tag, ty.to_string(), payload.clone()));
         #[cfg(not(test))]
-        self.lock().dispatch_event(tag, ty, &payload.to_string());
+        self.with_host((), |host| {
+            host.dispatch_event(tag, ty, &payload.to_string())
+        });
         // React Native holds events until its next event beat, and nothing
         // else may be about to tick it.
         self.on_render();
@@ -368,7 +442,9 @@ impl Host {
             .unwrap()
             .push((tag, id, payload.clone()));
         #[cfg(not(test))]
-        self.lock().dispatch_wheel(tag, id, &payload.to_string());
+        self.with_host((), |host| {
+            host.dispatch_wheel(tag, id, &payload.to_string())
+        });
         self.on_render();
     }
 
@@ -379,14 +455,14 @@ impl Host {
             .unwrap()
             .push(event_name.to_string());
         #[cfg(not(test))]
-        self.lock().emit_device_event(event_name)
+        self.with_host((), |host| host.emit_device_event(event_name))
     }
 
     pub fn emit_device_event_bool(&self, event_name: &str, value: bool) {
         #[cfg(test)]
         let _ = (self, event_name, value);
         #[cfg(not(test))]
-        self.lock().emit_device_event_bool(event_name, value)
+        self.with_host((), |host| host.emit_device_event_bool(event_name, value))
     }
 
     /// Device event with a JSON object payload. The string
@@ -402,7 +478,9 @@ impl Host {
                 .push((event_name.to_string(), value));
         }
         #[cfg(not(test))]
-        self.lock().emit_device_event_json(event_name, payload_json)
+        self.with_host((), |host| {
+            host.emit_device_event_json(event_name, payload_json)
+        })
     }
 
     pub fn dispatch_pointer_event(
@@ -418,8 +496,9 @@ impl Host {
         #[cfg(not(test))]
         {
             let target_chain = serde_json::to_string(target_chain).unwrap_or_default();
-            self.lock()
-                .dispatch_pointer_event(&target_chain, x, y, phase, timestamp);
+            self.with_host((), |host| {
+                host.dispatch_pointer_event(&target_chain, x, y, phase, timestamp)
+            });
         }
         self.on_render();
     }
@@ -428,6 +507,6 @@ impl Host {
         #[cfg(test)]
         let _ = (self, tag, x, y);
         #[cfg(not(test))]
-        self.lock().set_scroll_offset(tag, x, y)
+        self.with_host((), |host| host.set_scroll_offset(tag, x, y))
     }
 }
