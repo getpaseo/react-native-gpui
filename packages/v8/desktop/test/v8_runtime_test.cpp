@@ -2,9 +2,14 @@
 #include "V8Runtime.h"
 #include "V8RuntimeInternal.h"
 
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +32,119 @@ static int failures = 0;
 static jsi::Value eval(jsi::Runtime& rt, const char* code) {
   return rt.evaluateJavaScript(
       std::make_shared<jsi::StringBuffer>(code), "test.js");
+}
+
+static int runExitWhileRunningChild() {
+  // Match production V8 flags so concurrent marking and recompilation run
+  // alongside the main thread during std::exit().
+  ::unsetenv("RN_GPUI_V8_FLAGS");
+
+  // Intentionally leak the runtime across std::exit(0), mirroring macOS
+  // -[NSApplication terminate:] exiting while MessageQueue still runs V8.
+  auto* rt = rngpui::v8engine::makeV8Runtime().release();
+  jsi::Runtime& r = *rt;
+
+  // Register hooks after platform init so ForegroundTaskHookRegistry constructs
+  // after V8PlatformWrapper and would be destroyed before it at exit if stored
+  // as a function-local static with a non-trivial destructor.
+  rngpui::v8engine::setForegroundTaskHook(r, [] {});
+  rngpui::v8engine::enableIdleCompaction(r, [](std::function<void()>) {}, 5000);
+
+  std::atomic<int> iterations{0};
+  std::mutex readyMutex;
+  std::condition_variable readyCv;
+  bool ready = false;
+
+  std::thread worker([&] {
+    std::string payload = "{\"items\":[";
+    for (int i = 0; i < 64; i++) {
+      if (i > 0) {
+        payload += ",";
+      }
+      payload += "{\"id\":" + std::to_string(i) + ",\"text\":\"abcdefghij\"}";
+    }
+    payload += "]}";
+    eval(
+        r,
+        "function hot(n) {"
+        "  let acc = 0;"
+        "  for (let i = 0; i < n; i++) acc += (i * 3) ^ (i >> 1);"
+        "  return acc;"
+        "}"
+        "globalThis._keep = [];");
+    for (;;) {
+      eval(
+          r,
+          "for (let i = 0; i < 200; i++) {"
+          "  _keep.push({i, s: 'x'.repeat(128) + i});"
+          "}"
+          "if (_keep.length > 2000) _keep.length = 0;"
+          "hot(500);");
+      jsi::Value::createFromJsonUtf8(
+          r, reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+      r.drainMicrotasks(0);
+      if (iterations.fetch_add(1, std::memory_order_release) == 2) {
+        {
+          std::lock_guard<std::mutex> lock(readyMutex);
+          ready = true;
+        }
+        readyCv.notify_one();
+      }
+    }
+  });
+  worker.detach();
+
+  {
+    std::unique_lock<std::mutex> lock(readyMutex);
+    readyCv.wait(lock, [&] { return ready; });
+  }
+  std::exit(0);
+}
+
+static void testExitWhileRunning(char* selfPath) {
+  constexpr int kIterations = 10;
+  int crashed = 0;
+  for (int i = 0; i < kIterations; i++) {
+    const pid_t pid = ::fork();
+    EXPECT(pid >= 0);
+    if (pid < 0) {
+      return;
+    }
+    if (pid == 0) {
+      char flag[] = "--exit-while-running";
+      char* args[] = {selfPath, flag, nullptr};
+      ::execv(selfPath, args);
+      std::_Exit(127);
+    }
+    int status = 0;
+    pid_t waited = -1;
+    do {
+      waited = ::waitpid(pid, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    EXPECT(waited == pid);
+    if (WIFSIGNALED(status)) {
+      std::fprintf(
+          stderr,
+          "[v8-test] exit-while-running iter %d killed by signal %d (%s)\n",
+          i,
+          WTERMSIG(status),
+          ::strsignal(WTERMSIG(status)));
+      crashed++;
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      std::fprintf(
+          stderr,
+          "[v8-test] exit-while-running iter %d exited with status %d\n",
+          i,
+          WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+      crashed++;
+    }
+  }
+  std::fprintf(
+      stderr,
+      "[v8-test] exit-while-running: %d/%d clean exits\n",
+      kIterations - crashed,
+      kIterations);
+  EXPECT(crashed == 0);
 }
 
 struct Counter : jsi::HostObject {
@@ -66,7 +184,10 @@ struct CachingModule : jsi::HostObject {
   }
 };
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--exit-while-running") == 0) {
+    return runExitWhileRunningChild();
+  }
   auto rt = rngpui::v8engine::makeV8Runtime();
   jsi::Runtime& r = *rt;
   EXPECT(eval(r, "1 + 2").getNumber() == 3);
@@ -347,6 +468,7 @@ int main() {
         afterActiveDispatched);
     EXPECT(afterActiveDispatched > beforeActiveDispatched);
   }
+  testExitWhileRunning(argv[0]);
   std::printf("%s: %s\n", r.description().c_str(), failures ? "FAILED" : "ok");
   return failures ? 1 : 0;
 }

@@ -112,8 +112,10 @@ struct ForegroundTaskHookRegistry {
 };
 
 ForegroundTaskHookRegistry& foregroundHookRegistry() {
-  static ForegroundTaskHookRegistry registry;
-  return registry;
+  // Intentionally leaked: V8 worker and MessageQueue threads can still post
+  // foreground tasks while exit() runs static destructors.
+  static auto* registry = new ForegroundTaskHookRegistry();
+  return *registry;
 }
 
 class WrappedTaskRunner final : public v8::TaskRunner {
@@ -293,15 +295,18 @@ class V8PlatformWrapper final : public v8::Platform {
 };
 
 v8::Platform* innerPlatform() {
-  static std::unique_ptr<V8PlatformWrapper> wrapper;
+  // Intentionally leaked: v8::V8::InitializePlatform() keeps this pointer for
+  // the life of the process without calling Dispose()/DisposePlatform(), and
+  // MessageQueue/worker threads may still run V8 while exit() runs static
+  // destructors.
+  static V8PlatformWrapper* wrapper = nullptr;
   static std::once_flag once;
   std::call_once(once, [] {
     if (const char* flags = std::getenv("RN_GPUI_V8_FLAGS")) {
       v8::V8::SetFlagsFromString(flags);
     }
-    wrapper =
-        std::make_unique<V8PlatformWrapper>(v8::platform::NewDefaultPlatform());
-    v8::V8::InitializePlatform(wrapper.get());
+    wrapper = new V8PlatformWrapper(v8::platform::NewDefaultPlatform());
+    v8::V8::InitializePlatform(wrapper);
     v8::V8::Initialize();
   });
   return wrapper->inner();
