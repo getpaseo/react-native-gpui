@@ -1,0 +1,753 @@
+#include <react/http/platform/cxx/WebSocketClient.h>
+
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/read.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/websocket.hpp>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+extern "C" uint64_t rn_gpui_websocket_messages_in_flight() noexcept;
+
+namespace {
+
+using boost::asio::ip::tcp;
+namespace beast = boost::beast;
+namespace websocket = beast::websocket;
+using Clock = std::chrono::steady_clock;
+
+int failures = 0;
+bool hungDetected = false;
+
+void check(bool condition, const std::string& what) {
+  if (!condition) {
+    ++failures;
+    std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+  }
+}
+
+struct LoopbackServer {
+  boost::asio::io_context io;
+  tcp::acceptor acceptor{
+      io,
+      tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0)};
+
+  uint16_t port() const {
+    return acceptor.local_endpoint().port();
+  }
+
+  std::string url(const std::string& path = "/") const {
+    return "ws://127.0.0.1:" + std::to_string(port()) + path;
+  }
+};
+
+// Runs `fn` on a helper thread and returns its duration, or -1ms if it hangs
+// past `limit`. On hang, the helper thread is detached so the test can fail
+// promptly instead of deadlocking CI.
+int64_t runBoundedMs(
+    std::function<void()> fn,
+    std::chrono::milliseconds limit) {
+  struct State {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done{false};
+    int64_t elapsedMs{-1};
+  };
+  auto state = std::make_shared<State>();
+  std::thread([state, fn = std::move(fn)]() {
+    const auto start = Clock::now();
+    fn();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             Clock::now() - start)
+                             .count();
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->elapsedMs = elapsed;
+      state->done = true;
+    }
+    state->cv.notify_all();
+  }).detach();
+
+  std::unique_lock<std::mutex> lock(state->mutex);
+  if (!state->cv.wait_for(lock, limit, [&] { return state->done; })) {
+    hungDetected = true;
+    return -1;
+  }
+  return state->elapsedMs;
+}
+
+// Reproduces the live Paseo GPUI hang: peer completes TCP + WS upgrade, sends
+// a frame, then blackholes everything (never answers Close, never closes TCP).
+void checkBlackholePeerCloseIsNonBlocking() {
+  LoopbackServer server;
+  std::atomic<bool> releasePeer{false};
+  std::mutex peerMutex;
+  std::condition_variable peerCv;
+
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(server.io);
+      server.acceptor.accept(sock);
+      websocket::stream<tcp::socket> ws(std::move(sock));
+      ws.accept();
+      ws.write(boost::asio::buffer(std::string("ready")));
+      // Hold the socket open silently until test cleanup.
+      std::unique_lock<std::mutex> lock(peerMutex);
+      peerCv.wait_for(
+          lock, std::chrono::seconds(10), [&] { return releasePeer.load(); });
+    } catch (...) {
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool gotReady = false;
+  bool gotClosed = false;
+  uint16_t closedCode = 0;
+
+  facebook::react::WebSocketClient::Timeouts fastTimeouts;
+  fastTimeouts.connect = std::chrono::milliseconds(2000);
+  fastTimeouts.close = std::chrono::milliseconds(250);
+  auto client =
+      std::make_unique<facebook::react::WebSocketClient>(fastTimeouts);
+  client->setOnMessageFrameCallback([&](const std::string& msg, bool) {
+    if (msg == "ready") {
+      std::lock_guard<std::mutex> lock(mutex);
+      gotReady = true;
+      cv.notify_all();
+    }
+  });
+  client->setOnClosedFrameCallback([&](uint16_t code, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    closedCode = code;
+    gotClosed = true;
+    cv.notify_all();
+  });
+
+  client->connect(server.url("/blackhole"), [&](bool, const std::string&) {});
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ready =
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return gotReady; });
+    check(ready, "blackhole: received initial ready message");
+  }
+
+  const int64_t closeMs = runBoundedMs(
+      [&] { client->close(1000, "liveness timeout"); },
+      std::chrono::milliseconds(1000));
+  check(
+      closeMs >= 0 && closeMs < 50,
+      "blackhole: close() returns immediately (<50ms), actual=" +
+          std::to_string(closeMs) + "ms");
+
+  if (closeMs >= 0) {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool closed =
+        cv.wait_for(lock, std::chrono::seconds(2), [&] { return gotClosed; });
+    check(closed, "blackhole: onClosed fires after close timeout");
+    check(
+        closedCode == 1006,
+        "blackhole: onClosed reports 1006, actual=" +
+            std::to_string(closedCode));
+    check(
+        rn_gpui_websocket_messages_in_flight() == 0,
+        "blackhole: webSocketMessagesInFlight returns to 0");
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(peerMutex);
+    releasePeer = true;
+  }
+  peerCv.notify_all();
+  client.reset();
+  serverThread.join();
+}
+
+// Early close() while peer accepted TCP but never sends HTTP 101 upgrade.
+void checkEarlyCloseDuringHungHandshake() {
+  LoopbackServer server;
+  std::atomic<bool> accepted{false};
+  std::atomic<bool> releasePeer{false};
+  std::mutex peerMutex;
+  std::condition_variable peerCv;
+
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(server.io);
+      server.acceptor.accept(sock);
+      {
+        std::lock_guard<std::mutex> lock(peerMutex);
+        accepted = true;
+      }
+      peerCv.notify_all();
+      std::unique_lock<std::mutex> lock(peerMutex);
+      peerCv.wait_for(
+          lock, std::chrono::seconds(10), [&] { return releasePeer.load(); });
+    } catch (...) {
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool gotClosed = false;
+  uint16_t closedCode = 0;
+
+  facebook::react::WebSocketClient::Timeouts fastTimeouts;
+  fastTimeouts.connect = std::chrono::milliseconds(2000);
+  fastTimeouts.close = std::chrono::milliseconds(250);
+  auto client =
+      std::make_unique<facebook::react::WebSocketClient>(fastTimeouts);
+  client->setOnClosedFrameCallback([&](uint16_t code, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    closedCode = code;
+    gotClosed = true;
+    cv.notify_all();
+  });
+  client->connect(
+      server.url("/hang-upgrade"), [&](bool, const std::string&) {});
+
+  {
+    std::unique_lock<std::mutex> lock(peerMutex);
+    const bool ok = peerCv.wait_for(
+        lock, std::chrono::seconds(5), [&] { return accepted.load(); });
+    check(ok, "hung-handshake: server accepted TCP");
+  }
+
+  const int64_t closeMs = runBoundedMs(
+      [&] { client->close(1000, "abort connect"); },
+      std::chrono::milliseconds(1000));
+  check(
+      closeMs >= 0 && closeMs < 50,
+      "hung-handshake: close() returns immediately (<50ms), actual=" +
+          std::to_string(closeMs) + "ms");
+
+  if (closeMs >= 0) {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool closed =
+        cv.wait_for(lock, std::chrono::seconds(2), [&] { return gotClosed; });
+    check(closed, "hung-handshake: onClosed fires promptly");
+    check(
+        closedCode == 1006,
+        "hung-handshake: onClosed reports 1006, actual=" +
+            std::to_string(closedCode));
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(peerMutex);
+    releasePeer = true;
+  }
+  peerCv.notify_all();
+  client.reset();
+  serverThread.join();
+}
+
+// ~WebSocketClient() against a blackhole peer must return immediately (<50ms),
+// drop the TCP socket immediately (peer sees EOF), and fire zero callbacks
+// after destruction.
+void checkDestructorAgainstBlackholePeer() {
+  LoopbackServer server;
+  std::atomic<bool> peerSawEof{false};
+  std::mutex peerMutex;
+  std::condition_variable peerCv;
+
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(server.io);
+      server.acceptor.accept(sock);
+      websocket::stream<tcp::socket> ws(std::move(sock));
+      ws.accept();
+      ws.write(boost::asio::buffer(std::string("ready")));
+      // Wait for client's underlying TCP close/EOF.
+      beast::flat_buffer buf;
+      boost::system::error_code ec;
+      ws.read(buf, ec);
+      {
+        std::lock_guard<std::mutex> lock(peerMutex);
+        peerSawEof = static_cast<bool>(ec);
+      }
+      peerCv.notify_all();
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(peerMutex);
+      peerSawEof = true;
+      peerCv.notify_all();
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool gotReady = false;
+  std::atomic<bool> destroyed{false};
+  std::atomic<int> callbacksAfterDestroy{0};
+
+  // Use default 3s close timeout so peer EOF <500ms proves ~WebSocketClient()
+  // aborts immediately rather than waiting on a graceful close handshake.
+  auto client = std::make_unique<facebook::react::WebSocketClient>();
+  client->setOnMessageFrameCallback([&](const std::string& msg, bool) {
+    if (destroyed.load()) {
+      callbacksAfterDestroy.fetch_add(1);
+      return;
+    }
+    if (msg == "ready") {
+      std::lock_guard<std::mutex> lock(mutex);
+      gotReady = true;
+      cv.notify_all();
+    }
+  });
+  client->setOnClosedFrameCallback([&](uint16_t, const std::string&) {
+    if (destroyed.load()) {
+      callbacksAfterDestroy.fetch_add(1);
+    }
+  });
+  client->connect(server.url("/dtor"), [&](bool, const std::string&) {
+    if (destroyed.load()) {
+      callbacksAfterDestroy.fetch_add(1);
+    }
+  });
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ready =
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return gotReady; });
+    check(ready, "dtor: received initial ready message");
+  }
+
+  const int64_t dtorMs = runBoundedMs(
+      [&] {
+        client.reset();
+        destroyed.store(true);
+      },
+      std::chrono::milliseconds(1000));
+  check(
+      dtorMs >= 0 && dtorMs < 50,
+      "dtor: ~WebSocketClient() returns immediately (<50ms), actual=" +
+          std::to_string(dtorMs) + "ms");
+
+  if (dtorMs >= 0) {
+    std::unique_lock<std::mutex> lock(peerMutex);
+    const bool eof = peerCv.wait_for(lock, std::chrono::milliseconds(500), [&] {
+      return peerSawEof.load();
+    });
+    check(eof, "dtor: peer observes immediate socket EOF (<500ms, not 3s)");
+    check(
+        callbacksAfterDestroy.load() == 0,
+        "dtor: zero callbacks fired after destruction");
+  }
+
+  if (dtorMs >= 0) {
+    serverThread.join();
+  } else {
+    serverThread.detach();
+  }
+}
+
+// Re-entrant close() and destroy from inside onMessage must not deadlock or
+// call std::terminate().
+void checkReentrantCloseAndDestroyFromCallback() {
+  LoopbackServer server;
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(server.io);
+      server.acceptor.accept(sock);
+      websocket::stream<tcp::socket> ws(std::move(sock));
+      ws.accept();
+      ws.write(boost::asio::buffer(std::string("trigger")));
+      beast::flat_buffer buf;
+      boost::system::error_code ec;
+      ws.read(buf, ec);
+    } catch (...) {
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool callbackDone = false;
+
+  facebook::react::WebSocketClient::Timeouts fastTimeouts;
+  fastTimeouts.connect = std::chrono::milliseconds(2000);
+  fastTimeouts.close = std::chrono::milliseconds(250);
+  auto client =
+      std::make_unique<facebook::react::WebSocketClient>(fastTimeouts);
+  client->setOnMessageFrameCallback([&](const std::string& msg, bool) {
+    if (msg == "trigger") {
+      client->close(1000, "reentrant");
+      client.reset();
+      std::lock_guard<std::mutex> lock(mutex);
+      callbackDone = true;
+      cv.notify_all();
+    }
+  });
+  client->connect(server.url("/reentrant"), [&](bool, const std::string&) {});
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool done = cv.wait_for(
+        lock, std::chrono::seconds(3), [&] { return callbackDone; });
+    check(done, "reentrant: close() + destroy inside onMessage completed");
+    if (!done) {
+      hungDetected = true;
+    }
+  }
+
+  if (callbackDone) {
+    serverThread.join();
+  } else {
+    serverThread.detach();
+  }
+}
+
+// Concurrent send() + rapid double ping() + close() must not assert or leak
+// webSocketMessagesInFlight.
+void checkConcurrentSendDoublePingAndClose() {
+  LoopbackServer server;
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(server.io);
+      server.acceptor.accept(sock);
+      websocket::stream<tcp::socket> ws(std::move(sock));
+      ws.accept();
+      beast::flat_buffer buf;
+      boost::system::error_code ec;
+      while (ws.read(buf, ec)) {
+        ws.text(ws.got_text());
+        ws.write(buf.data(), ec);
+        buf.consume(buf.size());
+        if (ec) {
+          break;
+        }
+      }
+    } catch (...) {
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool opened = false;
+  bool closed = false;
+
+  facebook::react::WebSocketClient::Timeouts fastTimeouts;
+  fastTimeouts.connect = std::chrono::milliseconds(2000);
+  fastTimeouts.close = std::chrono::milliseconds(250);
+  auto client =
+      std::make_unique<facebook::react::WebSocketClient>(fastTimeouts);
+  client->setOnClosedFrameCallback([&](uint16_t, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    closed = true;
+    cv.notify_all();
+  });
+  client->connect(server.url("/stress"), [&](bool ok, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    opened = ok;
+    cv.notify_all();
+  });
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ok =
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return opened; });
+    check(ok, "stress: connected");
+  }
+
+  for (int i = 0; i < 32; ++i) {
+    client->send("msg-" + std::to_string(i));
+    client->ping();
+    client->ping();
+  }
+  const int64_t closeMs = runBoundedMs(
+      [&] { client->close(1000, "done"); }, std::chrono::milliseconds(1000));
+  check(
+      closeMs >= 0 && closeMs < 50,
+      "stress: close() returns immediately (<50ms), actual=" +
+          std::to_string(closeMs) + "ms");
+
+  if (closeMs >= 0) {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool done =
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return closed; });
+    check(done, "stress: closed cleanly");
+    check(
+        rn_gpui_websocket_messages_in_flight() == 0,
+        "stress: webSocketMessagesInFlight == 0 after close");
+  }
+
+  client.reset();
+  if (closeMs >= 0) {
+    serverThread.join();
+  } else {
+    serverThread.detach();
+  }
+}
+
+// Connect timeout on a blackhole handshake (server accepts TCP, never sends
+// HTTP 101) must fire onConnect(false, ...) when the connect deadline expires.
+void checkConnectTimeoutOnBlackholeHandshake() {
+  LoopbackServer server;
+  std::atomic<bool> releasePeer{false};
+  std::mutex peerMutex;
+  std::condition_variable peerCv;
+
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(server.io);
+      server.acceptor.accept(sock);
+      std::unique_lock<std::mutex> lock(peerMutex);
+      peerCv.wait_for(
+          lock, std::chrono::seconds(10), [&] { return releasePeer.load(); });
+    } catch (...) {
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool callbackFired = false;
+  bool connected = true;
+  std::string message;
+
+  facebook::react::WebSocketClient::Timeouts fastTimeouts;
+  fastTimeouts.connect = std::chrono::milliseconds(250);
+  fastTimeouts.close = std::chrono::milliseconds(250);
+  auto client =
+      std::make_unique<facebook::react::WebSocketClient>(fastTimeouts);
+  const auto start = Clock::now();
+  client->connect(server.url("/timeout"), [&](bool ok, const std::string& err) {
+    std::lock_guard<std::mutex> lock(mutex);
+    connected = ok;
+    message = err;
+    callbackFired = true;
+    cv.notify_all();
+  });
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ok = cv.wait_for(
+        lock, std::chrono::seconds(2), [&] { return callbackFired; });
+    const auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            Clock::now() - start)
+            .count();
+    check(
+        ok && !connected,
+        "connect-timeout: onConnect(false) fired promptly (elapsed=" +
+            std::to_string(elapsedMs) + "ms, msg=" + message + ")");
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(peerMutex);
+    releasePeer = true;
+  }
+  peerCv.notify_all();
+  client.reset();
+  serverThread.join();
+}
+
+// Re-entrant close() / destroy inside onConnect (both success and invalid-URL
+// failure) must not deadlock or crash.
+void checkReentrantDestroyInsideOnConnect() {
+  // Invalid URL synchronous error delivery + destroy inside callback.
+  {
+    bool fired = false;
+    auto client = std::make_unique<facebook::react::WebSocketClient>();
+    client->connect("ftp://invalid.example", [&](bool ok, const std::string&) {
+      fired = !ok;
+      client->close(1000, "reentrant-fail");
+      client.reset();
+    });
+    check(fired, "reentrant-onconnect: invalid URL callback destroyed client");
+  }
+
+  // CRLF injection in handshake subprotocols must be rejected before connect.
+  {
+    bool rejected = false;
+    std::string errorMsg;
+    auto client = std::make_unique<facebook::react::WebSocketClient>();
+    client->setHandshake({}, {"chat.v1", "bad\r\nX-Injected: 1"});
+    client->connect(
+        "ws://127.0.0.1:1/never", [&](bool ok, const std::string& msg) {
+          rejected = !ok;
+          errorMsg = msg;
+        });
+    check(
+        rejected,
+        "handshake: CRLF in protocol rejected (msg=" + errorMsg + ")");
+  }
+
+  // Successful connect + destroy inside onConnect callback.
+  LoopbackServer server;
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(server.io);
+      server.acceptor.accept(sock);
+      websocket::stream<tcp::socket> ws(std::move(sock));
+      ws.accept();
+      beast::flat_buffer buf;
+      boost::system::error_code ec;
+      ws.read(buf, ec);
+    } catch (...) {
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool done = false;
+  auto client = std::make_unique<facebook::react::WebSocketClient>();
+  client->connect(
+      server.url("/reentrant-open"), [&](bool ok, const std::string&) {
+        if (ok) {
+          client->close(1000, "reentrant-open");
+          client.reset();
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        done = ok;
+        cv.notify_all();
+      });
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ok =
+        cv.wait_for(lock, std::chrono::seconds(3), [&] { return done; });
+    check(ok, "reentrant-onconnect: destroy inside onConnect(true) succeeded");
+  }
+  serverThread.join();
+}
+
+// Handshake headers + subprotocol negotiation + UTF-8-safe 123-byte close
+// reason truncation.
+void checkHandshakeHeadersProtocolAndUtf8CloseReason() {
+  LoopbackServer server;
+  std::string receivedAuth;
+  std::string receivedProtocol;
+  std::string receivedCloseReason;
+
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(server.io);
+      server.acceptor.accept(sock);
+      websocket::stream<tcp::socket> ws(std::move(sock));
+      boost::beast::http::request<boost::beast::http::string_body> req;
+      beast::flat_buffer reqBuf;
+      boost::beast::http::read(ws.next_layer(), reqBuf, req);
+      receivedAuth = std::string(req["Authorization"]);
+      receivedProtocol = std::string(req["Sec-WebSocket-Protocol"]);
+      ws.set_option(
+          websocket::stream_base::decorator([](websocket::response_type& res) {
+            res.set(
+                boost::beast::http::field::sec_websocket_protocol, "chat.v2");
+          }));
+      ws.accept(req);
+      beast::flat_buffer buf;
+      boost::system::error_code ec;
+      ws.read(buf, ec);
+      receivedCloseReason =
+          std::string(ws.reason().reason.data(), ws.reason().reason.size());
+    } catch (...) {
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool opened = false;
+  bool closed = false;
+  std::string negotiatedProtocol;
+
+  auto client = std::make_unique<facebook::react::WebSocketClient>();
+  client->setHandshake(
+      {{"Authorization", "Bearer tok-123"}}, {"chat.v1", "chat.v2"});
+  client->setOnClosedFrameCallback([&](uint16_t, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    closed = true;
+    cv.notify_all();
+  });
+  client->connect(server.url("/proto"), [&](bool ok, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    opened = ok;
+    negotiatedProtocol = client->protocol();
+    cv.notify_all();
+  });
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    check(
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return opened; }),
+        "handshake: connected with headers/protocols");
+  }
+
+  // 122 ASCII bytes + a 3-byte UTF-8 euro sign ("€", 0xE2 0x82 0xAC) = 125
+  // bytes. Safe truncation must cut before the 3-byte char -> 122 bytes, not
+  // 123.
+  const std::string longReason = std::string(122, 'a') + "\xE2\x82\xAC";
+  client->close(1000, longReason);
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    check(
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return closed; }),
+        "handshake: closed cleanly after UTF-8 truncation");
+  }
+  client.reset();
+  serverThread.join();
+
+  check(
+      receivedAuth == "Bearer tok-123",
+      "handshake: server received Authorization header");
+  check(
+      receivedProtocol == "chat.v1, chat.v2",
+      "handshake: server received Sec-WebSocket-Protocol list");
+  check(
+      negotiatedProtocol == "chat.v2",
+      "handshake: client->protocol() returned negotiated subprotocol");
+  check(
+      receivedCloseReason.size() == 122 &&
+          receivedCloseReason == std::string(122, 'a'),
+      "handshake: close reason truncated safely on UTF-8 boundary (len=" +
+          std::to_string(receivedCloseReason.size()) + ")");
+}
+
+} // namespace
+
+int main() {
+  checkBlackholePeerCloseIsNonBlocking();
+  if (!hungDetected) {
+    checkEarlyCloseDuringHungHandshake();
+  }
+  if (!hungDetected) {
+    checkDestructorAgainstBlackholePeer();
+  }
+  if (!hungDetected) {
+    checkReentrantCloseAndDestroyFromCallback();
+  }
+  if (!hungDetected) {
+    checkConcurrentSendDoublePingAndClose();
+  }
+  if (!hungDetected) {
+    checkConnectTimeoutOnBlackholeHandshake();
+  }
+  if (!hungDetected) {
+    checkReentrantDestroyInsideOnConnect();
+  }
+  if (!hungDetected) {
+    checkHandshakeHeadersProtocolAndUtf8CloseReason();
+  }
+
+  if (failures != 0) {
+    std::fprintf(
+        stderr, "websocket_client_test: %d check(s) failed\n", failures);
+    if (hungDetected) {
+      std::_Exit(1);
+    }
+    return 1;
+  }
+  std::printf("websocket_client_test: all checks passed\n");
+  return 0;
+}

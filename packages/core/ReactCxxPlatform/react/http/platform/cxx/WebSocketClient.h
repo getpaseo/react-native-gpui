@@ -8,15 +8,23 @@
 #pragma once
 
 #include <react/http/IWebSocketClient.h>
+#include <chrono>
 #include <memory>
 #include <string>
-#include <thread>
+#include <utility>
+#include <vector>
 
 namespace facebook::react {
 
 class WebSocketClient : public IWebSocketClient {
  public:
+  struct Timeouts {
+    std::chrono::milliseconds connect{std::chrono::seconds{30}};
+    std::chrono::milliseconds close{std::chrono::seconds{3}};
+  };
+
   WebSocketClient() noexcept;
+  explicit WebSocketClient(Timeouts timeouts) noexcept;
   ~WebSocketClient() override;
   WebSocketClient(WebSocketClient &other) = delete;
   WebSocketClient &operator=(WebSocketClient &other) = delete;
@@ -28,6 +36,11 @@ class WebSocketClient : public IWebSocketClient {
   void setOnMessageCallback(OnMessageCallback &&callback) noexcept override;
   void setOnMessageFrameCallback(OnMessageFrameCallback &&callback) noexcept override;
   void setOnClosedFrameCallback(OnClosedFrameCallback &&callback) noexcept override;
+
+  void setHandshake(
+      std::vector<std::pair<std::string, std::string>> headers,
+      std::vector<std::string> protocols) override;
+  std::string protocol() const override;
 
   void connect(const std::string &url, OnConnectCallback &&onConnectCallback = nullptr) override;
 
@@ -42,9 +55,9 @@ class WebSocketClient : public IWebSocketClient {
  private:
   struct Impl;
 
-  // Instance data and IO thread
+  // Shared with the detached I/O thread, which can outlive the client while a
+  // connection closes or aborts.
   const std::shared_ptr<Impl> impl_;
-  std::unique_ptr<std::thread> thread_;
 };
 
 } // namespace facebook::react

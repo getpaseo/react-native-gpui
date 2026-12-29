@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace facebook::react {
 
@@ -23,6 +24,12 @@ class IWebSocketClient {
   using OnMessageFrameCallback = std::function<void(const std::string &, bool)>;
   using OnClosedFrameCallback = std::function<void(uint16_t, const std::string &)>;
 
+  /**
+   * Destroying the client detaches all callbacks, waits for any in-flight
+   * callback to finish, and aborts the connection immediately without blocking
+   * on the peer. Owners must destroy the client (or declare it last) before
+   * tearing down state referenced by callbacks.
+   */
   virtual ~IWebSocketClient() = default;
 
   virtual void setOnClosedCallback(OnClosedCallback &&callback) noexcept = 0;
@@ -41,8 +48,23 @@ class IWebSocketClient {
     });
   }
 
+  /** The headers and subprotocols of the handshake; call before connect(). */
+  virtual void setHandshake(
+      std::vector<std::pair<std::string, std::string>> /*headers*/,
+      std::vector<std::string> /*protocols*/) {}
+
+  /** The subprotocol the server chose, once connected. */
+  virtual std::string protocol() const {
+    return {};
+  }
+
   virtual void connect(const std::string &url, OnConnectCallback && = nullptr) = 0;
 
+  /**
+   * Initiates an asynchronous close and returns without blocking the caller.
+   * Registered callbacks may continue to fire until the close completes or the
+   * client is destroyed.
+   */
   virtual void close(const std::string &reason) = 0;
 
   virtual void close(uint16_t code, const std::string &reason) {

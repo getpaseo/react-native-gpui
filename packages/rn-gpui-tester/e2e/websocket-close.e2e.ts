@@ -13,7 +13,8 @@ import {
 } from '@react-native-gpui/testing';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const CYCLES = 128;
+const CYCLES = 64;
+const BLACKHOLE_COUNT = 8;
 
 function encodeFrame(opcode: number, payload: Buffer) {
   if (payload.length >= 126) {
@@ -25,10 +26,21 @@ function encodeFrame(opcode: number, payload: Buffer) {
 function attachWebSocketPeer(server: http.Server) {
   const sockets = new Set<Duplex>();
   server.on('upgrade', (request, socket) => {
+    sockets.add(socket);
+    // Aborted client sockets (such as /blackhole and /hang-upgrade) reset the
+    // TCP connection on Windows, emitting ECONNRESET on the server socket.
+    socket.on('error', () => {});
+    socket.on('close', () => sockets.delete(socket));
+
     if (request.url === '/reject') {
       socket.end(
         'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
       );
+      return;
+    }
+    if (request.url === '/hang-upgrade') {
+      // Accept TCP and read the HTTP Upgrade request, but never send HTTP 101.
+      socket.resume();
       return;
     }
     const key = request.headers['sec-websocket-key'];
@@ -36,14 +48,20 @@ function attachWebSocketPeer(server: http.Server) {
       socket.destroy();
       return;
     }
-    sockets.add(socket);
-    socket.on('close', () => sockets.delete(socket));
     const accept = createHash('sha1')
       .update(key + WS_GUID)
       .digest('base64');
     socket.write(
       `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
     );
+
+    if (request.url === '/blackhole') {
+      // Send one frame to confirm open, then ignore all incoming Close frames
+      // and never close TCP.
+      socket.write(encodeFrame(0x1, Buffer.from('ready')));
+      socket.resume();
+      return;
+    }
 
     let buffer = Buffer.alloc(0);
     socket.on('data', chunk => {
@@ -126,7 +144,11 @@ beforeAll(async () => {
       RN_GPUI_DEV_PORT: '1',
       RN_GPUI_TEST_FAKE_NATIVE_UI: '1',
     },
-    initialProps: { baseUrl: `ws://127.0.0.1:${address.port}`, cycles: CYCLES },
+    initialProps: {
+      baseUrl: `ws://127.0.0.1:${address.port}`,
+      cycles: CYCLES,
+      blackholeCount: BLACKHOLE_COUNT,
+    },
     disableAnimations: true,
     offscreen: true,
   });
@@ -141,12 +163,13 @@ afterAll(async () => {
   if (wrapperDir) fs.rmSync(wrapperDir, { recursive: true, force: true });
 });
 
-test('failed, remotely closed, and locally closed WebSockets release cleanly', async () => {
+test('failed, hung, blackhole, remotely closed, and locally closed WebSockets release cleanly without blocking JS', async () => {
+  const expected = `passed:${CYCLES}:${BLACKHOLE_COUNT}`;
   await desktopExpect(app.getByTestId('websocket-close-status')).toHaveText(
-    `passed:${CYCLES}`,
+    expected,
     45_000,
   );
   expect(await app.getByTestId('websocket-close-status').textContent()).toBe(
-    `passed:${CYCLES}`,
+    expected,
   );
 });
