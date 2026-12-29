@@ -770,6 +770,62 @@ fn finish_node_render(
     let is_scroll = scroll.is_some();
     let is_enabled_scroll = scroll.as_ref().is_some_and(|s| s.enabled);
     let is_text_input = component == "TextInput";
+
+    // Build custom host / renderer content before key context and focus setup so
+    // an interactive component that constructs its embedded GPUI view lazily on
+    // frame 1 (when `&mut Window` is first available) supplies its external
+    // `FocusHandle` and `takes_text` state immediately on frame 1.
+    let mut host_elements = None;
+    let mut renderer_content = None;
+    if !is_scroll && has_host_component {
+        // Temporarily `.take()` the `Box<dyn HostObject>` out of `RNNode` so
+        // `NodeTree` borrow is dropped before calling external host hooks.
+        let (taken, chrome_cx, overlay_cx, reports) = {
+            let mut tree_mut = tree.borrow_mut();
+            let Some(node) = tree_mut.nodes.get_mut(&tag) else {
+                return div().size_0().into_any_element();
+            };
+            (
+                node.host_component.take(),
+                node.host_context(),
+                node.host_context(),
+                node.host_reports(),
+            )
+        };
+        let (chrome, overlay, returned) = match taken {
+            Some(mut component) => {
+                let chrome = {
+                    let (chrome_cx, _scope) = chrome_cx.enter(cx);
+                    component.render(window, chrome_cx)
+                };
+                let overlay = if host_container {
+                    let (overlay_cx, _scope) = overlay_cx.enter(cx);
+                    component.render_overlay(window, overlay_cx)
+                } else {
+                    None
+                };
+                (Some(chrome), overlay, Some(component))
+            }
+            None => (None, None, None),
+        };
+        if let Some(component) = returned {
+            if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
+                node.host_component = Some(component);
+            }
+        }
+        schedule_frame_host_report_flush(&reports, window, cx);
+        host_elements = Some((chrome, overlay));
+    } else if !is_scroll {
+        let renderer_and_node = crate::extensions::component_renderer(&component).and_then(|r| {
+            let node = tree.borrow().renderer_node(tag, &*r)?;
+            Some((r, node))
+        });
+        let content = renderer_and_node
+            .as_ref()
+            .and_then(|(renderer, cnode)| renderer.content(cnode, window, cx));
+        renderer_content = Some((renderer_and_node, content));
+    }
+
     let mut element = div();
 
     // Key context (ShortcutScope / renderer / text input marker).
@@ -885,43 +941,55 @@ fn finish_node_render(
     // Focus tracking and keyboard event listeners.
     let mut focus_child = None;
     if needs_focus_setup {
-        let had_focus_handle = tree
+        let previous_focus_handle = tree
             .borrow()
             .nodes
             .get(&tag)
-            .is_some_and(|node| node.focus_handle.is_some());
+            .and_then(|node| node.focus_handle.clone());
         let handle = ensure_focus_handle(tree, focus_registry, tag, window, cx);
-        if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
-            let tab_allowed = !hidden_by_active_modal
-                && !node.inherited.hidden_by_modal_sibling
-                && !node.inherited.hidden_by_hiding_ancestor
-                && !node.inherited.hidden_by_hidden_ancestor
-                && !node.inherited.hidden_by_accessible_ancestor;
-            node.set_accessibility_tab_stop_allowed(tab_allowed);
-            if pending_focus != Some(true) {
-                node.pending_text_input_focus = None;
+        let is_new_focus_handle = previous_focus_handle.as_ref() != handle.as_ref();
+        let uses_external_focus = {
+            let mut tree_mut = tree.borrow_mut();
+            if let Some(node) = tree_mut.nodes.get_mut(&tag) {
+                let tab_allowed = !hidden_by_active_modal
+                    && !node.inherited.hidden_by_modal_sibling
+                    && !node.inherited.hidden_by_hiding_ancestor
+                    && !node.inherited.hidden_by_hidden_ancestor
+                    && !node.inherited.hidden_by_accessible_ancestor;
+                node.set_accessibility_tab_stop_allowed(tab_allowed);
+                if pending_focus != Some(true) {
+                    node.pending_text_input_focus = None;
+                }
+                node.focus_handle_is_external
+            } else {
+                false
             }
-        }
+        };
         if let Some(handle) = handle {
             // An input handler's node must track focus itself: GPUI gives a
             // typed character's key listeners to the focused element alone.
-            if accessibility_active || is_scroll || is_text_input || interactive.is_some() {
-                element = element.track_focus(&handle);
-                if let Some(component) = interactive {
-                    element = element.child(crate::extensions::interactive::input_surface(
-                        component,
-                        handle.clone(),
-                    ));
+            // When an interactive component supplies an external `FocusHandle`,
+            // its embedded GPUI view owns `track_focus` and `handle_input`.
+            if !uses_external_focus {
+                if accessibility_active || is_scroll || is_text_input || interactive.is_some() {
+                    element = element.track_focus(&handle);
+                    if let Some(component) = interactive {
+                        element = element.child(crate::extensions::interactive::input_surface(
+                            component,
+                            handle.clone(),
+                        ));
+                    }
+                } else {
+                    focus_child = Some(div().absolute().size_0().track_focus(&handle));
                 }
-            } else {
-                focus_child = Some(div().absolute().size_0().track_focus(&handle));
             }
             if let Some(focus) = pending_focus {
                 if focus {
-                    // Defer focus on a newly created handle until after flush_effects
-                    // activates its on_focus listener; otherwise DrawPhase::Focus runs
-                    // while the listener is still pending and never fires topFocus.
-                    if !had_focus_handle {
+                    // Defer focus on a newly created or adopted handle until after
+                    // flush_effects activates its on_focus listener; otherwise
+                    // DrawPhase::Focus runs while the listener is still pending and
+                    // never fires topFocus.
+                    if is_new_focus_handle {
                         let tree_focus = tree.clone();
                         let expected_handle = handle.clone();
                         window.defer(cx, move |window, cx| {
@@ -1540,55 +1608,12 @@ fn finish_node_render(
                     .child(content),
             );
         }
-    } else if has_host_component {
-        // Temporarily `.take()` the `Box<dyn HostObject>` out of `RNNode` so
-        // `NodeTree` borrow is dropped before calling external host hooks.
-        let (taken, chrome_cx, overlay_cx, reports) = {
-            let mut tree_mut = tree.borrow_mut();
-            let node = tree_mut.nodes.get_mut(&tag).expect("host node exists");
-            (
-                node.host_component.take(),
-                node.host_context(),
-                node.host_context(),
-                node.host_reports(),
-            )
-        };
-        let (chrome, overlay, returned) = match taken {
-            Some(mut component) => {
-                let chrome = {
-                    let (chrome_cx, _scope) = chrome_cx.enter(cx);
-                    component.render(window, chrome_cx)
-                };
-                let overlay = if host_container {
-                    let (overlay_cx, _scope) = overlay_cx.enter(cx);
-                    component.render_overlay(window, overlay_cx)
-                } else {
-                    None
-                };
-                (Some(chrome), overlay, Some(component))
-            }
-            None => (None, None, None),
-        };
-        if let Some(component) = returned {
-            if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
-                node.host_component = Some(component);
-            }
-        }
-        schedule_frame_host_report_flush(&reports, window, cx);
+    } else if let Some((chrome, overlay)) = host_elements {
         element = element
             .children(chrome)
             .children(child_elements)
             .children(overlay);
-    } else {
-        // Regular node or ComponentRenderer.
-        let renderer_and_node = crate::extensions::component_renderer(&component).and_then(|r| {
-            let node = tree.borrow().renderer_node(tag, &*r)?;
-            Some((r, node))
-        });
-        let content = renderer_and_node
-            .as_ref()
-            .and_then(|(renderer, cnode)| renderer.content(cnode, window, cx));
-
+    } else if let Some((renderer_and_node, content)) = renderer_content {
         // Preserve PR #17 hidden/transparent ActivityIndicatorView RAF suppression.
         if component == crate::builtins::activity_indicator::COMPONENT {
             let spins_visible = {
