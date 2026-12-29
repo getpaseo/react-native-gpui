@@ -147,31 +147,112 @@ pub(crate) fn cache_bytes(uri: String, bytes: Vec<u8>) {
     }
 }
 
-pub fn install(cx: &App) {
+enum ImageDispatch {
+    Pending(Vec<(String, u64)>),
+    Ready {
+        executor: gpui::BackgroundExecutor,
+        client: std::sync::Arc<dyn HttpClient>,
+    },
+}
+
+static IMAGE_DISPATCH: OnceLock<Mutex<ImageDispatch>> = OnceLock::new();
+
+fn image_dispatch() -> &'static Mutex<ImageDispatch> {
+    IMAGE_DISPATCH.get_or_init(|| Mutex::new(ImageDispatch::Pending(Vec::new())))
+}
+
+fn spawn_image_load(
+    executor: &gpui::BackgroundExecutor,
+    client: std::sync::Arc<dyn HttpClient>,
+    uri: String,
+    request_id: u64,
+) {
+    #[cfg(feature = "test-driver")]
+    IMAGE_LOADS_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+    executor
+        .spawn(async move {
+            #[cfg(feature = "test-driver")]
+            let _activity = ImageLoadActivity;
+            let result = load_dimensions(&uri, client, request_id).await;
+            match result {
+                Ok((width, height)) => ffi::rn_gpui_on_image_load_result(
+                    request_id,
+                    f64::from(width),
+                    f64::from(height),
+                    String::new(),
+                ),
+                Err(error) => ffi::rn_gpui_on_image_load_result(request_id, 0.0, 0.0, error),
+            }
+        })
+        .detach();
+}
+
+fn enqueue_or_dispatch(
+    state: &Mutex<ImageDispatch>,
+    uri: String,
+    request_id: u64,
+    dispatch: impl FnOnce(&gpui::BackgroundExecutor, std::sync::Arc<dyn HttpClient>, String, u64),
+) {
+    let ready = {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *guard {
+            ImageDispatch::Pending(queue) => {
+                queue.push((uri, request_id));
+                return;
+            }
+            ImageDispatch::Ready { executor, client } => (executor.clone(), client.clone()),
+        }
+    };
+    dispatch(&ready.0, ready.1, uri, request_id);
+}
+
+fn activate_dispatch(
+    state: &Mutex<ImageDispatch>,
+    executor: gpui::BackgroundExecutor,
+    client: std::sync::Arc<dyn HttpClient>,
+    mut dispatch: impl FnMut(&gpui::BackgroundExecutor, std::sync::Arc<dyn HttpClient>, String, u64),
+) {
+    let queued = {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = std::mem::replace(
+            &mut *guard,
+            ImageDispatch::Ready {
+                executor: executor.clone(),
+                client: client.clone(),
+            },
+        );
+        match previous {
+            ImageDispatch::Pending(queue) => queue,
+            ImageDispatch::Ready { .. } => Vec::new(),
+        }
+    };
+    for (uri, request_id) in queued {
+        dispatch(&executor, client.clone(), uri, request_id);
+    }
+}
+
+/// Registers the image cache and a queueing loader before the GPUI app starts
+/// so early JS `Image.getSize` / `Image.prefetch` calls defer cleanly until
+/// [`install`] attaches the executor.
+pub fn install_early() {
     let _ = IMAGE_CACHE_QUERY_HANDLER.set(Box::new(|uri| cached_bytes(uri).is_some()));
-    let executor = cx.background_executor().clone();
-    let client = cx.http_client();
-    let _ = IMAGE_HANDLER.set(Box::new(move |uri, request_id| {
-        let client = client.clone();
-        #[cfg(feature = "test-driver")]
-        IMAGE_LOADS_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
-        executor
-            .spawn(async move {
-                #[cfg(feature = "test-driver")]
-                let _activity = ImageLoadActivity;
-                let result = load_dimensions(&uri, client, request_id).await;
-                match result {
-                    Ok((width, height)) => ffi::rn_gpui_on_image_load_result(
-                        request_id,
-                        f64::from(width),
-                        f64::from(height),
-                        String::new(),
-                    ),
-                    Err(error) => ffi::rn_gpui_on_image_load_result(request_id, 0.0, 0.0, error),
-                }
-            })
-            .detach();
+    let _ = IMAGE_HANDLER.set(Box::new(|uri, request_id| {
+        enqueue_or_dispatch(image_dispatch(), uri, request_id, spawn_image_load);
     }));
+}
+
+pub fn install(cx: &App) {
+    install_early();
+    activate_dispatch(
+        image_dispatch(),
+        cx.background_executor().clone(),
+        cx.http_client(),
+        spawn_image_load,
+    );
 }
 
 async fn load_dimensions(
@@ -384,5 +465,57 @@ mod tests {
     #[test]
     fn image_byte_cache_is_bounded_to_16mb() {
         assert_eq!(super::IMAGE_CACHE_LIMIT, 16 * 1024 * 1024);
+    }
+
+    #[gpui::test]
+    fn early_image_loads_queue_until_install_and_drain_in_order(cx: &mut gpui::TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        let state = Mutex::new(super::ImageDispatch::Pending(Vec::new()));
+        let dispatched = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+
+        for (uri, id) in [("file:///a.png", 1), ("file:///b.png", 2)] {
+            let seen = dispatched.clone();
+            super::enqueue_or_dispatch(&state, uri.to_string(), id, move |_, _, u, rid| {
+                seen.lock().unwrap().push((u, rid));
+            });
+        }
+        assert!(
+            dispatched.lock().unwrap().is_empty(),
+            "requests before install must queue instead of dispatching"
+        );
+
+        let (executor, client) =
+            cx.update(|cx| (cx.background_executor().clone(), cx.http_client()));
+        let seen = dispatched.clone();
+        super::activate_dispatch(&state, executor, client, move |_, _, u, rid| {
+            seen.lock().unwrap().push((u, rid));
+        });
+        assert_eq!(
+            *dispatched.lock().unwrap(),
+            vec![
+                ("file:///a.png".to_string(), 1),
+                ("file:///b.png".to_string(), 2)
+            ]
+        );
+
+        // Subsequent requests after install dispatch immediately.
+        let seen = dispatched.clone();
+        super::enqueue_or_dispatch(
+            &state,
+            "file:///c.png".to_string(),
+            3,
+            move |_, _, u, rid| {
+                seen.lock().unwrap().push((u, rid));
+            },
+        );
+        assert_eq!(
+            *dispatched.lock().unwrap(),
+            vec![
+                ("file:///a.png".to_string(), 1),
+                ("file:///b.png".to_string(), 2),
+                ("file:///c.png".to_string(), 3),
+            ]
+        );
     }
 }

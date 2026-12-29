@@ -35,6 +35,8 @@ env_logger = { workspace = true }
 serde_json = { workspace = true }
 futures = { workspace = true }
 http_client = { workspace = true }
+rustc-hash = "2"
+smallvec = "1"
 fontdue = { workspace = true }
 image = { version = "0.25.1" }
 base64 = "0.22"

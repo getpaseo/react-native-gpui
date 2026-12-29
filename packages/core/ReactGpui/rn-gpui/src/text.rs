@@ -485,7 +485,64 @@ fn collect_font_files(directory: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+enum FontLoaderState {
+    Pending(Vec<(String, Vec<u8>)>),
+    Ready(Arc<gpui::TextSystem>),
+}
+
+static FONT_LOADER_STATE: OnceLock<Mutex<FontLoaderState>> = OnceLock::new();
+
+fn font_loader_state() -> &'static Mutex<FontLoaderState> {
+    FONT_LOADER_STATE.get_or_init(|| Mutex::new(FontLoaderState::Pending(Vec::new())))
+}
+
+fn load_or_queue_custom_font(state: &Mutex<FontLoaderState>, alias: &str, bytes: &[u8]) -> bool {
+    if alias.trim().is_empty() || bytes.is_empty() {
+        return false;
+    }
+    let ready = {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *guard {
+            FontLoaderState::Pending(queue) => {
+                remember_font(alias, None, bytes);
+                queue.push((alias.to_owned(), bytes.to_vec()));
+                return true;
+            }
+            FontLoaderState::Ready(text_system) => text_system.clone(),
+        }
+    };
+    install_custom_font(&ready, alias, bytes)
+}
+
+fn attach_font_text_system(state: &Mutex<FontLoaderState>, text_system: Arc<gpui::TextSystem>) {
+    let queued = {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = std::mem::replace(&mut *guard, FontLoaderState::Ready(text_system.clone()));
+        match previous {
+            FontLoaderState::Pending(queue) => queue,
+            FontLoaderState::Ready(_) => Vec::new(),
+        }
+    };
+    for (alias, bytes) in queued {
+        let _ = install_custom_font(&text_system, &alias, &bytes);
+    }
+}
+
+/// Installs font-load and text-image handlers before the GPUI `App` exists.
+/// Runtime font loads arriving during early JS eval are queued and registered
+/// with `TextSystem` as soon as [`install_fonts`] runs.
+pub(crate) fn install_early_fonts() {
+    let _ = rn_gpui_sys::FONT_LOAD_HANDLER.set(Box::new(move |family, uri| {
+        let Some(bytes) = load_font_source(uri) else {
+            return false;
+        };
+        load_or_queue_custom_font(font_loader_state(), family, &bytes)
+    }));
+    let _ = rn_gpui_sys::TEXT_IMAGE_HANDLER.set(Box::new(render_text_image));
+}
+
 pub(crate) fn install_fonts(cx: &mut App) {
+    install_early_fonts();
     let directory = crate::resources::default_assets_dir().map(|assets| assets.join("fonts"));
     if let Some(directory) = directory {
         let mut files = Vec::new();
@@ -509,14 +566,7 @@ pub(crate) fn install_fonts(cx: &mut App) {
             }
         }
     }
-    let text_system = cx.text_system().clone();
-    let _ = rn_gpui_sys::FONT_LOAD_HANDLER.set(Box::new(move |family, uri| {
-        let Some(bytes) = load_font_source(uri) else {
-            return false;
-        };
-        install_custom_font(&text_system, family, &bytes)
-    }));
-    let _ = rn_gpui_sys::TEXT_IMAGE_HANDLER.set(Box::new(render_text_image));
+    attach_font_text_system(font_loader_state(), cx.text_system().clone());
 }
 
 fn load_font_source(uri: &str) -> Option<Vec<u8>> {
@@ -2601,5 +2651,37 @@ mod empty_line_tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn early_font_loads_queue_until_text_system_attaches(cx: &mut gpui::TestAppContext) {
+        use super::{attach_font_text_system, load_or_queue_custom_font, FontLoaderState};
+        use std::sync::Mutex;
+
+        let state = Mutex::new(FontLoaderState::Pending(Vec::new()));
+        assert!(!load_or_queue_custom_font(&state, "", b"fake"));
+        assert!(!load_or_queue_custom_font(&state, "EarlyFont", b""));
+        assert!(load_or_queue_custom_font(
+            &state,
+            "EarlyFont",
+            b"font-bytes"
+        ));
+
+        {
+            let guard = state.lock().unwrap();
+            match &*guard {
+                FontLoaderState::Pending(queue) => {
+                    assert_eq!(queue.len(), 1);
+                    assert_eq!(queue[0].0, "EarlyFont");
+                }
+                FontLoaderState::Ready(_) => panic!("expected pending queue before attach"),
+            }
+        }
+
+        let text_system = cx.update(|cx| cx.text_system().clone());
+        attach_font_text_system(&state, text_system);
+
+        let guard = state.lock().unwrap();
+        assert!(matches!(&*guard, FontLoaderState::Ready(_)));
     }
 }

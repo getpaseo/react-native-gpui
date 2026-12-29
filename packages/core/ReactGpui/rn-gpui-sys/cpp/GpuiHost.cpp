@@ -13,6 +13,7 @@
 #include "GpuiMountingManager.h"
 #include "GpuiNodeAddons.h"
 #include "GpuiRustTurboModules.h"
+#include "GpuiTurboModule.h"
 #include "MountBatchBuilder.h"
 #include "rn-gpui-sys/src/lib.rs.h" // cxx bridge
 
@@ -124,6 +125,7 @@ extern "C" bool rn_gpui_accessibility_active_default() {
 #endif
 
 #if defined(RN_GPUI_ACCESSIBILITY_SETTINGS)
+extern "C" bool rn_gpui_accessibility_ready();
 extern "C" bool rn_gpui_get_reduce_motion();
 extern "C" bool rn_gpui_get_reduce_transparency();
 extern "C" bool rn_gpui_get_increase_contrast();
@@ -194,6 +196,19 @@ class GpuiAppearanceModule final
   void removeListeners(facebook::jsi::Runtime&, double) {}
 };
 
+#if defined(RN_GPUI_ACCESSIBILITY_SETTINGS)
+template <typename ReadFn>
+void deliverAccessibilityFlag(AsyncCallback<bool> callback, ReadFn readFlag) {
+  if (rn_gpui_accessibility_ready()) {
+    callback(readFlag());
+    return;
+  }
+  auto shared = std::make_shared<AsyncCallback<bool>>(std::move(callback));
+  rngpui::dispatchMain(
+      [shared = std::move(shared), readFlag]() { (*shared)(readFlag()); });
+}
+#endif
+
 class GpuiAccessibilityManagerModule final
     : public NativeAccessibilityManagerCxxSpec<GpuiAccessibilityManagerModule> {
  public:
@@ -218,7 +233,8 @@ class GpuiAccessibilityManagerModule final
       AsyncCallback<bool> onSuccess,
       AsyncCallback<jsi::Value> /*onError*/) {
 #if defined(RN_GPUI_ACCESSIBILITY_SETTINGS)
-    onSuccess(rn_gpui_get_invert_colors());
+    deliverAccessibilityFlag(
+        std::move(onSuccess), [] { return rn_gpui_get_invert_colors(); });
 #else
     onSuccess(false);
 #endif
@@ -228,7 +244,8 @@ class GpuiAccessibilityManagerModule final
       AsyncCallback<bool> onSuccess,
       AsyncCallback<jsi::Value> /*onError*/) {
 #if defined(RN_GPUI_ACCESSIBILITY_SETTINGS)
-    onSuccess(rn_gpui_get_reduce_motion());
+    deliverAccessibilityFlag(
+        std::move(onSuccess), [] { return rn_gpui_get_reduce_motion(); });
 #else
     onSuccess(false);
 #endif
@@ -238,7 +255,8 @@ class GpuiAccessibilityManagerModule final
       AsyncCallback<bool> onSuccess,
       AsyncCallback<jsi::Value> /*onError*/) {
 #if defined(RN_GPUI_ACCESSIBILITY_SETTINGS)
-    onSuccess(rn_gpui_get_increase_contrast());
+    deliverAccessibilityFlag(
+        std::move(onSuccess), [] { return rn_gpui_get_increase_contrast(); });
 #else
     onSuccess(false);
 #endif
@@ -254,7 +272,8 @@ class GpuiAccessibilityManagerModule final
       AsyncCallback<bool> onSuccess,
       AsyncCallback<jsi::Value> /*onError*/) {
 #if defined(RN_GPUI_ACCESSIBILITY_SETTINGS)
-    onSuccess(rn_gpui_get_reduce_transparency());
+    deliverAccessibilityFlag(
+        std::move(onSuccess), [] { return rn_gpui_get_reduce_transparency(); });
 #else
     onSuccess(false);
 #endif
@@ -264,9 +283,12 @@ class GpuiAccessibilityManagerModule final
       AsyncCallback<bool> onSuccess,
       AsyncCallback<jsi::Value> /*onError*/) {
 #if defined(__APPLE__)
-    onSuccess(rn_gpui_get_voice_over());
+    deliverAccessibilityFlag(
+        std::move(onSuccess), [] { return rn_gpui_get_voice_over(); });
 #elif defined(RN_GPUI_ACCESSIBILITY_SETTINGS)
-    onSuccess(rn_gpui_get_voice_over() || rn_gpui_accessibility_active());
+    deliverAccessibilityFlag(std::move(onSuccess), [] {
+      return rn_gpui_get_voice_over() || rn_gpui_accessibility_active();
+    });
 #else
     onSuccess(rn_gpui_accessibility_active());
 #endif
@@ -316,21 +338,24 @@ class GpuiAccessibilityInfoModule final
 
   void isReduceMotionEnabled(jsi::Runtime&, AsyncCallback<bool> callback) {
 #if defined(RN_GPUI_ACCESSIBILITY_SETTINGS)
-    callback(rn_gpui_get_reduce_motion());
+    deliverAccessibilityFlag(
+        std::move(callback), [] { return rn_gpui_get_reduce_motion(); });
 #else
     callback(false);
 #endif
   }
   void isInvertColorsEnabled(jsi::Runtime&, AsyncCallback<bool> callback) {
 #if defined(RN_GPUI_ACCESSIBILITY_SETTINGS)
-    callback(rn_gpui_get_invert_colors());
+    deliverAccessibilityFlag(
+        std::move(callback), [] { return rn_gpui_get_invert_colors(); });
 #else
     callback(false);
 #endif
   }
   void isHighTextContrastEnabled(jsi::Runtime&, AsyncCallback<bool> callback) {
 #if defined(RN_GPUI_ACCESSIBILITY_SETTINGS)
-    callback(rn_gpui_get_increase_contrast());
+    deliverAccessibilityFlag(
+        std::move(callback), [] { return rn_gpui_get_increase_contrast(); });
 #else
     callback(false);
 #endif
@@ -702,6 +727,9 @@ GpuiHost::GpuiHost(
 #endif
   );
   activeGpuiHost.store(this, std::memory_order_release);
+}
+
+void GpuiHost::start_accessibility_observing() const {
 #if defined(RN_GPUI_ACCESSIBILITY_SETTINGS)
   rn_gpui_start_accessibility_observing();
 #endif
@@ -932,6 +960,11 @@ void GpuiHost::set_window_top_inset(float top) {
 }
 
 void GpuiHost::set_window_metrics(float w, float h, float scale) {
+  if (surfaceWidth_ == 0.f && w > 0.f && h > 0.f) {
+    surfaceWidth_ = w;
+    surfaceHeight_ = h;
+    surfaceScale_ = scale;
+  }
   if (!DeviceInfoModule::setWindowMetrics(w, h, scale)) {
     return;
   }

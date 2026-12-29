@@ -1140,6 +1140,41 @@ impl Default for DesktopAppConfig {
     }
 }
 
+/// Owns the early-started [`Host`] from before `Application::run` until
+/// `ViewStore` adopts it. If startup fails, quits, or panics before the main
+/// window opens, dropping this guard unblocks any startup waiters and tears
+/// down the C++ host / JS thread cleanly.
+struct StartupHostGuard {
+    host: Option<Host>,
+}
+
+impl StartupHostGuard {
+    fn new(host: Host) -> Self {
+        Self { host: Some(host) }
+    }
+
+    fn host(&self) -> &Host {
+        self.host
+            .as_ref()
+            .expect("startup host is still owned until ViewStore adopts it")
+    }
+
+    fn into_host(mut self) -> Host {
+        self.host
+            .take()
+            .expect("startup host is still owned until ViewStore adopts it")
+    }
+}
+
+impl Drop for StartupHostGuard {
+    fn drop(&mut self) {
+        if let Some(host) = self.host.take() {
+            crate::desktop::capabilities::abort_wait_for_window_decorations();
+            host.shutdown();
+        }
+    }
+}
+
 pub fn run() {
     run_with(DesktopAppConfig::from_env());
 }
@@ -1458,9 +1493,76 @@ pub fn run_with(mut config: DesktopAppConfig) {
     // The snapshot is read on the JS thread during module initialization, so it
     // has to be installed before the bundle loads.
     crate::desktop::install_snapshot(&app_id);
+    crate::desktop::button_layout::set_fallback_left(config.window_controls_left);
     // The desktop shell is a Rust TurboModule: JS asks for it by name.
     crate::desktop::module::register();
     crate::builtins::register();
+    // Before any request can arrive: the C++ bridge reports completions through
+    // this handler, and it is registered once.
+    crate::http_client::install();
+    let http_client = std::sync::Arc::new(crate::http_client::RnHttpClient::new());
+    crate::desktop::icon::install_client(http_client.clone());
+    crate::image_loader::install_early();
+    crate::text::install_early_fonts();
+
+    let restored_bounds = config
+        .restore_window_state
+        .then(|| load_window_bounds(&window_state_path))
+        .flatten();
+    startup_trace("window state loaded");
+    let (width, height) =
+        restored_bounds.map_or((width, height), |(_, _, width, height)| (width, height));
+    if let Some((x, y, restored_width, restored_height)) = restored_bounds {
+        log::info!("restoring window at ({x:.0},{y:.0} {restored_width:.0}x{restored_height:.0})");
+    }
+    // GPUI reports the scale from a window, and there is no window yet.
+    // `RN_GPUI_SCALE` overrides it for tests; otherwise the estimate is the
+    // Retina default on macOS and 1.0 elsewhere. The surface is corrected
+    // below if the window disagrees, so a wrong guess costs one resize, not a
+    // wrong layout.
+    let estimated_scale =
+        scale_override.unwrap_or(if cfg!(target_os = "macos") { 2.0 } else { 1.0 });
+    // A surface must not start at zero: `RN_GPUI_WIDTH=0` would otherwise
+    // reach JS as a 0x0 viewport, and Fabric would lay out the whole tree in
+    // no space at all. The window's own size is authoritative once it opens.
+    let surface_width = width.max(320.0);
+    let surface_height = height.max(240.0);
+    let dev_mode = dev_mode();
+    let code_cache_dir = config
+        .code_cache_dir
+        .as_deref()
+        .filter(|_| !dev_mode)
+        .and_then(std::path::Path::to_str)
+        .unwrap_or_default();
+    let font_scale = crate::desktop::display::system_font_scale();
+
+    // Start the JS runtime and evaluate the bundle before GPUI / AppKit
+    // bring-up so V8 initialization, code-cache deserialization, and top-level
+    // script execution overlap with platform init and `NSApplication::run`.
+    // Main-thread-dependent TurboModules, mounts, image loads, font loads, and
+    // accessibility queries queue until `launch` runs after the app is live.
+    let host = Host::new(
+        &app_id,
+        &dev_host,
+        dev_port,
+        &js_engine,
+        js_thread,
+        dev_mode,
+        code_cache_dir,
+    );
+    startup_trace("host created");
+    host.set_window_metrics(surface_width, surface_height, estimated_scale);
+    host.set_display_metrics(surface_width, surface_height, font_scale);
+    crate::desktop::memory_pressure::start(host.clone());
+    startup_trace("bundle load start");
+    if !host.load_script(&bundle, &source_url) {
+        log::error!("load_script failed for {bundle}");
+        host.shutdown();
+        std::process::exit(1);
+    }
+    startup_trace("bundle load end");
+    log::info!("loaded {bundle}");
+    let host_guard = StartupHostGuard::new(host);
 
     // A headless test run starts on GPUI's test platform: no real platform,
     // display or window server is asked for (see `headless.rs`).
@@ -1470,13 +1572,11 @@ pub fn run_with(mut config: DesktopAppConfig) {
     let test_headless = false;
     crate::desktop::test_scale::apply_to_environment();
     let application = (!test_headless).then(platform_application);
-    // Before any request can arrive: the C++ bridge reports completions through
-    // this handler, and it is registered once.
-    crate::http_client::install();
     // The real platform's application loop, or the headless test platform's
     // (see `headless.rs`), runs the same launch.
     let launch = move |cx: &mut App| {
         startup_trace("application run");
+        let host = host_guard.host().clone();
         crate::image_loader::install(cx);
         crate::desktop::icon::install(cx);
         crate::text::install_fonts(cx);
@@ -1505,8 +1605,58 @@ pub fn run_with(mut config: DesktopAppConfig) {
         cx.set_global(crate::desktop::windows::QuitOnLastWindowClosed(
             config.quit_on_last_window_closed,
         ));
-        // Installed before the bundle loads so a startup failure still leaves a
-        // working menu bar.
+        host.start_accessibility_observing();
+        #[cfg(not(target_os = "macos"))]
+        crate::accessibility::install_announcer();
+        let screen = cx
+            .primary_display()
+            .map(|display| display.bounds().size)
+            .map(|size| (f32::from(size.width), f32::from(size.height)))
+            .unwrap_or((surface_width, surface_height));
+        host.set_display_metrics(screen.0, screen.1, font_scale);
+        crate::desktop::deep_link::mark_ready(host.clone());
+
+        // Start surface 1 now (before menus and window creation) so React's
+        // initial render overlaps with menu setup and GPUI window / Metal init.
+        // Mount batches queue on the main-thread channel until the store and
+        // window exist.
+        let menu_bar_inset = crate::desktop::gpui_menu::menu_bar_inset();
+        // Before the window exists the compositor's answer is unknown; a custom
+        // title bar asks for client decorations, which is what gets the margin.
+        #[cfg(target_os = "linux")]
+        if crate::desktop::window_frame::wanted(
+            matches!(config.background, WindowBackground::Opaque),
+            config.shadow,
+            config.title_bar == WindowTitleBar::Borderless,
+        ) {
+            crate::desktop::window_frame::enroll(APP_SURFACE_ID);
+        }
+        let estimated_frame = if cfg!(target_os = "linux")
+            && (config.title_bar.is_custom() || crate::desktop::capabilities::is_wayland())
+        {
+            let extent = crate::desktop::window_frame::frame().shadow_extent;
+            crate::desktop::window_frame::Insets {
+                left: extent,
+                top: extent,
+                right: extent,
+                bottom: extent,
+            }
+        } else {
+            crate::desktop::window_frame::Insets::default()
+        };
+        let gpui_first = config.gpui_root.is_some();
+        if !gpui_first {
+            host.start_surface(
+                1,
+                &module,
+                (surface_width - estimated_frame.horizontal()).max(1.0),
+                (surface_height - menu_bar_inset - estimated_frame.vertical()).max(1.0),
+                estimated_scale,
+            );
+            startup_trace("surface started");
+        }
+
+        // Installed so a JS runtime failure still leaves a working menu bar.
         let menu_app_name = config
             .title
             .clone()
@@ -1543,11 +1693,6 @@ pub fn run_with(mut config: DesktopAppConfig) {
             root_view
         };
         let root = cx.new(|_| root_view);
-        let restored_bounds = config
-            .restore_window_state
-            .then(|| load_window_bounds(&window_state_path))
-            .flatten();
-        startup_trace("window state loaded");
         let bounds = restored_bounds
             .map(|(x, y, width, height)| {
                 Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
@@ -1573,112 +1718,11 @@ pub fn run_with(mut config: DesktopAppConfig) {
             #[cfg(not(feature = "test-driver"))]
             bounds
         };
-        let (width, height) =
-            restored_bounds.map_or((width, height), |(_, _, width, height)| (width, height));
-        if let Some((x, y, restored_width, restored_height)) = restored_bounds {
-            log::info!(
-                "restoring window at ({x:.0},{y:.0} {restored_width:.0}x{restored_height:.0})"
-            );
-        }
-        // Start React Native before the window exists.
-        //
-        // JS runs on its own thread, and a real app's startup is 50-300 ms that
-        // used to happen entirely after AppKit finished. The size and scale here
-        // are the values the window is about to be created with; anything the
-        // window alone can report (its top inset, its final scale) is applied
-        // once it exists, through the same path a resize takes.
-        // GPUI reports the scale from a window, and there is no window yet.
-        // `RN_GPUI_SCALE` overrides it for tests; otherwise the estimate is the
-        // Retina default on macOS and 1.0 elsewhere. The surface is corrected
-        // below if the window disagrees, so a wrong guess costs one resize, not a
-        // wrong layout.
-        let estimated_scale =
-            scale_override.unwrap_or(if cfg!(target_os = "macos") { 2.0 } else { 1.0 });
-        // A surface must not start at zero: `RN_GPUI_WIDTH=0` would otherwise
-        // reach JS as a 0x0 viewport, and Fabric would lay out the whole tree in
-        // no space at all. The window's own size is authoritative once it opens.
-        let surface_width = width.max(320.0);
-        let surface_height = height.max(240.0);
-        let dev_mode = dev_mode();
-        let code_cache_dir = config
-            .code_cache_dir
-            .as_deref()
-            .filter(|_| !dev_mode)
-            .and_then(std::path::Path::to_str)
-            .unwrap_or_default();
-        let host = Host::new(
-            &app_id,
-            &dev_host,
-            dev_port,
-            &js_engine,
-            js_thread,
-            dev_mode,
-            code_cache_dir,
-        );
-        startup_trace("host created");
-        host.set_window_metrics(surface_width, surface_height, estimated_scale);
-        let screen = cx
-            .primary_display()
-            .map(|display| display.bounds().size)
-            .map(|size| (f32::from(size.width), f32::from(size.height)))
-            .unwrap_or((surface_width, surface_height));
-        host.set_display_metrics(
-            screen.0,
-            screen.1,
-            crate::desktop::display::system_font_scale(),
-        );
-        crate::desktop::memory_pressure::start(host.clone());
-        #[cfg(not(target_os = "macos"))]
-        crate::accessibility::install_announcer();
-        startup_trace("bundle load start");
-        if !host.load_script(&bundle, &source_url) {
-            log::error!("load_script failed for {bundle}");
-            std::process::exit(1);
-        }
-        crate::desktop::deep_link::mark_ready(host.clone());
-        startup_trace("bundle load end");
-        log::info!("loaded {bundle}");
-        // The surface starts now as well: mount batches queue on the main-thread
-        // channel until the store and its window exist, which is the same path a
-        // background surface already uses.
-        let menu_bar_inset = crate::desktop::gpui_menu::menu_bar_inset();
-        // Before the window exists the compositor's answer is unknown; a custom
-        // title bar asks for client decorations, which is what gets the margin.
-        #[cfg(target_os = "linux")]
-        if crate::desktop::window_frame::wanted(
-            matches!(config.background, WindowBackground::Opaque),
-            config.shadow,
-            config.title_bar == WindowTitleBar::Borderless,
-        ) {
-            crate::desktop::window_frame::enroll(APP_SURFACE_ID);
-        }
-        let estimated_frame = if cfg!(target_os = "linux")
-            && (config.title_bar.is_custom() || crate::desktop::capabilities::is_wayland())
-        {
-            let extent = crate::desktop::window_frame::frame().shadow_extent;
-            crate::desktop::window_frame::Insets {
-                left: extent,
-                top: extent,
-                right: extent,
-                bottom: extent,
-            }
-        } else {
-            crate::desktop::window_frame::Insets::default()
-        };
-        let gpui_first = config.gpui_root.is_some();
         if let Some(build) = config.gpui_root.take() {
             let view = build(cx, crate::runtime::ReactRuntime::new(estimated_scale));
             root.update(cx, |root, _cx| root.set_app_content(view));
-        } else {
-            host.start_surface(
-                1,
-                &module,
-                (surface_width - estimated_frame.horizontal()).max(1.0),
-                (surface_height - menu_bar_inset - estimated_frame.vertical()).max(1.0),
-                estimated_scale,
-            );
+            startup_trace("surface started");
         }
-        startup_trace("surface started");
         if !gpui_first {
             cx.set_global(crate::desktop::windows::ReopenWindow(
                 crate::desktop::windows::OpenWindowOptions {
@@ -1975,6 +2019,9 @@ pub fn run_with(mut config: DesktopAppConfig) {
 
         #[cfg(feature = "visual-capture")]
         let host_for_input = host.clone();
+        // Hand ownership of the early-started host to `ViewStore`, disarming
+        // the early-abort drop guard now that the main window is live.
+        let host = host_guard.into_host();
         let store = cx.new(|cx| {
             ViewStore::new(
                 host,
@@ -2900,7 +2947,6 @@ pub fn run_with(mut config: DesktopAppConfig) {
         }
         log::info!("waiting for mount batches");
     };
-    let http_client = std::sync::Arc::new(crate::http_client::RnHttpClient::new());
     match application {
         Some(application) => application.with_http_client(http_client).run(launch),
         #[cfg(feature = "test-driver")]
@@ -2921,7 +2967,9 @@ fn platform_application() -> Application {
     } else {
         "using GPUI AppKit platform"
     });
-    let platform = gpui_platform::current_platform(headless);
+    let platform = crate::desktop::startup_platform::StartupPlatform::new(
+        gpui_platform::current_platform(headless),
+    );
     startup_trace("platform created");
     // A locked or absent session on macOS cannot launch AppKit, and the platform
     // reports no display until it can. Nothing else does: on Linux GPUI starts on
@@ -3191,5 +3239,42 @@ mod tests {
         );
         assert!(matches!(held_back, Some(MainEvent::MainTask(7))));
         assert!(matches!(rx.try_recv(), Ok(MainEvent::Mount(batch)) if batch.surface_id == 4));
+    }
+
+    #[test]
+    fn startup_host_guard_shuts_down_on_early_abort_and_not_after_adoption() {
+        let host = Host::test_stub();
+        {
+            let guard = StartupHostGuard::new(host.clone());
+            let _ = guard.host();
+            assert_eq!(host.shutdown_count(), 0);
+        }
+        assert_eq!(
+            host.shutdown_count(),
+            1,
+            "dropping StartupHostGuard before window adoption must shut down the host"
+        );
+
+        let adopted_host = Host::test_stub();
+        let guard = StartupHostGuard::new(adopted_host.clone());
+        let taken = guard.into_host();
+        assert_eq!(taken.shutdown_count(), 0);
+        assert_eq!(adopted_host.shutdown_count(), 0);
+    }
+
+    #[test]
+    fn startup_host_guard_shuts_down_on_panic_before_window_opens() {
+        let host = Host::test_stub();
+        let host_for_panic = host.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = StartupHostGuard::new(host_for_panic);
+            panic!("simulated early startup failure");
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            host.shutdown_count(),
+            1,
+            "unwinding during early boot must cleanly shut down the early-started host"
+        );
     }
 }

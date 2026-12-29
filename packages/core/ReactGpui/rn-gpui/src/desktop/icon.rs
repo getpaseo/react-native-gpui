@@ -29,9 +29,15 @@ fn icons() -> &'static Mutex<HashMap<String, Arc<DecodedIcon>>> {
     ICONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Installs the HTTP client used to fetch remote menu/tray icons. Safe before
+/// the GPUI `App` exists.
+pub fn install_client(client: Arc<dyn HttpClient>) {
+    let _ = HTTP_CLIENT.set(client);
+}
+
 /// Called once the app runs; Metro asset URLs are fetched with its client.
 pub fn install(cx: &gpui::App) {
-    let _ = HTTP_CLIENT.set(cx.http_client());
+    install_client(cx.http_client());
 }
 
 pub fn cached(uri: &str) -> Option<Arc<DecodedIcon>> {
