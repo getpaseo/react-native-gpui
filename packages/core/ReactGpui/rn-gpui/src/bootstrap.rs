@@ -29,7 +29,7 @@ const TARGET_OPEN_FILE_LIMIT: u64 = if cfg!(target_os = "macos") {
 ///
 /// Mirrors `gpui_util::increase_open_file_limit`: if `setrlimit` fails with
 /// `EINVAL` (for example macOS enforcing a kernel ceiling below `rlim_max`),
-/// binary-searches downward between the current soft limit and `target`.
+/// halves the step downward between the current soft limit and `target`.
 #[cfg(unix)]
 fn raise_open_file_limit_with<G, S>(
     target: u64,

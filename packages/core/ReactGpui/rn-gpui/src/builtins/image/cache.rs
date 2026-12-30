@@ -26,6 +26,7 @@ struct CacheEntry {
     item: ImageCacheItem,
     bytes: usize,
     bytes_accounted: bool,
+    failed: bool,
     used: u64,
 }
 
@@ -35,9 +36,24 @@ pub(crate) struct BoundedImageCache {
     /// What each mounted node shows, by node tag.
     mounted: HashMap<i32, Vec<Resource>>,
     total_bytes: usize,
+    failed_count: usize,
     max_bytes: usize,
     max_entries: usize,
     clock: u64,
+}
+
+/// Restores `App::http_client` even if `ImageCacheItem::new` unwinds.
+struct HttpClientRestoreGuard<'a> {
+    cx: &'a mut App,
+    original: Option<Arc<dyn gpui::http_client::HttpClient>>,
+}
+
+impl Drop for HttpClientRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(original) = self.original.take() {
+            self.cx.set_http_client(original);
+        }
+    }
 }
 
 struct SharedImageCacheGlobal(Entity<BoundedImageCache>);
@@ -54,6 +70,7 @@ impl BoundedImageCache {
             unaccounted: Vec::new(),
             mounted: HashMap::new(),
             total_bytes: 0,
+            failed_count: 0,
             max_bytes,
             max_entries,
             clock: 0,
@@ -98,6 +115,13 @@ impl BoundedImageCache {
                 Some(Err(_)) => {
                     entry.bytes = 0;
                     entry.bytes_accounted = true;
+                    if !entry.failed {
+                        entry.failed = true;
+                        self.failed_count += 1;
+                    }
+                    if let Resource::Uri(uri) = &resource {
+                        crate::image_loader::remove_cached_bytes(uri.as_ref());
+                    }
                 }
                 None => {
                     remaining.push(resource);
@@ -112,16 +136,18 @@ impl BoundedImageCache {
     /// per-frame retry spin-loops for broken URLs, while pruning unpinned errors
     /// prevents transient failures from poisoning later remounts or navigations.
     fn prune_unpinned_errors(&mut self) {
-        if self.entries.is_empty() {
+        if self.failed_count == 0 && self.unaccounted.is_empty() {
+            return;
+        }
+        self.refresh_unaccounted();
+        if self.failed_count == 0 {
             return;
         }
         let pinned: HashSet<&Resource> = self.mounted.values().flatten().collect();
         let stale_errors: Vec<Resource> = self
             .entries
             .iter()
-            .filter(|(resource, entry)| {
-                !pinned.contains(resource) && matches!(entry.item.get(), Some(Err(_)))
-            })
+            .filter(|(resource, entry)| entry.failed && !pinned.contains(resource))
             .map(|(resource, _)| resource.clone())
             .collect();
         if stale_errors.is_empty() {
@@ -130,6 +156,12 @@ impl BoundedImageCache {
         for resource in stale_errors {
             if let Some(removed) = self.entries.remove(&resource) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                if removed.failed {
+                    self.failed_count = self.failed_count.saturating_sub(1);
+                }
+                if let Resource::Uri(uri) = &resource {
+                    crate::image_loader::remove_cached_bytes(uri.as_ref());
+                }
             }
         }
         self.unaccounted
@@ -196,6 +228,9 @@ impl BoundedImageCache {
             };
             if let Some(removed) = self.entries.remove(&victim) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                if removed.failed {
+                    self.failed_count = self.failed_count.saturating_sub(1);
+                }
                 let image = removed.item.get().and_then(Result::ok);
                 drop(removed);
                 if let Some(image) = image {
@@ -210,6 +245,7 @@ impl BoundedImageCache {
         self.unaccounted.clear();
         self.mounted.clear();
         self.total_bytes = 0;
+        self.failed_count = 0;
         self.entries.shrink_to_fit();
         for entry in drained {
             let image = entry.item.get().and_then(Result::ok);
@@ -264,10 +300,13 @@ impl ImageCache for BoundedImageCache {
         if !self.entries.contains_key(resource) {
             let item = if matches!(resource, Resource::Uri(_)) {
                 let original = cx.http_client();
-                cx.set_http_client(crate::image_loader::shared_http_client(original.clone()));
-                let item = ImageCacheItem::new(resource, cx);
-                cx.set_http_client(original);
-                item
+                let shared = crate::image_loader::shared_http_client(original.clone());
+                cx.set_http_client(shared);
+                let guard = HttpClientRestoreGuard {
+                    cx,
+                    original: Some(original),
+                };
+                ImageCacheItem::new(resource, guard.cx)
             } else {
                 ImageCacheItem::new(resource, cx)
             };
@@ -277,6 +316,7 @@ impl ImageCache for BoundedImageCache {
                     item,
                     bytes: 0,
                     bytes_accounted: false,
+                    failed: false,
                     used: stamp,
                 },
             );
@@ -300,6 +340,13 @@ impl ImageCache for BoundedImageCache {
                     Some(Err(_)) => {
                         entry.bytes = 0;
                         entry.bytes_accounted = true;
+                        if !entry.failed {
+                            entry.failed = true;
+                            self.failed_count += 1;
+                        }
+                        if let Resource::Uri(uri) = resource {
+                            crate::image_loader::remove_cached_bytes(uri.as_ref());
+                        }
                     }
                     None => {}
                 }
@@ -785,6 +832,88 @@ mod tests {
                 .read_with(cx, |cache, _| cache.image_id(&resource))
                 .is_some(),
             "remount must recover after an error that settled while unmounted"
+        );
+    }
+
+    #[gpui::test]
+    fn invalid_200_ok_body_recovers_after_unmount_remount(cx: &mut TestAppContext) {
+        let png = small_png_bytes();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let client = FakeHttpClient::create({
+            let (png, fetches) = (png.clone(), fetches.clone());
+            move |_| {
+                let attempt = fetches.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = png.clone();
+                async move {
+                    if attempt == 1 {
+                        // Captive-portal / proxy glitch: HTTP 200 OK with non-image HTML.
+                        Ok(Response::builder()
+                            .status(200)
+                            .body(b"<html>temporary proxy error</html>".to_vec().into())
+                            .unwrap())
+                    } else {
+                        Ok(Response::builder().status(200).body(body.into()).unwrap())
+                    }
+                }
+            }
+        });
+        cx.update(|cx| cx.set_http_client(client));
+        let cache = cx.update(|cx| BoundedImageCache::with_limits(8 * 1024 * 1024, 16, cx));
+        let url = "https://images.test/invalid-200-ok-recovery.png".to_owned();
+        let resource = Resource::Uri(url.clone().into());
+
+        let window = cx.add_window(|_, _| RemoteImagesView {
+            urls: vec![url.clone()],
+            cache: cache.clone(),
+        });
+        let draw = |cx: &mut TestAppContext| {
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            settle(cx);
+        };
+
+        // First mount gets HTTP 200 OK HTML -> decode fails.
+        cache.update(cx, |cache, cx| {
+            cache.show(91, vec![resource.clone()], None, cx);
+        });
+        draw(cx);
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        assert!(cache
+            .read_with(cx, |cache, _| cache.image_id(&resource))
+            .is_none());
+
+        // Stays mounted without spin-loop.
+        for _ in 0..3 {
+            draw(cx);
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Unmount + remount must evict the bad cached bytes and fetch fresh valid PNG.
+        window.update(cx, |view, _, _| view.urls.clear()).unwrap();
+        cache.update(cx, |cache, cx| {
+            cache.show(91, Vec::new(), None, cx);
+        });
+        assert!(
+            crate::image_loader::cached_bytes(&url).is_none(),
+            "corrupt 200 OK body must be evicted from IMAGE_BYTES on decode failure/unmount"
+        );
+
+        window
+            .update(cx, |view, _, _| view.urls.push(url.clone()))
+            .unwrap();
+        cache.update(cx, |cache, cx| {
+            cache.show(92, vec![resource.clone()], None, cx);
+        });
+        draw(cx);
+        draw(cx);
+
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        assert!(
+            cache
+                .read_with(cx, |cache, _| cache.image_id(&resource))
+                .is_some(),
+            "remount must recover after a transient 200 OK invalid-image body"
         );
     }
 }

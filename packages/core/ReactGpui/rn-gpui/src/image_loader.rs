@@ -100,7 +100,7 @@ const IMAGE_CACHE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 struct ImageByteCache {
-    entries: HashMap<String, Vec<u8>>,
+    entries: HashMap<String, Arc<Vec<u8>>>,
     insertion_order: VecDeque<String>,
     byte_count: usize,
 }
@@ -123,17 +123,64 @@ pub(crate) fn clear_cache() {
     }
 }
 
+/// Canonicalizes an image URI so Fabric `image_loader` and GPUI's
+/// `http::Request::uri().to_string()` derive identical cache/coalescing keys,
+/// including for pathless HTTP(S) URLs (`https://host` -> `https://host/`,
+/// `https://host?q=1` -> `https://host/?q=1`) and Metro relative asset URLs.
 fn cache_key(uri: &str) -> Cow<'_, str> {
-    dev_server_asset_url(uri)
+    let rewritten = dev_server_asset_url(uri);
+    let scheme_len = if rewritten.starts_with("http://") {
+        7
+    } else if rewritten.starts_with("https://") {
+        8
+    } else {
+        return rewritten;
+    };
+    let rest = &rewritten[scheme_len..];
+    let split_at = rest.find(['/', '?', '#']);
+    match split_at {
+        Some(idx) if rest.as_bytes()[idx] == b'/' => rewritten,
+        Some(idx) => {
+            let insert_pos = scheme_len + idx;
+            let mut normalized = String::with_capacity(rewritten.len() + 1);
+            normalized.push_str(&rewritten[..insert_pos]);
+            normalized.push('/');
+            normalized.push_str(&rewritten[insert_pos..]);
+            Cow::Owned(normalized)
+        }
+        None if !rest.is_empty() => Cow::Owned(format!("{rewritten}/")),
+        None => rewritten,
+    }
 }
 
 pub(crate) fn cached_bytes(uri: &str) -> Option<Vec<u8>> {
     let key = cache_key(uri);
-    byte_cache().lock().ok()?.entries.get(key.as_ref()).cloned()
+    byte_cache()
+        .lock()
+        .ok()?
+        .entries
+        .get(key.as_ref())
+        .map(|bytes| bytes.as_ref().clone())
 }
 
-pub(crate) fn cache_bytes(uri: String, bytes: Vec<u8>) {
-    if bytes.len() > IMAGE_CACHE_LIMIT {
+fn cached_bytes_arc(key: &str) -> Option<Arc<Vec<u8>>> {
+    byte_cache().lock().ok()?.entries.get(key).cloned()
+}
+
+pub(crate) fn remove_cached_bytes(uri: &str) {
+    let key = cache_key(uri);
+    if let Some(cache) = IMAGE_BYTES.get() {
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(old_bytes) = guard.entries.remove(key.as_ref()) {
+                guard.byte_count = guard.byte_count.saturating_sub(old_bytes.len());
+                guard.insertion_order.retain(|entry| entry != key.as_ref());
+            }
+        }
+    }
+}
+
+fn cache_bytes_arc(uri: String, bytes: Arc<Vec<u8>>) {
+    if bytes.is_empty() || bytes.len() > IMAGE_CACHE_LIMIT {
         return;
     }
     let key = cache_key(&uri).into_owned();
@@ -154,6 +201,10 @@ pub(crate) fn cache_bytes(uri: String, bytes: Vec<u8>) {
         cache.insertion_order.push_back(key.clone());
         cache.entries.insert(key, bytes);
     }
+}
+
+pub(crate) fn cache_bytes(uri: String, bytes: Vec<u8>) {
+    cache_bytes_arc(uri, Arc::new(bytes));
 }
 
 #[derive(Clone)]
@@ -187,8 +238,8 @@ impl InFlightLeaderGuard {
     fn finish(mut self, result: Result<HttpImageResponse, String>) {
         self.finished = true;
         if let Ok(response) = &result {
-            if response.status.is_success() {
-                cache_bytes(self.key.clone(), (*response.body).clone());
+            if response.status.is_success() && !response.body.is_empty() {
+                cache_bytes_arc(self.key.clone(), response.body.clone());
             }
         }
         let waiters = in_flight_http()
@@ -227,14 +278,14 @@ async fn fetch_http_image(
 ) -> Result<HttpImageResponse, String> {
     let key = cache_key(uri).into_owned();
     loop {
-        if let Some(bytes) = cached_bytes(&key) {
+        if let Some(bytes) = cached_bytes_arc(&key) {
             let len = bytes.len() as i64;
             if let Some(cb) = progress.as_mut() {
                 cb(len, len);
             }
             return Ok(HttpImageResponse {
                 status: StatusCode::OK,
-                body: Arc::new(bytes),
+                body: bytes,
                 total_bytes: len,
             });
         }
@@ -279,11 +330,11 @@ async fn fetch_http_image(
 
         // Re-check after claiming leadership in case a prior leader populated
         // the byte cache right before releasing its in-flight slot.
-        if let Some(bytes) = cached_bytes(&key) {
+        if let Some(bytes) = cached_bytes_arc(&key) {
             let len = bytes.len() as i64;
             let response = HttpImageResponse {
                 status: StatusCode::OK,
-                body: Arc::new(bytes),
+                body: bytes,
                 total_bytes: len,
             };
             guard.finish(Ok(response.clone()));
@@ -389,8 +440,38 @@ impl HttpClient for CoalescingImageHttpClient {
 
 /// Wraps `inner` so GPUI `ImageAssetLoader` GETs share the same byte cache and
 /// in-flight coalescing map as Fabric's `ImageManager` (`image_loader`).
+///
+/// Caches wrappers per `inner` instance and returns `inner` unchanged if it is
+/// already a `CoalescingImageHttpClient`, preventing recursive-wrap deadlock
+/// and per-miss allocations.
 pub(crate) fn shared_http_client(inner: Arc<dyn HttpClient>) -> Arc<dyn HttpClient> {
-    Arc::new(CoalescingImageHttpClient { inner })
+    type Entry = (
+        std::sync::Weak<dyn HttpClient>,
+        Arc<CoalescingImageHttpClient>,
+    );
+    static WRAPPERS: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
+    let cache = WRAPPERS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|(weak_inner, _)| weak_inner.strong_count() > 0);
+    for (weak_inner, wrapped) in guard.iter() {
+        let wrapped_dyn: Arc<dyn HttpClient> = wrapped.clone();
+        if Arc::ptr_eq(&wrapped_dyn, &inner) {
+            return inner;
+        }
+        if weak_inner
+            .upgrade()
+            .is_some_and(|existing| Arc::ptr_eq(&existing, &inner))
+        {
+            return wrapped_dyn;
+        }
+    }
+    let wrapped = Arc::new(CoalescingImageHttpClient {
+        inner: inner.clone(),
+    });
+    guard.push((Arc::downgrade(&inner), wrapped.clone()));
+    wrapped
 }
 
 enum ImageDispatch {
@@ -510,11 +591,14 @@ async fn load_dimensions(
         ffi::rn_gpui_on_image_progress(request_id, loaded, total);
     })
     .await?;
-    image::ImageReader::new(Cursor::new(bytes))
+    let parsed = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|error| error.to_string())?
-        .into_dimensions()
         .map_err(|error| error.to_string())
+        .and_then(|reader| reader.into_dimensions().map_err(|error| error.to_string()));
+    if parsed.is_err() {
+        remove_cached_bytes(uri);
+    }
+    parsed
 }
 
 /// The encoded bytes of an image source: a `data:` URI, a file, a Metro asset
@@ -876,5 +960,135 @@ mod tests {
             png
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn empty_200_ok_response_is_not_cached() {
+        use gpui::http_client::{FakeHttpClient, HttpClient, Response};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let png = vec![0x89, 0x50, 0x4e, 0x47, 1, 1, 1, 1];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client: Arc<dyn HttpClient> = FakeHttpClient::create({
+            let png = png.clone();
+            let calls = calls.clone();
+            move |_| {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = png.clone();
+                async move {
+                    if attempt == 1 {
+                        Ok(Response::builder()
+                            .status(200)
+                            .body(Vec::<u8>::new().into())
+                            .unwrap())
+                    } else {
+                        Ok(Response::builder().status(200).body(body.into()).unwrap())
+                    }
+                }
+            }
+        });
+
+        let url = "https://coalesce.test/empty-200-ok.png";
+        let first = futures::executor::block_on(super::load_bytes(url, client.clone()))
+            .expect("empty 200 returns empty bytes");
+        assert!(first.is_empty());
+        assert!(
+            super::cached_bytes(url).is_none(),
+            "0-byte 200 OK body must never be cached in IMAGE_BYTES"
+        );
+
+        let second = futures::executor::block_on(super::load_bytes(url, client))
+            .expect("second attempt fetches valid bytes");
+        assert_eq!(second, png);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn pathless_urls_canonicalize_and_coalesce_across_image_loader_and_shared_client() {
+        use futures::AsyncReadExt;
+        use gpui::http_client::{FakeHttpClient, HttpClient, Response};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let png = vec![0x89, 0x50, 0x4e, 0x47, 7, 7, 7, 7];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client: Arc<dyn HttpClient> = FakeHttpClient::create({
+            let png = png.clone();
+            let calls = calls.clone();
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let body = png.clone();
+                async move { Ok(Response::builder().status(200).body(body.into()).unwrap()) }
+            }
+        });
+
+        let raw_url = "https://pathless-coalesce.test?id=42";
+        let first = futures::executor::block_on(super::load_bytes(raw_url, client.clone()))
+            .expect("load_bytes succeeded");
+        assert_eq!(first, png);
+
+        // `http::Request::get` normalizes pathless URLs to `https://pathless-coalesce.test/?id=42`.
+        let shared = super::shared_http_client(client);
+        let second = futures::executor::block_on(async {
+            let mut resp = shared
+                .get(raw_url, ().into(), true)
+                .await
+                .expect("shared client succeeded");
+            let mut buf = Vec::new();
+            resp.body_mut().read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+        assert_eq!(second, png);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "pathless URL must share cache key between image_loader and CoalescingImageHttpClient"
+        );
+    }
+
+    #[test]
+    fn shared_http_client_guards_against_double_wrapping_and_reuses_wrapper() {
+        use futures::AsyncReadExt;
+        use gpui::http_client::{FakeHttpClient, HttpClient, Response};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let png = vec![0x89, 0x50, 0x4e, 0x47, 5, 5, 5, 5];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let base: Arc<dyn HttpClient> = FakeHttpClient::create({
+            let png = png.clone();
+            let calls = calls.clone();
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let body = png.clone();
+                async move { Ok(Response::builder().status(200).body(body.into()).unwrap()) }
+            }
+        });
+
+        let wrapped1 = super::shared_http_client(base.clone());
+        let wrapped2 = super::shared_http_client(base);
+        assert!(
+            Arc::ptr_eq(&wrapped1, &wrapped2),
+            "wrapping the same base client must reuse the cached wrapper"
+        );
+
+        let double_wrapped = super::shared_http_client(wrapped1.clone());
+        assert!(
+            Arc::ptr_eq(&wrapped1, &double_wrapped),
+            "passing an already-wrapped client must return it unchanged instead of double-wrapping"
+        );
+
+        let body = futures::executor::block_on(async {
+            let mut resp = double_wrapped
+                .get("https://double-wrap-guard.test/a.png", ().into(), true)
+                .await
+                .expect("request through guarded wrapper must not deadlock");
+            let mut buf = Vec::new();
+            resp.body_mut().read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+        assert_eq!(body, png);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

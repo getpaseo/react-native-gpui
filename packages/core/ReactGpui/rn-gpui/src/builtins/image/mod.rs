@@ -41,6 +41,7 @@ pub(crate) fn clear_processed_cache() {
 
 pub(crate) fn on_node_removed(tag: i32, cx: &mut App) {
     data_uri::release_node(tag, None, cx);
+    processed::release_node(tag);
     cache::release_node(tag, cx);
     flush_dropped(None, cx);
 }
@@ -140,11 +141,11 @@ fn plain_placeholder(
 }
 
 /// The image at its natural size, repeated across the box.
-fn tiled(uri: String, tint: u32, blur: f32) -> AnyElement {
+fn tiled(uri: String, tint: u32, blur: f32, tag: Option<i32>) -> AnyElement {
     gpui::canvas(
         |_, _, _| (),
         move |bounds, (), window, cx| {
-            let Some(Ok(image)) = processed::image(&uri, tint, blur, window, cx) else {
+            let Some(Ok(image)) = processed::image(&uri, tint, blur, tag, window, cx) else {
                 return;
             };
             let size = image.size(0);
@@ -221,7 +222,7 @@ fn element(
         if let Some(tag) = tag {
             data_uri::release_node(tag, Some(window), cx);
         }
-        return Some(tiled(uri.to_owned(), tint, blur));
+        return Some(tiled(uri.to_owned(), tint, blur, tag));
     }
     let fit = fit_for(resize_mode);
     let image_cache = cache::BoundedImageCache::shared(cx);
@@ -231,9 +232,12 @@ fn element(
         }
         let uri = uri.to_owned();
         gpui::img(move |window: &mut Window, cx: &mut App| {
-            processed::image(&uri, tint, blur, window, cx)
+            processed::image(&uri, tint, blur, tag, window, cx)
         })
     } else {
+        if let Some(tag) = tag {
+            processed::release_node(tag);
+        }
         shown.extend(shared_resource(uri));
         plain(uri, tag, &image_cache, window, cx)?
     };

@@ -559,4 +559,85 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn cross_host_request_is_not_starved_by_24_stalled_requests_to_another_host() {
+        install();
+        let error = rn_gpui_sys::ffi::rn_gpui_network_configure("direct", "", "", "");
+        assert_eq!(error, "");
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").expect("bind stalled server A");
+        let addr_a = listener_a.local_addr().expect("addr A");
+        let stop_a = Arc::new(AtomicBool::new(false));
+        let stop_a_thread = stop_a.clone();
+        let sockets_a = Arc::new(Mutex::new(Vec::<TcpStream>::new()));
+        let sockets_a_thread = sockets_a.clone();
+        let server_a = std::thread::spawn(move || {
+            for incoming in listener_a.incoming() {
+                if stop_a_thread.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(stream) = incoming {
+                    sockets_a_thread.lock().unwrap().push(stream);
+                }
+            }
+        });
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").expect("bind fast server B");
+        let addr_b = listener_b.local_addr().expect("addr B");
+        let server_b = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_b.accept() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone B"));
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let reply = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfast";
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+
+        let client = Arc::new(RnHttpClient::new());
+        // Poll 24 stalled futures once so all 24 enter the C++ multi pool.
+        let mut stalled_futures: Vec<_> = (0..24)
+            .map(|i| {
+                let request = http::Request::get(format!("http://{addr_a}/hang/{i}"))
+                    .body(AsyncBody::empty())
+                    .expect("build hung request");
+                client.send(request)
+            })
+            .collect();
+        futures::executor::block_on(async {
+            use futures::future::FutureExt;
+            for fut in &mut stalled_futures {
+                assert!(fut.as_mut().now_or_never().is_none());
+            }
+
+            let start = std::time::Instant::now();
+            let req_b = http::Request::get(format!("http://{addr_b}/fast"))
+                .body(AsyncBody::empty())
+                .expect("build fast request");
+            let resp = client.send(req_b).await.expect("fast host B must succeed");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut body = String::new();
+            resp.into_body()
+                .read_to_string(&mut body)
+                .await
+                .expect("read body B");
+            assert_eq!(body, "fast");
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "fast host B was starved behind stalled host A ({:?})",
+                start.elapsed()
+            );
+        });
+
+        // Dropping stalled futures cancels them via PendingRequestGuard.
+        drop(stalled_futures);
+        stop_a.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr_a);
+        let _ = server_a.join();
+        let _ = server_b.join();
+        sockets_a.lock().unwrap().clear();
+    }
 }

@@ -42,8 +42,17 @@ struct HttpBridgeInFlight {
   std::unique_ptr<http::IRequestToken> token;
 };
 
-std::mutex g_requestsMutex;
-std::map<std::uint64_t, std::shared_ptr<HttpBridgeInFlight>> g_requests;
+struct HttpBridgeRegistry {
+  std::mutex mutex;
+  std::map<std::uint64_t, std::shared_ptr<HttpBridgeInFlight>> requests;
+};
+
+// Immortal singleton: `onResponseComplete` runs on the detached `CURLM` thread
+// and may outlive normal C++ static destructors at exit.
+HttpBridgeRegistry& bridgeRegistry() {
+  static auto* registry = new HttpBridgeRegistry();
+  return *registry;
+}
 
 /// "name: value" lines, newline separated. One string rather than a cxx struct:
 /// header maps are small and this crosses the boundary rarely.
@@ -99,8 +108,9 @@ void rn_gpui_http_request(
     ::rust::Str body) {
   auto state = std::make_shared<HttpBridgeInFlight>();
   {
-    std::lock_guard<std::mutex> lock(g_requestsMutex);
-    g_requests[request_id] = state;
+    auto& registry = bridgeRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.requests[request_id] = state;
   }
 
   const std::string methodText(method.data(), method.size());
@@ -130,8 +140,9 @@ void rn_gpui_http_request(
   callbacks.onResponseComplete = [request_id, state, result](
                                      std::string error, bool /*timeoutError*/) {
     {
-      std::lock_guard<std::mutex> lock(g_requestsMutex);
-      g_requests.erase(request_id);
+      auto& registry = bridgeRegistry();
+      std::lock_guard<std::mutex> lock(registry.mutex);
+      registry.requests.erase(request_id);
     }
     bool wasCancelled = false;
     std::unique_ptr<http::IRequestToken> tokenToDrop;
@@ -192,11 +203,12 @@ void rn_gpui_http_request(
 void rn_gpui_http_request_cancel(std::uint64_t request_id) {
   std::shared_ptr<HttpBridgeInFlight> state;
   {
-    std::lock_guard<std::mutex> lock(g_requestsMutex);
-    const auto it = g_requests.find(request_id);
-    if (it != g_requests.end()) {
+    auto& registry = bridgeRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto it = registry.requests.find(request_id);
+    if (it != registry.requests.end()) {
       state = it->second;
-      g_requests.erase(it);
+      registry.requests.erase(it);
     }
   }
   if (!state) {

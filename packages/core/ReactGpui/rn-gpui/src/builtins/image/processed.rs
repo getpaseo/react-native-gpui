@@ -2,7 +2,7 @@
 //! blur has to be applied to the pixels, and a repeating image needs them to
 //! tile.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{App, ImageCacheError, RenderImage, Window};
@@ -27,8 +27,10 @@ struct CacheEntry {
 
 struct ProcessedImageCache {
     entries: HashMap<String, CacheEntry>,
+    mounted: HashMap<i32, String>,
     dropped: Vec<Arc<RenderImage>>,
     total_bytes: usize,
+    failed_count: usize,
     max_bytes: usize,
     max_entries: usize,
     clock: u64,
@@ -44,8 +46,10 @@ impl ProcessedImageCache {
     fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            mounted: HashMap::new(),
             dropped: Vec::new(),
             total_bytes: 0,
+            failed_count: 0,
             max_bytes,
             max_entries,
             clock: 0,
@@ -78,6 +82,7 @@ impl ProcessedImageCache {
 
     fn insert(&mut self, key: String, entry: Entry) {
         let bytes = entry_bytes(&entry);
+        let is_failed = matches!(entry, Entry::Failed(_));
         let stamp = self.tick();
         let keep_ptr = match &entry {
             Entry::Ready(image) => Some(Arc::as_ptr(image)),
@@ -85,7 +90,13 @@ impl ProcessedImageCache {
         };
         if let Some(previous) = self.entries.remove(&key) {
             self.total_bytes -= previous.bytes;
+            if matches!(previous.entry, Entry::Failed(_)) {
+                self.failed_count = self.failed_count.saturating_sub(1);
+            }
             self.queue_if_unreferenced(previous.entry, keep_ptr);
+        }
+        if is_failed {
+            self.failed_count += 1;
         }
         self.entries.insert(
             key.clone(),
@@ -97,6 +108,43 @@ impl ProcessedImageCache {
         );
         self.total_bytes += bytes;
         self.evict_excess(&key);
+    }
+
+    fn prune_unpinned_errors(&mut self) {
+        if self.failed_count == 0 {
+            return;
+        }
+        let pinned: HashSet<&str> = self.mounted.values().map(String::as_str).collect();
+        let stale: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(key, item)| {
+                matches!(item.entry, Entry::Failed(_)) && !pinned.contains(key.as_str())
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                if matches!(removed.entry, Entry::Failed(_)) {
+                    self.failed_count = self.failed_count.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    fn show(&mut self, tag: i32, key: Option<String>) {
+        if self.mounted.get(&tag).map(String::as_str) == key.as_deref() {
+            return;
+        }
+        self.prune_unpinned_errors();
+        let previous = match key {
+            Some(key) => self.mounted.insert(tag, key),
+            None => self.mounted.remove(&tag),
+        };
+        if previous.is_some() {
+            self.prune_unpinned_errors();
+        }
     }
 
     fn evict_excess(&mut self, keep_key: &str) {
@@ -114,6 +162,9 @@ impl ProcessedImageCache {
             };
             if let Some(removed) = self.entries.remove(&victim) {
                 self.total_bytes -= removed.bytes;
+                if matches!(removed.entry, Entry::Failed(_)) {
+                    self.failed_count = self.failed_count.saturating_sub(1);
+                }
                 self.queue_if_unreferenced(removed.entry, None);
             }
         }
@@ -129,9 +180,13 @@ impl ProcessedImageCache {
         for key in keys {
             if let Some(removed) = self.entries.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                if matches!(removed.entry, Entry::Failed(_)) {
+                    self.failed_count = self.failed_count.saturating_sub(1);
+                }
                 self.queue_if_unreferenced(removed.entry, None);
             }
         }
+        self.mounted.clear();
         self.entries.shrink_to_fit();
     }
 
@@ -169,6 +224,15 @@ pub(crate) fn clear_cache() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear_settled();
+    }
+}
+
+pub(crate) fn release_node(tag: i32) {
+    if let Some(cache) = CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .show(tag, None);
     }
 }
 
@@ -215,6 +279,7 @@ pub(crate) fn image(
     uri: &str,
     tint: u32,
     blur: f32,
+    tag: Option<i32>,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
@@ -223,6 +288,9 @@ pub(crate) fn image(
         let mut entries = cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tag) = tag {
+            entries.show(tag, Some(key.clone()));
+        }
         let result = match entries.get(&key) {
             Some(Entry::Ready(image)) => Some(Some(Ok(image.clone()))),
             Some(Entry::Failed(error)) => Some(Some(Err(ImageCacheError::Other(error.clone())))),
@@ -244,9 +312,13 @@ pub(crate) fn image(
     cx.spawn(async move |cx| {
         let loaded = match crate::image_loader::load_bytes(&uri, client).await {
             Ok(bytes) => {
-                executor
+                let decoded = executor
                     .spawn(async move { process(&bytes, tint, blur) })
-                    .await
+                    .await;
+                if decoded.is_err() {
+                    crate::image_loader::remove_cached_bytes(&uri);
+                }
+                decoded
             }
             Err(error) => Err(anyhow::anyhow!(error)),
         };
@@ -452,5 +524,34 @@ mod tests {
             !in_atlas_after,
             "evicted processed image must be removed from sprite atlas via drop_image"
         );
+    }
+
+    #[test]
+    fn processed_image_failed_entry_stays_pinned_while_mounted_and_prunes_on_unmount() {
+        let mut local = ProcessedImageCache::default();
+        let key = "https://images.test/tinted.png|4294901760|0".to_owned();
+
+        local.show(10, Some(key.clone()));
+        local.insert(
+            key.clone(),
+            Entry::Failed(Arc::new(anyhow::anyhow!("transient"))),
+        );
+        assert_eq!(local.failed_count, 1);
+
+        // While node 10 stays mounted, unrelated node changes must not prune the failed entry.
+        local.show(11, Some("other|0|0".to_owned()));
+        local.show(11, None);
+        assert!(
+            local.contains_key(&key),
+            "mounted processed image error must stay cached to avoid retry spin-loops"
+        );
+
+        // Unmounting node 10 prunes the unpinned failed entry so a remount retries.
+        local.show(10, None);
+        assert!(
+            !local.contains_key(&key),
+            "unmounting the last node showing a failed processed image must prune the error"
+        );
+        assert_eq!(local.failed_count, 0);
     }
 }
