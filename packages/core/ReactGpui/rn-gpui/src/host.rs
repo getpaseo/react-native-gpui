@@ -91,6 +91,7 @@ impl Host {
         }
         #[cfg(not(test))]
         {
+            crate::desktop::local_inspector::shutdown();
             {
                 let mut live = LIVE_HOST
                     .lock()

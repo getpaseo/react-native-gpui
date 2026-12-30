@@ -116,6 +116,45 @@ struct GpuiJsEngine {
   // makeRuntimeFactory; never called when the app turned the cache off. The
   // directory may not exist yet, and the engine must run without it.
   std::function<void(const std::string& directory)> setCodeCacheDirectory;
+
+  // Optional. Direct CDP session transport backed by the engine's native
+  // inspector (e.g. v8_inspector::V8Inspector). Lazily initialized on first
+  // connect and torn down when the last session disconnects so runtime cost
+  // is zero when off.
+  struct CdpInspector {
+    using SessionId = uint64_t;
+    using SendToClientFn = std::function<void(std::string_view utf8Json)>;
+    using OnDetachedFn = std::function<void()>;
+
+    // Opens a CDP session on the active runtime; returns 0 if no runtime is
+    // active.
+    std::function<SessionId(SendToClientFn onMessage, OnDetachedFn onDetached)>
+        connect;
+    // Dispatches a raw CDP JSON command to the session (thread-safe; uses
+    // RequestInterrupt on V8 so Debugger.pause breaks into tight JS loops).
+    std::function<void(SessionId sessionId, std::string utf8Json)> sendMessage;
+    // Closes a session; tears down underlying inspector state when the last
+    // session closes.
+    std::function<void(SessionId sessionId)> disconnect;
+    // Optional. Detaches all active sessions and exits any debugger pause loop
+    // before ReactHost tears down the JS thread (e.g. on Reload while paused).
+    std::function<void()> detachAll;
+  };
+  std::optional<CdpInspector> cdpInspector;
+
+  // Optional. Standalone JS sampling CPU profiler (independent of active CDP
+  // sessions).
+  struct CpuProfiler {
+    // Starts a named sampling profile at `samplingIntervalUs` (e.g. 100us).
+    // Returns false if no runtime is active.
+    std::function<bool(std::string title, int samplingIntervalUs)> start;
+    // Stops `title` and invokes `onDone(cpuProfileJson)` (empty string on
+    // error/reload).
+    std::function<
+        void(std::string title, std::function<void(std::string)> onDone)>
+        stop;
+  };
+  std::optional<CpuProfiler> cpuProfiler;
 };
 
 // Called by engine packages from their registration function. Throws

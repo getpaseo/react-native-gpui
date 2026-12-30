@@ -301,6 +301,64 @@ pub fn update_item(cx: &mut App, id: &str, patch: &Value) -> DesktopResult {
     Ok(json!({"id": id}))
 }
 
+fn inspector_toggle_label(running_port: Option<u16>) -> String {
+    match running_port {
+        Some(port) => format!("Stop JS Inspector (127.0.0.1:{port})"),
+        None => "Start JS Inspector (CDP)".to_string(),
+    }
+}
+
+fn apply_local_inspector_state_to_nodes(
+    items: &mut [MenuNode],
+    running_port: Option<u16>,
+    supported: bool,
+) -> bool {
+    let mut changed = false;
+    if let Some(toggle) = find_item_mut(items, crate::desktop::dev_menu::TOGGLE_INSPECTOR) {
+        let label = inspector_toggle_label(running_port);
+        let checked = running_port.is_some();
+        let enabled = running_port.is_some() || supported;
+        if toggle.label != label || toggle.checked != checked || toggle.enabled != enabled {
+            toggle.label = label;
+            toggle.checked = checked;
+            toggle.enabled = enabled;
+            changed = true;
+        }
+    }
+    if let Some(copy) = find_item_mut(items, crate::desktop::dev_menu::COPY_INSPECTOR_URL) {
+        let enabled = running_port.is_some();
+        if copy.enabled != enabled {
+            copy.enabled = enabled;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Updates any `dev:toggleInspector` and `dev:copyInspectorUrl` items in the
+/// active application menu (and rebuilds the default Developer submenu when
+/// present) to match the live local inspector state.
+#[cfg(feature = "local-inspector")]
+pub fn sync_local_inspector_items(cx: &mut App, running_port: Option<u16>, supported: bool) {
+    if cx.try_global::<AppMenuGlobal>().is_none() {
+        return;
+    }
+    let has_standard_help = {
+        let state = &mut cx.global_mut::<AppMenuGlobal>().0;
+        let updated_explicit =
+            apply_local_inspector_state_to_nodes(&mut state.model.items, running_port, supported);
+        let standard_help = state
+            .model
+            .items
+            .iter()
+            .any(|node| matches!(node, MenuNode::StandardMenu(MenuRole::HelpMenu)));
+        updated_explicit || (standard_help && dev_menu_enabled(cx))
+    };
+    if has_standard_help {
+        schedule_rebuild(cx);
+    }
+}
+
 /// Shows or hides the in-window menu bar of one window.
 ///
 /// Windows detaches the `muda` menu from the HWND rather than destroying it: the
@@ -485,37 +543,62 @@ pub fn standard_menu_nodes(role: MenuRole, app_name: &str, dev_menu: bool) -> Ve
         MenuRole::HelpMenu => {
             let mut nodes = Vec::new();
             if dev_menu {
+                let mut dev_items: Vec<MenuNode> = [
+                    (crate::desktop::dev_menu::RELOAD, "Reload"),
+                    (crate::desktop::dev_menu::OPEN_DEVTOOLS, "Open DevTools"),
+                    (
+                        crate::desktop::dev_menu::ELEMENT_INSPECTOR,
+                        "Toggle Element Inspector",
+                    ),
+                    (
+                        crate::desktop::dev_menu::PERF_MONITOR,
+                        "Toggle Perf Monitor",
+                    ),
+                    (crate::desktop::dev_menu::FAST_REFRESH, "Fast Refresh"),
+                ]
+                .into_iter()
+                .map(|(id, label)| {
+                    MenuNode::Item(MenuItemDef {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                        accelerator: None,
+                        enabled: true,
+                        checked: false,
+                        role: None,
+                        icon: None,
+                    })
+                })
+                .collect();
+                #[cfg(feature = "local-inspector")]
+                {
+                    let port = crate::desktop::local_inspector::running_port();
+                    let supported = crate::desktop::local_inspector::is_supported();
+                    dev_items.push(MenuNode::Separator);
+                    dev_items.push(MenuNode::Item(MenuItemDef {
+                        id: crate::desktop::dev_menu::TOGGLE_INSPECTOR.to_string(),
+                        label: inspector_toggle_label(port),
+                        accelerator: None,
+                        enabled: port.is_some() || supported,
+                        checked: port.is_some(),
+                        role: None,
+                        icon: None,
+                    }));
+                    dev_items.push(MenuNode::Item(MenuItemDef {
+                        id: crate::desktop::dev_menu::COPY_INSPECTOR_URL.to_string(),
+                        label: "Copy Inspector URL".to_string(),
+                        accelerator: None,
+                        enabled: port.is_some(),
+                        checked: false,
+                        role: None,
+                        icon: None,
+                    }));
+                }
                 nodes.push(MenuNode::Submenu(SubmenuDef {
                     id: Some("dev".to_string()),
                     label: "Developer".to_string(),
                     enabled: true,
                     icon: None,
-                    items: [
-                        (crate::desktop::dev_menu::RELOAD, "Reload"),
-                        (crate::desktop::dev_menu::OPEN_DEVTOOLS, "Open DevTools"),
-                        (
-                            crate::desktop::dev_menu::ELEMENT_INSPECTOR,
-                            "Toggle Element Inspector",
-                        ),
-                        (
-                            crate::desktop::dev_menu::PERF_MONITOR,
-                            "Toggle Perf Monitor",
-                        ),
-                        (crate::desktop::dev_menu::FAST_REFRESH, "Fast Refresh"),
-                    ]
-                    .into_iter()
-                    .map(|(id, label)| {
-                        MenuNode::Item(MenuItemDef {
-                            id: id.to_string(),
-                            label: label.to_string(),
-                            accelerator: None,
-                            enabled: true,
-                            checked: false,
-                            role: None,
-                            icon: None,
-                        })
-                    })
-                    .collect(),
+                    items: dev_items,
                 }));
             }
             nodes
@@ -598,7 +681,12 @@ pub fn default_accelerator(role: MenuRole) -> Option<&'static str> {
     })
 }
 
-fn apply(cx: &mut App, model: MenuModel, user_set: bool) -> Result<(), DesktopError> {
+fn apply(cx: &mut App, mut model: MenuModel, user_set: bool) -> Result<(), DesktopError> {
+    apply_local_inspector_state_to_nodes(
+        &mut model.items,
+        crate::desktop::local_inspector::running_port(),
+        crate::desktop::local_inspector::is_supported(),
+    );
     let app_name = app_name(cx);
     let menus = build_menus(&model, &app_name, dev_menu_enabled(cx));
     let bindings = collect_bindings(dev_menu_enabled(cx), &model);
@@ -640,6 +728,7 @@ fn apply(cx: &mut App, model: MenuModel, user_set: bool) -> Result<(), DesktopEr
     state.bindings = bindings;
     state.accelerators = accelerators;
     state.rebuild_scheduled = false;
+    cx.refresh_windows();
     Ok(())
 }
 
@@ -798,6 +887,7 @@ fn schedule_rebuild(cx: &mut App) {
                 rebuild_now(cx);
             }
         });
+        window.refresh();
     });
 }
 
@@ -1302,7 +1392,7 @@ fn build_items(items: &[MenuNode]) -> Vec<MenuItem> {
 
 fn dev_menu_items() -> Vec<MenuItem> {
     use crate::desktop::dev_menu as dev;
-    [
+    let mut items: Vec<MenuItem> = [
         (dev::RELOAD, "Reload", false),
         (dev::OPEN_DEVTOOLS, "Open DevTools", false),
         (dev::ELEMENT_INSPECTOR, "Toggle Element Inspector", false),
@@ -1317,7 +1407,33 @@ fn dev_menu_items() -> Vec<MenuItem> {
         )
         .checked(checked)
     })
-    .collect()
+    .collect();
+    #[cfg(feature = "local-inspector")]
+    {
+        let port = crate::desktop::local_inspector::running_port();
+        let supported = crate::desktop::local_inspector::is_supported();
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::action(
+                SharedString::from(inspector_toggle_label(port)),
+                MenuAccelerator {
+                    id: dev::TOGGLE_INSPECTOR.to_string(),
+                },
+            )
+            .checked(port.is_some())
+            .disabled(!(port.is_some() || supported)),
+        );
+        items.push(
+            MenuItem::action(
+                SharedString::from("Copy Inspector URL"),
+                MenuAccelerator {
+                    id: dev::COPY_INSPECTOR_URL.to_string(),
+                },
+            )
+            .disabled(port.is_none()),
+        );
+    }
+    items
 }
 
 fn build_item(item: &MenuItemDef) -> MenuItem {
@@ -1672,6 +1788,8 @@ mod tests {
             dev::ELEMENT_INSPECTOR,
             dev::PERF_MONITOR,
             dev::FAST_REFRESH,
+            dev::TOGGLE_INSPECTOR,
+            dev::COPY_INSPECTOR_URL,
         ] {
             assert_eq!(accelerator_action(id), AcceleratorAction::Dev(id.into()));
         }

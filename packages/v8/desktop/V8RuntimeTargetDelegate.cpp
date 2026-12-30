@@ -1,16 +1,14 @@
 #include "V8RuntimeTargetDelegate.h"
+#include "V8InspectorHost.h"
 #include "V8RuntimeInternal.h"
 
 #include <folly/dynamic.h>
 #include <folly/json.h>
-#include <jsinspector-modern/FallbackRuntimeTargetDelegate.h>
 #include <jsinspector-modern/RuntimeAgentDelegate.h>
 #include <jsinspector-modern/SessionState.h>
 #include <jsinspector-modern/cdp/CdpJson.h>
 #include <oscompat/OSCompat.h>
-#ifdef RN_GPUI_V8_ENABLE_INSPECTOR
 #include <v8-inspector.h>
-#endif
 #include <v8-profiler.h>
 #include <v8.h>
 
@@ -18,7 +16,6 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <future>
@@ -37,280 +34,73 @@ namespace {
 constexpr const char* kSamplingProfileTitle = "rn-gpui-sampling";
 constexpr int kSamplingIntervalUs = 100; // 10 kHz, matching Hermes.
 
-#ifdef RN_GPUI_V8_ENABLE_INSPECTOR
-constexpr int kContextGroupId = 1;
-
-v8_inspector::StringView toStringView(
-    std::string_view utf8,
-    std::u16string& utf16Storage) {
-  bool ascii = true;
-  for (unsigned char c : utf8) {
-    if (c >= 0x80) {
-      ascii = false;
-      break;
+struct StringPoolRawProfile final : jsinspector::tracing::RawRuntimeProfile {
+  std::deque<std::string> strings;
+  std::string_view intern(const char* str) {
+    if (str == nullptr || str[0] == '\0') {
+      return {};
     }
+    strings.emplace_back(str);
+    return strings.back();
   }
-  if (ascii) {
-    return v8_inspector::StringView(
-        reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size());
-  }
-
-  utf16Storage.clear();
-  utf16Storage.reserve(utf8.size());
-  const auto* bytes = reinterpret_cast<const uint8_t*>(utf8.data());
-  size_t i = 0;
-  const size_t len = utf8.size();
-  while (i < len) {
-    uint32_t cp = 0;
-    uint8_t b0 = bytes[i];
-    if (b0 < 0x80) {
-      cp = b0;
-      i += 1;
-    } else if (
-        (b0 & 0xE0) == 0xC0 && i + 1 < len && (bytes[i + 1] & 0xC0) == 0x80) {
-      cp = ((b0 & 0x1F) << 6) | (bytes[i + 1] & 0x3F);
-      if (cp < 0x80)
-        cp = 0xFFFD;
-      i += 2;
-    } else if (
-        (b0 & 0xF0) == 0xE0 && i + 2 < len && (bytes[i + 1] & 0xC0) == 0x80 &&
-        (bytes[i + 2] & 0xC0) == 0x80) {
-      cp = ((b0 & 0x0F) << 12) | ((bytes[i + 1] & 0x3F) << 6) |
-          (bytes[i + 2] & 0x3F);
-      if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))
-        cp = 0xFFFD;
-      i += 3;
-    } else if (
-        (b0 & 0xF8) == 0xF0 && i + 3 < len && (bytes[i + 1] & 0xC0) == 0x80 &&
-        (bytes[i + 2] & 0xC0) == 0x80 && (bytes[i + 3] & 0xC0) == 0x80) {
-      cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3F) << 12) |
-          ((bytes[i + 2] & 0x3F) << 6) | (bytes[i + 3] & 0x3F);
-      if (cp < 0x10000 || cp > 0x10FFFF)
-        cp = 0xFFFD;
-      i += 4;
-    } else {
-      cp = 0xFFFD;
-      i += 1;
-    }
-
-    if (cp <= 0xFFFF) {
-      utf16Storage.push_back(static_cast<char16_t>(cp));
-    } else {
-      cp -= 0x10000;
-      utf16Storage.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
-      utf16Storage.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
-    }
-  }
-  return v8_inspector::StringView(
-      reinterpret_cast<const uint16_t*>(utf16Storage.data()),
-      utf16Storage.size());
-}
-
-void appendUtf8CodePoint(std::string& out, uint32_t cp) {
-  if (cp <= 0x7F) {
-    out.push_back(static_cast<char>(cp));
-  } else if (cp <= 0x7FF) {
-    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-  } else if (cp <= 0xFFFF) {
-    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-  } else {
-    out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-  }
-}
-
-std::string toUtf8(const v8_inspector::StringView& view) {
-  std::string out;
-  const size_t len = view.length();
-  if (len == 0) {
-    return out;
-  }
-  if (view.is8Bit()) {
-    out.reserve(len);
-    const uint8_t* chars = view.characters8();
-    for (size_t i = 0; i < len; ++i) {
-      appendUtf8CodePoint(out, chars[i]);
-    }
-    return out;
-  }
-
-  out.reserve(len);
-  const uint16_t* chars = view.characters16();
-  for (size_t i = 0; i < len; ++i) {
-    uint32_t c = chars[i];
-    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
-      uint32_t low = chars[i + 1];
-      if (low >= 0xDC00 && low <= 0xDFFF) {
-        c = 0x10000 + (((c - 0xD800) << 10) | (low - 0xDC00));
-        ++i;
-      } else {
-        c = 0xFFFD;
-      }
-    } else if (c >= 0xD800 && c <= 0xDFFF) {
-      c = 0xFFFD;
-    }
-    appendUtf8CodePoint(out, c);
-  }
-  return out;
-}
-#endif // RN_GPUI_V8_ENABLE_INSPECTOR
-
-class V8SamplingProfilerHelper {
- public:
-  explicit V8SamplingProfilerHelper(jsi::Runtime& runtime)
-      : runtime_(runtime) {}
-
-  void disposeLocked() {
-    if (cpuProfiler_ == nullptr) {
-      return;
-    }
-    if (active_) {
-      v8::Isolate* isolate = v8::Isolate::GetCurrent();
-      if (isolate != nullptr) {
-        v8::Local<v8::String> title =
-            v8::String::NewFromUtf8(isolate, kSamplingProfileTitle)
-                .ToLocalChecked();
-        if (v8::CpuProfile* profile = cpuProfiler_->StopProfiling(title)) {
-          profile->Delete();
-        }
-      }
-      active_ = false;
-    }
-    cpuProfiler_->Dispose();
-    cpuProfiler_ = nullptr;
-  }
-
-  void start() {
-    withV8Scope(runtime_, [this](v8::Isolate* isolate, v8::Local<v8::Context>) {
-      if (cpuProfiler_ == nullptr) {
-        cpuProfiler_ = v8::CpuProfiler::New(isolate);
-        cpuProfiler_->SetSamplingInterval(kSamplingIntervalUs);
-      }
-      v8::Local<v8::String> title =
-          v8::String::NewFromUtf8(isolate, kSamplingProfileTitle)
-              .ToLocalChecked();
-      cpuProfiler_->StartProfiling(
-          title, v8::CpuProfilingMode::kCallerLineNumbers, true);
-      active_ = true;
-    });
-  }
-
-  void stop() {
-    withV8Scope(runtime_, [this](v8::Isolate* isolate, v8::Local<v8::Context>) {
-      if (cpuProfiler_ == nullptr || !active_) {
-        return;
-      }
-      v8::Local<v8::String> title =
-          v8::String::NewFromUtf8(isolate, kSamplingProfileTitle)
-              .ToLocalChecked();
-      v8::CpuProfile* raw = cpuProfiler_->StopProfiling(title);
-      active_ = false;
-      if (raw != nullptr) {
-        lastProfile_ = convertProfile(raw);
-        raw->Delete();
-      }
-    });
-  }
-
-  jsinspector::tracing::RuntimeSamplingProfile collect() {
-    if (lastProfile_) {
-      auto result = std::move(*lastProfile_);
-      lastProfile_.reset();
-      return result;
-    }
-    return jsinspector::tracing::RuntimeSamplingProfile{
-        "V8",
-        jsinspector::tracing::ProcessId{static_cast<uint64_t>(
-            facebook::react::oscompat::getCurrentProcessId())},
-        {},
-        std::make_unique<jsinspector::tracing::RawRuntimeProfile>()};
-  }
-
- private:
-  struct StringPoolRawProfile final : jsinspector::tracing::RawRuntimeProfile {
-    std::deque<std::string> strings;
-    std::string_view intern(const char* str) {
-      if (str == nullptr || str[0] == '\0') {
-        return {};
-      }
-      strings.emplace_back(str);
-      return strings.back();
-    }
-  };
-
-  static jsinspector::tracing::RuntimeSamplingProfile convertProfile(
-      const v8::CpuProfile* raw) {
-    using Profile = jsinspector::tracing::RuntimeSamplingProfile;
-    using Frame = Profile::SampleCallStackFrame;
-    auto pool = std::make_unique<StringPoolRawProfile>();
-    const int sampleCount = raw->GetSamplesCount();
-    std::vector<Profile::Sample> samples;
-    samples.reserve(static_cast<size_t>(sampleCount));
-    const auto threadId = static_cast<jsinspector::tracing::ThreadId>(
-        facebook::react::oscompat::getCurrentThreadId());
-
-    for (int i = 0; i < sampleCount; ++i) {
-      uint64_t timestamp = static_cast<uint64_t>(raw->GetSampleTimestamp(i));
-      const v8::CpuProfileNode* node = raw->GetSample(i);
-      std::vector<Frame> callStack;
-      while (node != nullptr && node->GetParent() != nullptr) {
-        const auto sourceType = node->GetSourceType();
-        Frame::Kind kind = Frame::Kind::JSFunction;
-        if (sourceType == v8::CpuProfileNode::kBuiltin) {
-          kind = Frame::Kind::NativeFunction;
-        } else if (sourceType == v8::CpuProfileNode::kCallback) {
-          kind = Frame::Kind::HostFunction;
-        }
-        const int rawScriptId = node->GetScriptId();
-        uint32_t scriptId =
-            rawScriptId > 0 ? static_cast<uint32_t>(rawScriptId) : 0;
-        const int line = node->GetLineNumber();
-        const int col = node->GetColumnNumber();
-        std::string_view fnName = pool->intern(node->GetFunctionNameStr());
-        std::string_view url = pool->intern(node->GetScriptResourceNameStr());
-        callStack.push_back(Frame{
-            .kind = kind,
-            .scriptId = scriptId,
-            .functionName = fnName,
-            .scriptURL = url.empty() ? std::nullopt : std::optional(url),
-            .lineNumber =
-                line != v8::CpuProfileNode::kNoLineNumberInfo && line > 0
-                ? std::optional<uint32_t>(static_cast<uint32_t>(line - 1))
-                : std::nullopt,
-            .columnNumber =
-                col != v8::CpuProfileNode::kNoColumnNumberInfo && col > 0
-                ? std::optional<uint32_t>(static_cast<uint32_t>(col - 1))
-                : std::nullopt,
-        });
-        node = node->GetParent();
-      }
-      samples.emplace_back(timestamp, threadId, std::move(callStack));
-    }
-
-    return Profile{
-        "V8",
-        static_cast<jsinspector::tracing::ProcessId>(
-            facebook::react::oscompat::getCurrentProcessId()),
-        std::move(samples),
-        std::move(pool)};
-  }
-
-  jsi::Runtime& runtime_;
-  v8::CpuProfiler* cpuProfiler_{nullptr};
-  bool active_{false};
-  std::optional<jsinspector::tracing::RuntimeSamplingProfile> lastProfile_;
 };
 
-} // namespace
+jsinspector::tracing::RuntimeSamplingProfile convertSamplingProfile(
+    const v8::CpuProfile* raw) {
+  using Profile = jsinspector::tracing::RuntimeSamplingProfile;
+  using Frame = Profile::SampleCallStackFrame;
+  auto pool = std::make_unique<StringPoolRawProfile>();
+  const int sampleCount = raw->GetSamplesCount();
+  std::vector<Profile::Sample> samples;
+  samples.reserve(static_cast<size_t>(sampleCount));
+  const auto threadId = static_cast<jsinspector::tracing::ThreadId>(
+      facebook::react::oscompat::getCurrentThreadId());
 
-#ifdef RN_GPUI_V8_ENABLE_INSPECTOR
+  for (int i = 0; i < sampleCount; ++i) {
+    uint64_t timestamp = static_cast<uint64_t>(raw->GetSampleTimestamp(i));
+    const v8::CpuProfileNode* node = raw->GetSample(i);
+    std::vector<Frame> callStack;
+    while (node != nullptr && node->GetParent() != nullptr) {
+      const auto sourceType = node->GetSourceType();
+      Frame::Kind kind = Frame::Kind::JSFunction;
+      if (sourceType == v8::CpuProfileNode::kBuiltin) {
+        kind = Frame::Kind::NativeFunction;
+      } else if (sourceType == v8::CpuProfileNode::kCallback) {
+        kind = Frame::Kind::HostFunction;
+      }
+      const int rawScriptId = node->GetScriptId();
+      uint32_t scriptId =
+          rawScriptId > 0 ? static_cast<uint32_t>(rawScriptId) : 0;
+      const int line = node->GetLineNumber();
+      const int col = node->GetColumnNumber();
+      std::string_view fnName = pool->intern(node->GetFunctionNameStr());
+      std::string_view url = pool->intern(node->GetScriptResourceNameStr());
+      callStack.push_back(Frame{
+          .kind = kind,
+          .scriptId = scriptId,
+          .functionName = fnName,
+          .scriptURL = url.empty() ? std::nullopt : std::optional(url),
+          .lineNumber =
+              line != v8::CpuProfileNode::kNoLineNumberInfo && line > 0
+              ? std::optional<uint32_t>(static_cast<uint32_t>(line - 1))
+              : std::nullopt,
+          .columnNumber =
+              col != v8::CpuProfileNode::kNoColumnNumberInfo && col > 0
+              ? std::optional<uint32_t>(static_cast<uint32_t>(col - 1))
+              : std::nullopt,
+      });
+      node = node->GetParent();
+    }
+    samples.emplace_back(timestamp, threadId, std::move(callStack));
+  }
 
-namespace {
+  return Profile{
+      "V8",
+      static_cast<jsinspector::tracing::ProcessId>(
+          facebook::react::oscompat::getCurrentProcessId()),
+      std::move(samples),
+      std::move(pool)};
+}
 
 struct V8StackFrameData {
   std::string functionName;
@@ -469,117 +259,28 @@ class V8ExportedState final
   std::vector<uint8_t> bytes_;
 };
 
-struct SessionBox;
-class V8Channel;
-
-class V8InspectorState final
-    : public std::enable_shared_from_this<V8InspectorState> {
- public:
-  explicit V8InspectorState(jsi::Runtime& runtime)
-      : runtime_(runtime), samplingProfiler_(runtime) {}
-
-  void initializeLocked(v8::Isolate* isolate, v8::Local<v8::Context> ctx);
-
-  void teardownLocked(v8::Isolate* isolate, v8::Local<v8::Context> ctx);
-  void teardown();
-
-  void enqueueTask(
-      const facebook::react::RuntimeExecutor& runtimeExecutor,
-      std::function<void(v8::Isolate*, v8::Local<v8::Context>)> task);
-
-  void onForegroundTaskPosted();
-  void drainTasks();
-
-  void runMessageLoopOnPause();
-  void quitMessageLoopOnPause();
-
-  v8_inspector::V8Inspector* inspector() const {
-    return inspector_.get();
+V8InspectorHost::DispatchFn toDispatchFn(
+    const facebook::react::RuntimeExecutor& runtimeExecutor) {
+  if (!runtimeExecutor) {
+    return nullptr;
   }
+  return [runtimeExecutor](std::function<void()> fn) {
+    runtimeExecutor([fn = std::move(fn)](jsi::Runtime&) { fn(); });
+  };
+}
 
-  jsi::Runtime& runtime() {
-    return runtime_;
-  }
+struct DelegateSessionBox;
+class FuseboxChannel;
 
-  V8SamplingProfilerHelper& samplingProfiler() {
-    return samplingProfiler_;
-  }
-
-  void trackSession(const std::shared_ptr<SessionBox>& box);
-  void broadcastConsoleMessage(const folly::dynamic& params);
-
-  void setAlive(bool alive) {
-    std::lock_guard lock(queueMutex_);
-    alive_ = alive;
-  }
-
-  bool isShuttingDown() {
-    std::lock_guard lock(queueMutex_);
-    return shuttingDown_;
-  }
-
-  void markFuseboxConsoleActive() {
-    fuseboxConsoleActive_.store(true, std::memory_order_release);
-  }
-
-  bool isFuseboxConsoleActive() const {
-    return fuseboxConsoleActive_.load(std::memory_order_acquire);
-  }
-
-  std::mutex queueMutex_;
-  std::condition_variable pauseCv_;
-  std::deque<std::function<void(v8::Isolate*, v8::Local<v8::Context>)>>
-      inspectorTasks_;
-  std::vector<bool*> pauseQuitFlags_;
-  facebook::react::RuntimeExecutor lastRuntimeExecutor_;
-  bool drainScheduled_{false};
-  bool foregroundDrainScheduled_{false};
-  bool shuttingDown_{false};
-  bool alive_{true};
-  std::atomic<bool> fuseboxConsoleActive_{false};
-
- private:
-  jsi::Runtime& runtime_;
-  V8SamplingProfilerHelper samplingProfiler_;
-  std::unique_ptr<v8_inspector::V8InspectorClient> client_;
-  std::unique_ptr<v8_inspector::V8Inspector> inspector_;
-  std::vector<std::weak_ptr<SessionBox>> sessions_;
+struct DelegateSharedState {
+  std::shared_ptr<V8InspectorHost> host;
+  std::mutex sessionsMutex;
+  std::vector<std::weak_ptr<DelegateSessionBox>> sessions;
+  std::atomic<bool> fuseboxConsoleActive{false};
 };
 
-class V8InspectorClientImpl final : public v8_inspector::V8InspectorClient {
- public:
-  V8InspectorClientImpl(V8InspectorState& state, v8::Isolate* isolate)
-      : state_(state), isolate_(isolate) {}
-
-  void runMessageLoopOnPause(int /*contextGroupId*/) override {
-    state_.runMessageLoopOnPause();
-  }
-
-  void quitMessageLoopOnPause() override {
-    state_.quitMessageLoopOnPause();
-  }
-
-  v8::Local<v8::Context> ensureDefaultContextInGroup(
-      int contextGroupId) override {
-    if (contextGroupId == kContextGroupId) {
-      return isolate_->GetCurrentContext();
-    }
-    return v8::Local<v8::Context>();
-  }
-
-  double currentTimeMS() override {
-    return std::chrono::duration<double, std::milli>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
-  }
-
- private:
-  V8InspectorState& state_;
-  v8::Isolate* isolate_;
-};
-
-struct SessionBox {
-  std::shared_ptr<V8InspectorState> state;
+struct DelegateSessionBox {
+  std::shared_ptr<DelegateSharedState> shared;
   jsinspector::FrontendChannel frontendChannel;
   facebook::react::RuntimeExecutor runtimeExecutor;
   int32_t rnContextId{0};
@@ -587,13 +288,15 @@ struct SessionBox {
   bool runtimeDomainEnabled{false};
   std::mutex channelMutex;
   bool disconnected{false};
-  std::unique_ptr<V8Channel> channel;
+  bool inspectorAcquired{false};
+  std::unique_ptr<FuseboxChannel> channel;
   std::shared_ptr<v8_inspector::V8InspectorSession> session;
 };
 
-class V8Channel final : public v8_inspector::V8Inspector::Channel {
+class FuseboxChannel final : public v8_inspector::V8Inspector::Channel {
  public:
-  explicit V8Channel(std::shared_ptr<SessionBox> box) : box_(std::move(box)) {}
+  explicit FuseboxChannel(std::shared_ptr<DelegateSessionBox> box)
+      : box_(std::move(box)) {}
 
   void sendResponse(
       int callId,
@@ -601,7 +304,7 @@ class V8Channel final : public v8_inspector::V8Inspector::Channel {
     if (callId < 0 || !message) {
       return;
     }
-    deliver(toUtf8(message->string()));
+    deliver(inspectorStringViewToUtf8(message->string()));
   }
 
   void sendNotification(
@@ -609,7 +312,7 @@ class V8Channel final : public v8_inspector::V8Inspector::Channel {
     if (!message) {
       return;
     }
-    std::string utf8 = toUtf8(message->string());
+    std::string utf8 = inspectorStringViewToUtf8(message->string());
     // InstanceAgent emits Runtime.executionContextCreated / Destroyed with
     // React Native's executionContextDescription.id across reloads.
     if (utf8.find("\"method\":\"Runtime.executionContextCreated\"") !=
@@ -622,7 +325,8 @@ class V8Channel final : public v8_inspector::V8Inspector::Channel {
     }
     // RuntimeTargetConsole owns console forwarding and forwards into V8's
     // original console; drop V8's duplicate consoleAPICalled notification.
-    if (box_->state && box_->state->isFuseboxConsoleActive() &&
+    if (box_->shared &&
+        box_->shared->fuseboxConsoleActive.load(std::memory_order_acquire) &&
         utf8.find("\"method\":\"Runtime.consoleAPICalled\"") !=
             std::string::npos) {
       return;
@@ -661,248 +365,13 @@ class V8Channel final : public v8_inspector::V8Inspector::Channel {
     channel(json);
   }
 
-  std::shared_ptr<SessionBox> box_;
+  std::shared_ptr<DelegateSessionBox> box_;
 };
-
-void V8InspectorState::initializeLocked(
-    v8::Isolate* isolate,
-    v8::Local<v8::Context> ctx) {
-  client_ = std::make_unique<V8InspectorClientImpl>(*this, isolate);
-  inspector_ = v8_inspector::V8Inspector::create(isolate, client_.get());
-  std::u16string nameU16;
-  inspector_->contextCreated(v8_inspector::V8ContextInfo(
-      ctx, kContextGroupId, toStringView("main", nameU16)));
-  setForegroundTaskHook(
-      runtime_, [weakSelf = std::weak_ptr(shared_from_this())] {
-        if (auto self = weakSelf.lock()) {
-          self->onForegroundTaskPosted();
-        }
-      });
-}
-
-void V8InspectorState::teardownLocked(
-    v8::Isolate* /*isolate*/,
-    v8::Local<v8::Context> ctx) {
-  std::vector<std::weak_ptr<SessionBox>> sessions;
-  {
-    std::lock_guard lock(queueMutex_);
-    if (shuttingDown_) {
-      return;
-    }
-    shuttingDown_ = true;
-    alive_ = false;
-    for (bool* quit : pauseQuitFlags_) {
-      *quit = true;
-    }
-    pauseCv_.notify_all();
-    inspectorTasks_.clear();
-    lastRuntimeExecutor_ = nullptr;
-    sessions.swap(sessions_);
-  }
-
-  setForegroundTaskHook(runtime_, nullptr);
-
-  for (const auto& weakBox : sessions) {
-    if (auto box = weakBox.lock()) {
-      {
-        std::lock_guard lock(box->channelMutex);
-        box->disconnected = true;
-      }
-      if (box->session) {
-        box->session->stop();
-        box->session.reset();
-      }
-      box->channel.reset();
-    }
-  }
-
-  samplingProfiler_.disposeLocked();
-
-  if (inspector_) {
-    inspector_->contextDestroyed(ctx);
-    inspector_.reset();
-  }
-  client_.reset();
-}
-
-void V8InspectorState::teardown() {
-  bool alreadyDown = false;
-  {
-    std::lock_guard lock(queueMutex_);
-    alreadyDown = shuttingDown_ || !alive_;
-  }
-  if (alreadyDown) {
-    return;
-  }
-  withV8Scope(
-      runtime_, [this](v8::Isolate* isolate, v8::Local<v8::Context> ctx) {
-        teardownLocked(isolate, ctx);
-      });
-}
-
-void V8InspectorState::enqueueTask(
-    const facebook::react::RuntimeExecutor& runtimeExecutor,
-    std::function<void(v8::Isolate*, v8::Local<v8::Context>)> task) {
-  bool needSchedule = false;
-  {
-    std::lock_guard lock(queueMutex_);
-    if (shuttingDown_) {
-      return;
-    }
-    if (runtimeExecutor) {
-      lastRuntimeExecutor_ = runtimeExecutor;
-    }
-    inspectorTasks_.push_back(std::move(task));
-    if (!pauseQuitFlags_.empty()) {
-      pauseCv_.notify_one();
-      return;
-    }
-    if (!drainScheduled_) {
-      drainScheduled_ = true;
-      needSchedule = true;
-    }
-  }
-  if (needSchedule && runtimeExecutor) {
-    runtimeExecutor(
-        [weakSelf = std::weak_ptr(shared_from_this())](jsi::Runtime&) {
-          if (auto self = weakSelf.lock()) {
-            self->drainTasks();
-          }
-        });
-  }
-}
-
-void V8InspectorState::onForegroundTaskPosted() {
-  facebook::react::RuntimeExecutor executor;
-  {
-    std::lock_guard lock(queueMutex_);
-    if (shuttingDown_ || !pauseQuitFlags_.empty() ||
-        foregroundDrainScheduled_ || !lastRuntimeExecutor_) {
-      return;
-    }
-    foregroundDrainScheduled_ = true;
-    executor = lastRuntimeExecutor_;
-  }
-  executor([weakSelf = std::weak_ptr(shared_from_this())](jsi::Runtime& rt) {
-    if (auto self = weakSelf.lock()) {
-      std::lock_guard lock(self->queueMutex_);
-      self->foregroundDrainScheduled_ = false;
-      if (self->shuttingDown_) {
-        return;
-      }
-    }
-    rt.drainMicrotasks(0);
-  });
-}
-
-void V8InspectorState::drainTasks() {
-  for (;;) {
-    std::function<void(v8::Isolate*, v8::Local<v8::Context>)> task;
-    {
-      std::lock_guard lock(queueMutex_);
-      if (shuttingDown_ || inspectorTasks_.empty()) {
-        drainScheduled_ = false;
-        return;
-      }
-      task = std::move(inspectorTasks_.front());
-      inspectorTasks_.pop_front();
-    }
-    withV8Scope(
-        runtime_, [&task](v8::Isolate* isolate, v8::Local<v8::Context> ctx) {
-          task(isolate, ctx);
-        });
-  }
-}
-
-void V8InspectorState::runMessageLoopOnPause() {
-  bool quit = false;
-  std::unique_lock lock(queueMutex_);
-  if (shuttingDown_) {
-    return;
-  }
-  pauseQuitFlags_.push_back(&quit);
-  while (!quit && !shuttingDown_) {
-    while (!inspectorTasks_.empty() && !quit && !shuttingDown_) {
-      auto task = std::move(inspectorTasks_.front());
-      inspectorTasks_.pop_front();
-      lock.unlock();
-      // Already on JS thread inside V8 Scope; use isolate's current context.
-      v8::Isolate* isolate = v8::Isolate::GetCurrent();
-      v8::HandleScope handleScope(isolate);
-      v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
-      task(isolate, ctx);
-      lock.lock();
-    }
-    if (quit || shuttingDown_) {
-      break;
-    }
-    pauseCv_.wait(lock);
-  }
-  auto it = std::find(pauseQuitFlags_.begin(), pauseQuitFlags_.end(), &quit);
-  if (it != pauseQuitFlags_.end()) {
-    pauseQuitFlags_.erase(it);
-  }
-}
-
-void V8InspectorState::quitMessageLoopOnPause() {
-  std::lock_guard lock(queueMutex_);
-  if (!pauseQuitFlags_.empty()) {
-    *pauseQuitFlags_.back() = true;
-    pauseCv_.notify_all();
-  }
-}
-
-void V8InspectorState::trackSession(const std::shared_ptr<SessionBox>& box) {
-  std::lock_guard lock(queueMutex_);
-  sessions_.erase(
-      std::remove_if(
-          sessions_.begin(),
-          sessions_.end(),
-          [](const std::weak_ptr<SessionBox>& w) { return w.expired(); }),
-      sessions_.end());
-  sessions_.push_back(box);
-}
-
-void V8InspectorState::broadcastConsoleMessage(const folly::dynamic& params) {
-  std::vector<std::shared_ptr<SessionBox>> active;
-  {
-    std::lock_guard lock(queueMutex_);
-    if (shuttingDown_) {
-      return;
-    }
-    for (const auto& weakBox : sessions_) {
-      if (auto box = weakBox.lock()) {
-        active.push_back(std::move(box));
-      }
-    }
-  }
-  for (const auto& box : active) {
-    jsinspector::FrontendChannel channel;
-    bool enabled = false;
-    int32_t contextId = 1;
-    {
-      std::lock_guard lock(box->channelMutex);
-      if (box->disconnected || !box->runtimeDomainEnabled ||
-          !box->frontendChannel) {
-        continue;
-      }
-      channel = box->frontendChannel;
-      enabled = box->runtimeDomainEnabled;
-      contextId = box->rnContextId > 0 ? box->rnContextId : box->v8ContextId;
-    }
-    if (enabled && channel) {
-      folly::dynamic perSession = params;
-      perSession["executionContextId"] = contextId;
-      channel(jsinspector::cdp::jsonNotification(
-          "Runtime.consoleAPICalled", std::move(perSession)));
-    }
-  }
-}
 
 class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
  public:
   V8RuntimeAgentDelegate(
-      std::shared_ptr<V8InspectorState> state,
+      std::shared_ptr<DelegateSharedState> shared,
       jsinspector::FrontendChannel frontendChannel,
       jsinspector::SessionState& sessionState,
       std::unique_ptr<RuntimeAgentDelegate::ExportedState>
@@ -910,13 +379,24 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
       const jsinspector::ExecutionContextDescription&
           executionContextDescription,
       facebook::react::RuntimeExecutor runtimeExecutor)
-      : box_(std::make_shared<SessionBox>()) {
-    box_->state = state;
+      : box_(std::make_shared<DelegateSessionBox>()) {
+    box_->shared = shared;
     box_->frontendChannel = std::move(frontendChannel);
     box_->runtimeExecutor = std::move(runtimeExecutor);
     box_->rnContextId = executionContextDescription.id;
     box_->runtimeDomainEnabled = sessionState.isRuntimeDomainEnabled;
-    state->trackSession(box_);
+    {
+      std::lock_guard lock(shared->sessionsMutex);
+      shared->sessions.erase(
+          std::remove_if(
+              shared->sessions.begin(),
+              shared->sessions.end(),
+              [](const std::weak_ptr<DelegateSessionBox>& w) {
+                return w.expired();
+              }),
+          shared->sessions.end());
+      shared->sessions.push_back(box_);
+    }
 
     std::vector<uint8_t> restoredState;
     if (auto* exported =
@@ -927,13 +407,13 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
     bool enableDebugger = sessionState.isDebuggerDomainEnabled;
 
     auto box = box_;
-    state->enqueueTask(
-        box_->runtimeExecutor,
+    shared->host->enqueueTask(
         [box,
          restoredState = std::move(restoredState),
          enableRuntime,
-         enableDebugger](v8::Isolate*, v8::Local<v8::Context> ctx) {
-          if (box->state->isShuttingDown()) {
+         enableDebugger](
+            v8::Isolate* isolate, v8::Local<v8::Context> ctx, bool) {
+          if (box->shared->host->isShuttingDown()) {
             return;
           }
           {
@@ -942,20 +422,19 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
               return;
             }
           }
-          v8_inspector::V8Inspector* inspector = box->state->inspector();
-          if (inspector == nullptr) {
-            return;
-          }
+          v8_inspector::V8Inspector* inspector =
+              box->shared->host->acquireInspectorUserLocked(isolate, ctx);
+          box->inspectorAcquired = true;
           box->v8ContextId =
               v8_inspector::V8ContextInfo::executionContextId(ctx);
-          box->channel = std::make_unique<V8Channel>(box);
+          box->channel = std::make_unique<FuseboxChannel>(box);
           v8_inspector::StringView stateView;
           if (!restoredState.empty()) {
             stateView = v8_inspector::StringView(
                 restoredState.data(), restoredState.size());
           }
           box->session = inspector->connectShared(
-              kContextGroupId,
+              V8InspectorHost::kContextGroupId,
               box->channel.get(),
               stateView,
               v8_inspector::V8Inspector::kFullyTrusted,
@@ -963,16 +442,18 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
           if (restoredState.empty()) {
             if (enableRuntime) {
               std::u16string u16;
-              box->session->dispatchProtocolMessage(
-                  toStringView(R"({"id":-1,"method":"Runtime.enable"})", u16));
+              box->session->dispatchProtocolMessage(toInspectorStringView(
+                  R"({"id":-1,"method":"Runtime.enable"})", u16));
             }
             if (enableDebugger) {
               std::u16string u16;
-              box->session->dispatchProtocolMessage(
-                  toStringView(R"({"id":-2,"method":"Debugger.enable"})", u16));
+              box->session->dispatchProtocolMessage(toInspectorStringView(
+                  R"({"id":-2,"method":"Debugger.enable"})", u16));
             }
           }
-        });
+        },
+        /*interruptSafe=*/true,
+        toDispatchFn(box_->runtimeExecutor));
   }
 
   ~V8RuntimeAgentDelegate() override {
@@ -981,23 +462,30 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
       box_->disconnected = true;
       box_->frontendChannel = nullptr;
     }
-    if (box_->state && !box_->state->isShuttingDown()) {
+    if (box_->shared && box_->shared->host &&
+        !box_->shared->host->isShuttingDown()) {
       auto box = box_;
-      box_->state->enqueueTask(
-          box_->runtimeExecutor, [box](v8::Isolate*, v8::Local<v8::Context>) {
+      box_->shared->host->enqueueTask(
+          [box](v8::Isolate*, v8::Local<v8::Context> ctx, bool) {
             if (box->session) {
               box->session->stop();
               box->session.reset();
             }
             box->channel.reset();
-          });
+            if (box->inspectorAcquired) {
+              box->inspectorAcquired = false;
+              box->shared->host->releaseInspectorUserLocked(ctx);
+            }
+          },
+          /*interruptSafe=*/true,
+          toDispatchFn(box_->runtimeExecutor));
     }
   }
 
   bool handleRequest(const jsinspector::cdp::PreparsedRequest& req) override {
     std::u16string methodU16;
     if (!v8_inspector::V8InspectorSession::canDispatchMethod(
-            toStringView(req.method, methodU16))) {
+            toInspectorStringView(req.method, methodU16))) {
       return false;
     }
 
@@ -1010,10 +498,9 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
     }
 
     auto box = box_;
-    box_->state->enqueueTask(
-        box_->runtimeExecutor,
-        [box, req](v8::Isolate*, v8::Local<v8::Context>) {
-          if (!box->session || box->state->isShuttingDown()) {
+    box_->shared->host->enqueueTask(
+        [box, req](v8::Isolate*, v8::Local<v8::Context>, bool inInterrupt) {
+          if (!box->session || box->shared->host->isShuttingDown()) {
             return;
           }
           {
@@ -1039,14 +526,21 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
           }
           std::string json = forwarded.toJson();
           std::u16string jsonU16;
-          box->session->dispatchProtocolMessage(toStringView(json, jsonU16));
-          box->state->runtime().drainMicrotasks();
-        });
+          box->session->dispatchProtocolMessage(
+              toInspectorStringView(json, jsonU16));
+          if (!inInterrupt) {
+            box->shared->host->runtime().drainMicrotasks();
+          }
+        },
+        /*interruptSafe=*/req.method == "Debugger.pause" ||
+            req.method == "Debugger.enable" || req.method == "Debugger.disable",
+        toDispatchFn(box_->runtimeExecutor));
     return true;
   }
 
   std::unique_ptr<ExportedState> getExportedState() override {
-    if (!box_->state || box_->state->isShuttingDown()) {
+    if (!box_->shared || !box_->shared->host ||
+        box_->shared->host->isShuttingDown()) {
       return std::make_unique<ExportedState>();
     }
     struct Guard {
@@ -1067,15 +561,16 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
     auto guard = std::make_shared<Guard>();
     auto future = guard->promise.get_future();
     auto box = box_;
-    box_->state->enqueueTask(
-        box_->runtimeExecutor,
-        [box, guard](v8::Isolate*, v8::Local<v8::Context>) {
+    box_->shared->host->enqueueTask(
+        [box, guard](v8::Isolate*, v8::Local<v8::Context>, bool) {
           if (box->session) {
             guard->set(box->session->state());
           } else {
             guard->set({});
           }
-        });
+        },
+        /*interruptSafe=*/true,
+        toDispatchFn(box_->runtimeExecutor));
     if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
       return std::make_unique<ExportedState>();
     }
@@ -1083,31 +578,50 @@ class V8RuntimeAgentDelegate final : public jsinspector::RuntimeAgentDelegate {
   }
 
  private:
-  std::shared_ptr<SessionBox> box_;
+  std::shared_ptr<DelegateSessionBox> box_;
 };
 
 } // namespace
 
 class V8RuntimeTargetDelegate::Impl final {
  public:
-  explicit Impl(jsi::Runtime& runtime)
-      : state_(std::make_shared<V8InspectorState>(runtime)) {
-    withV8Scope(
-        runtime, [this](v8::Isolate* isolate, v8::Local<v8::Context> ctx) {
-          state_->initializeLocked(isolate, ctx);
-        });
-    setBeforeDisposeHook(
-        runtime,
-        [weakState = std::weak_ptr(state_)](
-            v8::Isolate* isolate, v8::Local<v8::Context> ctx) {
-          if (auto s = weakState.lock()) {
-            s->teardownLocked(isolate, ctx);
+  explicit Impl(std::shared_ptr<V8InspectorHost> host, bool ownsHostLifecycle)
+      : shared_(std::make_shared<DelegateSharedState>()),
+        ownsHostLifecycle_(ownsHostLifecycle) {
+    shared_->host = std::move(host);
+    auto weakShared = std::weak_ptr(shared_);
+    shared_->host->addBeforeInspectorDestroyObserver(
+        [weakShared](v8::Isolate*, v8::Local<v8::Context>) {
+          auto shared = weakShared.lock();
+          if (!shared) {
+            return;
+          }
+          std::vector<std::weak_ptr<DelegateSessionBox>> sessions;
+          {
+            std::lock_guard lock(shared->sessionsMutex);
+            sessions.swap(shared->sessions);
+          }
+          for (const auto& weakBox : sessions) {
+            if (auto box = weakBox.lock()) {
+              {
+                std::lock_guard lock(box->channelMutex);
+                box->disconnected = true;
+              }
+              if (box->session) {
+                box->session->stop();
+                box->session.reset();
+              }
+              box->channel.reset();
+              box->inspectorAcquired = false;
+            }
           }
         });
   }
 
   ~Impl() {
-    state_->teardown();
+    if (ownsHostLifecycle_ && shared_->host) {
+      shared_->host->teardown();
+    }
   }
 
   std::unique_ptr<jsinspector::RuntimeAgentDelegate> createAgentDelegate(
@@ -1119,7 +633,7 @@ class V8RuntimeTargetDelegate::Impl final {
           executionContextDescription,
       facebook::react::RuntimeExecutor runtimeExecutor) {
     return std::make_unique<V8RuntimeAgentDelegate>(
-        state_,
+        shared_,
         std::move(channel),
         sessionState,
         std::move(previouslyExportedState),
@@ -1130,7 +644,22 @@ class V8RuntimeTargetDelegate::Impl final {
   void addConsoleMessage(
       jsi::Runtime& runtime,
       jsinspector::ConsoleMessage message) {
-    state_->markFuseboxConsoleActive();
+    shared_->fuseboxConsoleActive.store(true, std::memory_order_release);
+    std::vector<std::shared_ptr<DelegateSessionBox>> active;
+    {
+      std::lock_guard lock(shared_->sessionsMutex);
+      if (shared_->host->isShuttingDown()) {
+        return;
+      }
+      for (const auto& weakBox : shared_->sessions) {
+        if (auto box = weakBox.lock()) {
+          active.push_back(std::move(box));
+        }
+      }
+    }
+    if (active.empty()) {
+      return;
+    }
     folly::dynamic args = folly::dynamic::array();
     for (const auto& arg : message.args) {
       args.push_back(toCdpRemoteObject(runtime, arg));
@@ -1143,7 +672,27 @@ class V8RuntimeTargetDelegate::Impl final {
         params["stackTrace"] = std::move(*serialized);
       }
     }
-    state_->broadcastConsoleMessage(params);
+    for (const auto& box : active) {
+      jsinspector::FrontendChannel channel;
+      bool enabled = false;
+      int32_t contextId = 1;
+      {
+        std::lock_guard lock(box->channelMutex);
+        if (box->disconnected || !box->runtimeDomainEnabled ||
+            !box->frontendChannel) {
+          continue;
+        }
+        channel = box->frontendChannel;
+        enabled = box->runtimeDomainEnabled;
+        contextId = box->rnContextId > 0 ? box->rnContextId : box->v8ContextId;
+      }
+      if (enabled && channel) {
+        folly::dynamic perSession = params;
+        perSession["executionContextId"] = contextId;
+        channel(jsinspector::cdp::jsonNotification(
+            "Runtime.consoleAPICalled", std::move(perSession)));
+      }
+    }
   }
 
   bool supportsConsole() const {
@@ -1153,11 +702,16 @@ class V8RuntimeTargetDelegate::Impl final {
   std::unique_ptr<jsinspector::StackTrace> captureStackTrace(
       jsi::Runtime& runtime,
       size_t framesToSkip) {
+    if (!shared_->host->isInspectorActive()) {
+      return std::make_unique<V8StackTraceWrapper>(
+          std::vector<V8StackFrameData>{});
+    }
     std::vector<V8StackFrameData> captured;
     withV8Scope(
         runtime,
         [this, framesToSkip, &captured](v8::Isolate*, v8::Local<v8::Context>) {
-          v8_inspector::V8Inspector* inspector = state_->inspector();
+          v8_inspector::V8Inspector* inspector =
+              shared_->host->inspectorIfActive();
           if (inspector == nullptr) {
             return;
           }
@@ -1170,8 +724,8 @@ class V8RuntimeTargetDelegate::Impl final {
           for (size_t i = framesToSkip; i < frames.size(); ++i) {
             const auto& frame = frames[i];
             captured.push_back(V8StackFrameData{
-                .functionName = toUtf8(frame.functionName),
-                .sourceURL = toUtf8(frame.sourceURL),
+                .functionName = inspectorStringViewToUtf8(frame.functionName),
+                .sourceURL = inspectorStringViewToUtf8(frame.sourceURL),
                 .scriptId = frame.scriptId,
                 .lineNumber = frame.lineNumber,
                 .columnNumber = frame.columnNumber,
@@ -1182,15 +736,41 @@ class V8RuntimeTargetDelegate::Impl final {
   }
 
   void enableSamplingProfiler() {
-    state_->samplingProfiler().start();
+    withV8Scope(
+        shared_->host->runtime(),
+        [this](v8::Isolate* isolate, v8::Local<v8::Context>) {
+          shared_->host->startSamplingProfileLocked(
+              isolate, kSamplingProfileTitle, kSamplingIntervalUs);
+        });
   }
 
   void disableSamplingProfiler() {
-    state_->samplingProfiler().stop();
+    withV8Scope(
+        shared_->host->runtime(),
+        [this](v8::Isolate* isolate, v8::Local<v8::Context>) {
+          shared_->host->stopSamplingProfileLocked(
+              isolate,
+              kSamplingProfileTitle,
+              [this](const v8::CpuProfile* raw) {
+                if (raw != nullptr) {
+                  lastProfile_ = convertSamplingProfile(raw);
+                }
+              });
+        });
   }
 
   jsinspector::tracing::RuntimeSamplingProfile collectSamplingProfile() {
-    return state_->samplingProfiler().collect();
+    if (lastProfile_) {
+      auto result = std::move(*lastProfile_);
+      lastProfile_.reset();
+      return result;
+    }
+    return jsinspector::tracing::RuntimeSamplingProfile{
+        "V8",
+        jsinspector::tracing::ProcessId{static_cast<uint64_t>(
+            facebook::react::oscompat::getCurrentProcessId())},
+        {},
+        std::make_unique<jsinspector::tracing::RawRuntimeProfile>()};
   }
 
   std::optional<folly::dynamic> serializeStackTrace(
@@ -1203,47 +783,21 @@ class V8RuntimeTargetDelegate::Impl final {
   }
 
  private:
-  std::shared_ptr<V8InspectorState> state_;
+  std::shared_ptr<DelegateSharedState> shared_;
+  bool ownsHostLifecycle_{false};
+  std::optional<jsinspector::tracing::RuntimeSamplingProfile> lastProfile_;
 };
-
-#else
-
-class V8RuntimeTargetDelegate::Impl final
-    : public jsinspector::FallbackRuntimeTargetDelegate {
- public:
-  explicit Impl(jsi::Runtime& runtime)
-      : jsinspector::FallbackRuntimeTargetDelegate(runtime.description()),
-        samplingProfiler_(std::make_shared<V8SamplingProfilerHelper>(runtime)) {
-    auto weakProfiler = std::weak_ptr(samplingProfiler_);
-    setBeforeDisposeHook(
-        runtime, [weakProfiler](v8::Isolate*, v8::Local<v8::Context>) {
-          if (auto profiler = weakProfiler.lock()) {
-            profiler->disposeLocked();
-          }
-        });
-  }
-
-  void enableSamplingProfiler() override {
-    samplingProfiler_->start();
-  }
-
-  void disableSamplingProfiler() override {
-    samplingProfiler_->stop();
-  }
-
-  jsinspector::tracing::RuntimeSamplingProfile collectSamplingProfile()
-      override {
-    return samplingProfiler_->collect();
-  }
-
- private:
-  std::shared_ptr<V8SamplingProfilerHelper> samplingProfiler_;
-};
-
-#endif // RN_GPUI_V8_ENABLE_INSPECTOR
 
 V8RuntimeTargetDelegate::V8RuntimeTargetDelegate(jsi::Runtime& runtime)
-    : impl_(std::make_shared<Impl>(runtime)) {}
+    : impl_(std::make_shared<Impl>(
+          V8InspectorHost::create(runtime, nullptr),
+          /*ownsHostLifecycle=*/true)) {}
+
+V8RuntimeTargetDelegate::V8RuntimeTargetDelegate(
+    std::shared_ptr<V8InspectorHost> host)
+    : impl_(std::make_shared<Impl>(
+          std::move(host),
+          /*ownsHostLifecycle=*/false)) {}
 
 V8RuntimeTargetDelegate::~V8RuntimeTargetDelegate() = default;
 

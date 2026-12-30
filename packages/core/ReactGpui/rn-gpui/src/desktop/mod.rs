@@ -16,6 +16,7 @@ pub mod gpui_menu;
 pub mod icon;
 pub mod keyboard;
 pub mod keymap;
+pub mod local_inspector;
 pub mod memory_pressure;
 pub mod menu_events;
 pub mod menu_model;

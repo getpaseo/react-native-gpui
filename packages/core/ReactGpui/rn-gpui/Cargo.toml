@@ -14,6 +14,9 @@ links = "rn_gpui_runtime"
 visual-capture = ["gpui_platform/test-support"]
 # A local-only WebSocket test driver. It is absent from normal builds.
 test-driver = ["visual-capture", "dep:tungstenite"]
+# On-demand localhost V8 CDP server (loopback HTTP + WebSocket). Off by default
+# with zero threads or sockets until explicitly started.
+local-inspector = ["dep:tungstenite"]
 # Enables Window's draw/present histograms for the 10k-node benchmark.
 perf-timing = ["gpui/profiler"]
 # Compiles the Metal shaders when the app starts instead of at build time, so a

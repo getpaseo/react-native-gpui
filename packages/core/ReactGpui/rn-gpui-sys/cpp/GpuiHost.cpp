@@ -624,6 +624,16 @@ GpuiHost::GpuiHost(
         });
   };
   config.beforeInstanceDestroy = [this] {
+    // Detach any active direct CDP sessions and exit debugger pause loops
+    // before ReactHost calls messageQueueThread->quitSynchronous(), so reload
+    // while paused at a breakpoint never deadlocks.
+    try {
+      const auto& engine = rngpui::activeJsEngine();
+      if (engine.cdpInspector.has_value() && engine.cdpInspector->detachAll) {
+        engine.cdpInspector->detachAll();
+      }
+    } catch (...) {
+    }
     // Wait for a frame already executing on GPUI, then prevent callbacks into
     // the old graph while ReactHost tears down its runtime and UIManager.
     std::lock_guard<std::recursive_mutex> lock(animatedFrameMutex_);
@@ -1437,6 +1447,193 @@ std::string currentColorScheme() {
 
 double windowScale() {
   return DeviceInfoModule::scale();
+}
+
+namespace {
+
+struct CdpBridgeEntry {
+  uint64_t engineSessionId{0};
+  bool detached{false};
+};
+
+std::mutex cdpBridgeMutex;
+std::unordered_map<uint64_t, std::shared_ptr<CdpBridgeEntry>> cdpBridgeSessions;
+
+const GpuiJsEngine* activeEngineIfLive() {
+  if (activeGpuiHost.load(std::memory_order_acquire) == nullptr) {
+    return nullptr;
+  }
+  try {
+    return &activeJsEngine();
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+} // namespace
+
+bool rn_gpui_cdp_inspector_supported() {
+  const auto* engine = activeEngineIfLive();
+  return engine != nullptr && engine->cdpInspector.has_value() &&
+      static_cast<bool>(engine->cdpInspector->connect) &&
+      static_cast<bool>(engine->cdpInspector->sendMessage) &&
+      static_cast<bool>(engine->cdpInspector->disconnect);
+}
+
+bool rn_gpui_cdp_inspector_connect(uint64_t clientId) {
+  if (clientId == 0) {
+    return false;
+  }
+  const auto* engine = activeEngineIfLive();
+  if (engine == nullptr || !engine->cdpInspector.has_value() ||
+      !engine->cdpInspector->connect) {
+    return false;
+  }
+  auto entry = std::make_shared<CdpBridgeEntry>();
+  {
+    std::lock_guard<std::mutex> lock(cdpBridgeMutex);
+    cdpBridgeSessions[clientId] = entry;
+  }
+
+  auto onMessage = [clientId](std::string_view utf8Json) {
+    rn_gpui_cdp_on_message(
+        clientId, rust::Str(utf8Json.data(), utf8Json.size()));
+  };
+  auto onDetached = [clientId, entry]() {
+    bool shouldNotify = false;
+    {
+      std::lock_guard<std::mutex> lock(cdpBridgeMutex);
+      if (!entry->detached) {
+        entry->detached = true;
+        shouldNotify = true;
+      }
+      auto it = cdpBridgeSessions.find(clientId);
+      if (it != cdpBridgeSessions.end() && it->second == entry) {
+        cdpBridgeSessions.erase(it);
+      }
+    }
+    if (shouldNotify) {
+      rn_gpui_cdp_on_detached(clientId);
+    }
+  };
+
+  uint64_t engineSessionId = 0;
+  try {
+    engineSessionId = engine->cdpInspector->connect(
+        std::move(onMessage), std::move(onDetached));
+  } catch (...) {
+    engineSessionId = 0;
+  }
+
+  std::lock_guard<std::mutex> lock(cdpBridgeMutex);
+  if (engineSessionId == 0 || entry->detached) {
+    auto it = cdpBridgeSessions.find(clientId);
+    if (it != cdpBridgeSessions.end() && it->second == entry) {
+      cdpBridgeSessions.erase(it);
+    }
+    return false;
+  }
+  entry->engineSessionId = engineSessionId;
+  return true;
+}
+
+void rn_gpui_cdp_inspector_send(uint64_t clientId, rust::Str utf8Json) {
+  uint64_t engineSessionId = 0;
+  {
+    std::lock_guard<std::mutex> lock(cdpBridgeMutex);
+    auto it = cdpBridgeSessions.find(clientId);
+    if (it == cdpBridgeSessions.end() || it->second->detached) {
+      return;
+    }
+    engineSessionId = it->second->engineSessionId;
+  }
+  if (engineSessionId == 0) {
+    return;
+  }
+  const auto* engine = activeEngineIfLive();
+  if (engine == nullptr || !engine->cdpInspector.has_value() ||
+      !engine->cdpInspector->sendMessage) {
+    return;
+  }
+  try {
+    engine->cdpInspector->sendMessage(
+        engineSessionId, std::string(utf8Json.data(), utf8Json.size()));
+  } catch (...) {
+  }
+}
+
+void rn_gpui_cdp_inspector_disconnect(uint64_t clientId) {
+  uint64_t engineSessionId = 0;
+  {
+    std::lock_guard<std::mutex> lock(cdpBridgeMutex);
+    auto it = cdpBridgeSessions.find(clientId);
+    if (it == cdpBridgeSessions.end()) {
+      return;
+    }
+    if (!it->second->detached) {
+      it->second->detached = true;
+      engineSessionId = it->second->engineSessionId;
+    }
+    cdpBridgeSessions.erase(it);
+  }
+  if (engineSessionId == 0) {
+    return;
+  }
+  const auto* engine = activeEngineIfLive();
+  if (engine == nullptr || !engine->cdpInspector.has_value() ||
+      !engine->cdpInspector->disconnect) {
+    return;
+  }
+  try {
+    engine->cdpInspector->disconnect(engineSessionId);
+  } catch (...) {
+  }
+}
+
+bool rn_gpui_cpu_profiler_supported() {
+  const auto* engine = activeEngineIfLive();
+  return engine != nullptr && engine->cpuProfiler.has_value() &&
+      static_cast<bool>(engine->cpuProfiler->start) &&
+      static_cast<bool>(engine->cpuProfiler->stop);
+}
+
+bool rn_gpui_cpu_profiler_start(rust::Str title, int32_t samplingIntervalUs) {
+  const auto* engine = activeEngineIfLive();
+  if (engine == nullptr || !engine->cpuProfiler.has_value() ||
+      !engine->cpuProfiler->start) {
+    return false;
+  }
+  try {
+    return engine->cpuProfiler->start(
+        std::string(title.data(), title.size()),
+        static_cast<int>(samplingIntervalUs));
+  } catch (...) {
+    return false;
+  }
+}
+
+void rn_gpui_cpu_profiler_stop(uint64_t requestId, rust::Str title) {
+  const auto* engine = activeEngineIfLive();
+  if (engine == nullptr || !engine->cpuProfiler.has_value() ||
+      !engine->cpuProfiler->stop) {
+    rn_gpui_cpu_profiler_on_done(requestId, rust::Str());
+    return;
+  }
+  auto completed = std::make_shared<std::atomic<bool>>(false);
+  auto onDone = [requestId, completed](std::string cpuProfileJson) {
+    if (!completed->exchange(true, std::memory_order_acq_rel)) {
+      rn_gpui_cpu_profiler_on_done(
+          requestId, rust::Str(cpuProfileJson.data(), cpuProfileJson.size()));
+    }
+  };
+  try {
+    engine->cpuProfiler->stop(
+        std::string(title.data(), title.size()), std::move(onDone));
+  } catch (...) {
+    if (!completed->exchange(true, std::memory_order_acq_rel)) {
+      rn_gpui_cpu_profiler_on_done(requestId, rust::Str());
+    }
+  }
 }
 
 } // namespace rngpui

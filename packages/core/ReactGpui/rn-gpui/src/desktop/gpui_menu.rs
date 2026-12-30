@@ -398,8 +398,9 @@ impl Render for MenuBar {
         let titles = menu_bar_entries(cx);
         let slot = menu_bar_slot(self.window_id);
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
-        for (label, items) in titles {
+        for (label, _items) in titles {
             let id = label.clone();
+            let title_for_press = label.clone();
             rows.push(
                 gpui::div()
                     .id(SharedString::from(format!("menu-bar-{id}")))
@@ -422,7 +423,7 @@ impl Render for MenuBar {
                             let parent: gpui::AnyWindowHandle = window.window_handle();
                             let responder = menu_bar_responder();
                             let anchor = (f32::from(event.position.x), f32::from(event.position.y));
-                            let menu_items = items.clone();
+                            let title = title_for_press.clone();
                             let _ = this;
                             // Deferred, not opened here: this handler runs inside the
                             // menu-bar window's own update, and the popup's fallback
@@ -431,7 +432,15 @@ impl Render for MenuBar {
                             // refused and reported as `WindowRemoved` ("window not
                             // found"), so the menu never opened. Deferring runs after
                             // the effect cycle, when the window is off the stack.
+                            // Resolve the menu items lazily so native menu updates
+                            // (e.g. toggling the local inspector while JS is frozen)
+                            // always appear even without a prior MenuBar repaint.
                             cx.defer(move |cx| {
+                                let menu_items = menu_bar_entries(cx)
+                                    .into_iter()
+                                    .find(|(entry_label, _)| entry_label == &title)
+                                    .map(|(_, items)| items)
+                                    .unwrap_or_default();
                                 if let Err(error) =
                                     open_tracked_menu(cx, parent, anchor, menu_items, responder)
                                 {
@@ -1106,6 +1115,9 @@ mod tests {
         match &with[0] {
             MenuNode::Submenu(submenu) => {
                 assert_eq!(submenu.label, "Developer");
+                #[cfg(feature = "local-inspector")]
+                assert_eq!(submenu.items.len(), 8);
+                #[cfg(not(feature = "local-inspector"))]
                 assert_eq!(submenu.items.len(), 5);
             }
             other => panic!("expected a submenu, got {other:?}"),

@@ -4,6 +4,7 @@ All notable changes to `@react-native-gpui/cli` are listed here. Each version's 
 
 ## Unreleased
 
+- `package-desktop` accepts `--keep-symbols` (also enabled by `RN_GPUI_KEEP_SYMBOLS=1`) to skip stripping local symbols (`strip -x`) from the packaged release binary while preserving `.dSYM` / debug-symbol copying, and stages the release binary into `desktop/build/package/bin/` before stripping so Cargo's `target/release/<binary>` stays unstripped across incremental builds.
 - `autolink` reads the `gpui-fast` git repository URL from `@react-native-gpui/core`'s `ReactGpui/Cargo.toml` when matching `ReactGpui/Cargo.lock`, instead of hardcoding `streetwriters/gpui-fast`.
 
 ## 0.87.0-alpha.5 - 2026-11-26

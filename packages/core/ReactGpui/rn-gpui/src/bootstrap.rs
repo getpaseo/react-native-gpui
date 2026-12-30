@@ -1743,6 +1743,11 @@ pub fn run_with(mut config: DesktopAppConfig) {
         let dev_menu = config.dev_menu.unwrap_or(cfg!(debug_assertions));
         crate::desktop::dev_menu::install(cx, dev_menu);
         crate::desktop::app_menu::install(cx, &menu_app_name, dev_menu);
+        crate::desktop::local_inspector::maybe_start_from_env(cx);
+        cx.on_app_quit(|_| async {
+            crate::desktop::local_inspector::shutdown();
+        })
+        .detach();
         crate::desktop::context_menu::install(cx);
         // The tray icon needs a running NSApplication, so it is created here
         // rather than while parsing the config.
@@ -3073,6 +3078,7 @@ pub fn run_with(mut config: DesktopAppConfig) {
         #[cfg(not(feature = "test-driver"))]
         None => unreachable!("headless runs need the test-driver feature"),
     }
+    crate::desktop::local_inspector::shutdown();
 }
 
 /// The real platform's application: AppKit, X11/Wayland or Win32.

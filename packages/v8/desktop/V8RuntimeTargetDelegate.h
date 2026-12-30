@@ -12,13 +12,16 @@ struct SessionState;
 
 namespace rngpui::v8engine {
 
+class V8InspectorHost;
+
 // Bridges React Native's `jsinspector_modern::RuntimeTargetDelegate` to V8's
-// native `v8_inspector::V8Inspector` / `V8InspectorSession` and
-// `v8::CpuProfiler`.
+// shared lazy `V8InspectorHost` (`v8_inspector::V8Inspector` /
+// `V8InspectorSession` and `v8::CpuProfiler`).
 class V8RuntimeTargetDelegate final
     : public facebook::react::jsinspector_modern::RuntimeTargetDelegate {
  public:
   explicit V8RuntimeTargetDelegate(facebook::jsi::Runtime& runtime);
+  explicit V8RuntimeTargetDelegate(std::shared_ptr<V8InspectorHost> host);
   ~V8RuntimeTargetDelegate() override;
 
   V8RuntimeTargetDelegate(const V8RuntimeTargetDelegate&) = delete;

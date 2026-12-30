@@ -28,6 +28,91 @@
 namespace jsi = facebook::jsi;
 
 namespace rngpui::v8engine {
+
+struct V8InterruptHandle::State {
+  std::mutex mutex;
+  v8::Isolate* isolate{nullptr};
+  v8::Global<v8::Context>* context{nullptr};
+  bool disposing{false};
+  Callback pendingCallback;
+  uint64_t lastArmedScopeId{0};
+  std::atomic<bool> hasPending{false};
+  std::atomic<uint32_t> scopeDepth{0};
+  std::atomic<uint64_t> scopeId{0};
+
+  static void onInterrupt(v8::Isolate* isolate, void* data) {
+    auto* state = static_cast<State*>(data);
+    v8::HandleScope handleScope(isolate);
+    Callback cb;
+    v8::Local<v8::Context> ctx;
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->lastArmedScopeId = 0;
+      if (state->disposing || !state->pendingCallback ||
+          state->context == nullptr) {
+        return;
+      }
+      cb = std::move(state->pendingCallback);
+      state->hasPending.store(false, std::memory_order_release);
+      ctx = state->context->Get(isolate);
+    }
+    v8::Context::Scope contextScope(ctx);
+    cb(isolate, ctx);
+  }
+
+  void armForScopeIfPending(uint64_t sid) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (disposing || isolate == nullptr || !pendingCallback ||
+        lastArmedScopeId == sid) {
+      return;
+    }
+    lastArmedScopeId = sid;
+    isolate->RequestInterrupt(&State::onInterrupt, this);
+  }
+
+  void detach() {
+    std::lock_guard<std::mutex> lock(mutex);
+    disposing = true;
+    pendingCallback = nullptr;
+    hasPending.store(false, std::memory_order_release);
+    isolate = nullptr;
+    context = nullptr;
+  }
+};
+
+V8InterruptHandle::V8InterruptHandle(std::shared_ptr<State> state)
+    : state_(std::move(state)) {}
+
+V8InterruptHandle::~V8InterruptHandle() = default;
+
+void V8InterruptHandle::request(Callback callback) const {
+  if (!callback || !state_) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  if (state_->disposing || state_->isolate == nullptr) {
+    return;
+  }
+  state_->pendingCallback = std::move(callback);
+  state_->hasPending.store(true, std::memory_order_seq_cst);
+  if (state_->scopeDepth.load(std::memory_order_seq_cst) > 0) {
+    const uint64_t sid = state_->scopeId.load(std::memory_order_seq_cst);
+    if (state_->lastArmedScopeId != sid) {
+      state_->lastArmedScopeId = sid;
+      state_->isolate->RequestInterrupt(&State::onInterrupt, state_.get());
+    }
+  }
+}
+
+void V8InterruptHandle::clearPending() const {
+  if (!state_) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  state_->pendingCallback = nullptr;
+  state_->hasPending.store(false, std::memory_order_release);
+}
+
 namespace {
 
 // V8 adds these to the start of its embedder tag ranges, which are small
@@ -486,12 +571,26 @@ class V8Runtime final : public jsi::Runtime {
     v8::Isolate::Scope isolateScope;
     v8::HandleScope handleScope;
     v8::Context::Scope contextScope;
+    V8InterruptHandle::State* interruptState;
 
     explicit Scope(const V8Runtime& rt)
         : locker(rt.isolate_),
           isolateScope(rt.isolate_),
           handleScope(rt.isolate_),
-          contextScope(rt.context_.Get(rt.isolate_)) {}
+          contextScope(rt.context_.Get(rt.isolate_)),
+          interruptState(rt.interruptState_.get()) {
+      const uint64_t sid =
+          interruptState->scopeId.fetch_add(1, std::memory_order_seq_cst) + 1;
+      if (interruptState->scopeDepth.fetch_add(1, std::memory_order_seq_cst) ==
+              0 &&
+          interruptState->hasPending.load(std::memory_order_seq_cst)) {
+        interruptState->armForScopeIfPending(sid);
+      }
+    }
+
+    ~Scope() {
+      interruptState->scopeDepth.fetch_sub(1, std::memory_order_seq_cst);
+    }
   };
 
   V8Runtime() {
@@ -513,6 +612,10 @@ class V8Runtime final : public jsi::Runtime {
     v8::HandleScope scope(isolate_);
     v8::Local<v8::Context> context = v8::Context::New(isolate_);
     context_.Reset(isolate_, context);
+    interruptState_ = std::make_shared<V8InterruptHandle::State>();
+    interruptState_->isolate = isolate_;
+    interruptState_->context = &context_;
+    interruptHandle_ = std::make_shared<V8InterruptHandle>(interruptState_);
     v8::Context::Scope contextScope(context);
     hostFunctionKey_.Reset(
         isolate_,
@@ -544,6 +647,9 @@ class V8Runtime final : public jsi::Runtime {
   }
 
   ~V8Runtime() override {
+    if (interruptState_) {
+      interruptState_->detach();
+    }
     stopIdleCompaction();
     codeCacheWriter_.reset();
     {
@@ -604,6 +710,10 @@ class V8Runtime final : public jsi::Runtime {
 
   bool isLockedByCurrentThread() const {
     return v8::Locker::IsLocked(isolate_);
+  }
+
+  std::shared_ptr<V8InterruptHandle> interruptHandle() const {
+    return interruptHandle_;
   }
 
   void pumpForegroundTasks() {
@@ -1907,6 +2017,8 @@ class V8Runtime final : public jsi::Runtime {
   v8::Global<v8::ObjectTemplate> hostObjectTemplate_;
   FinalizedNode* finalizedHead_ = nullptr;
   std::function<void(v8::Isolate*, v8::Local<v8::Context>)> beforeDisposeHook_;
+  std::shared_ptr<V8InterruptHandle::State> interruptState_;
+  std::shared_ptr<V8InterruptHandle> interruptHandle_;
   ActivePressurePolicy activePressurePolicy_;
   std::shared_ptr<IdleCompactionState> idleState_;
   std::thread idleThread_;
@@ -1950,6 +2062,10 @@ void setForegroundTaskHook(jsi::Runtime& runtime, std::function<void()> hook) {
 
 bool isV8LockedByCurrentThread(jsi::Runtime& runtime) {
   return static_cast<V8Runtime&>(runtime).isLockedByCurrentThread();
+}
+
+std::shared_ptr<V8InterruptHandle> getV8InterruptHandle(jsi::Runtime& runtime) {
+  return static_cast<V8Runtime&>(runtime).interruptHandle();
 }
 
 void notifyMemoryPressure(jsi::Runtime& runtime, bool critical) {

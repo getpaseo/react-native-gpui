@@ -23,6 +23,8 @@ import {
   scaffoldDesktop,
   signCollectedNodeAddons,
   stageBundle,
+  stageReleaseBinary,
+  stripReleaseBinary,
 } from './commands.js';
 
 // The repository root by lookup, not by counting parents: this file sits at a
@@ -864,4 +866,131 @@ test('packaging copies Cargo dSYM contents without retaining its build-tree syml
   expect(
     fs.readFileSync(nodePath.join(outDir, 'app.dSYM', dwarf), 'utf8'),
   ).toBe('debug symbols');
+});
+
+test('stripReleaseBinary strips by default and skips stripping with --keep-symbols or RN_GPUI_KEEP_SYMBOLS=1', () => {
+  const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), 'rn-gpui-strip-'));
+  temporaryRoots.push(root);
+  const crateDir = nodePath.join(root, 'desktop');
+  const release = nodePath.join(crateDir, 'target/release');
+  fs.mkdirSync(release, { recursive: true });
+  const binary = nodePath.join(release, 'my-app');
+  fs.writeFileSync(binary, 'macho-binary');
+
+  const calls = [];
+  const exec = (command, args) => calls.push([command, ...args]);
+
+  // Default behavior strips local symbols on macOS/Linux.
+  const strippedDefault = stripReleaseBinary({
+    crateDir,
+    binaryName: 'my-app',
+    env: {},
+    platform: 'darwin',
+    exec,
+  });
+  expect(strippedDefault).toBe(true);
+  expect(calls).toEqual([['strip', '-x', binary]]);
+
+  // --keep-symbols skips strip -x.
+  calls.length = 0;
+  const strippedFlag = stripReleaseBinary({
+    crateDir,
+    binaryName: 'my-app',
+    keepSymbols: true,
+    env: {},
+    platform: 'darwin',
+    exec,
+  });
+  expect(strippedFlag).toBe(false);
+  expect(calls).toEqual([]);
+
+  // RN_GPUI_KEEP_SYMBOLS=1 skips strip -x.
+  calls.length = 0;
+  const strippedEnv = stripReleaseBinary({
+    crateDir,
+    binaryName: 'my-app',
+    keepSymbols: false,
+    env: { RN_GPUI_KEEP_SYMBOLS: '1' },
+    platform: 'linux',
+    exec,
+  });
+  expect(strippedEnv).toBe(false);
+  expect(calls).toEqual([]);
+
+  // Unset or 0 still strips.
+  calls.length = 0;
+  const strippedZero = stripReleaseBinary({
+    crateDir,
+    binaryName: 'my-app',
+    keepSymbols: false,
+    env: { RN_GPUI_KEEP_SYMBOLS: '0' },
+    platform: 'linux',
+    exec,
+  });
+  expect(strippedZero).toBe(true);
+  expect(calls).toEqual([['strip', '-x', binary]]);
+});
+
+test('package-desktop CLI command exposes --keep-symbols option', async () => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const config = req('../react-native.config.cjs');
+  const pkgCmd = config.commands.find(cmd => cmd.name === 'package-desktop');
+  expect(pkgCmd).toBeDefined();
+  expect(pkgCmd.options.some(opt => opt.name === '--keep-symbols')).toBe(true);
+});
+
+test('stageReleaseBinary strips only the staged copy so incremental --keep-symbols keeps Cargo binary unstripped', () => {
+  const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), 'rn-gpui-stage-bin-'));
+  temporaryRoots.push(root);
+  const crateDir = nodePath.join(root, 'desktop');
+  const release = nodePath.join(crateDir, 'target/release');
+  fs.mkdirSync(release, { recursive: true });
+  const cargoBinary = nodePath.join(release, 'my-app');
+  fs.writeFileSync(cargoBinary, 'unstripped-macho-with-symbols');
+
+  const stagingDir = nodePath.join(crateDir, 'build/package/bin');
+  const stagedBinary = nodePath.join(stagingDir, 'my-app');
+  const calls = [];
+  const exec = (command, args) => {
+    calls.push([command, ...args]);
+    // Simulate strip mutating the target binary in place.
+    fs.writeFileSync(args[1], 'stripped-macho');
+  };
+
+  // First run: default packaging strips ONLY the staged copy.
+  const out1 = stageReleaseBinary({
+    crateDir,
+    binaryName: 'my-app',
+    stagingDir,
+    keepSymbols: false,
+    env: {},
+    platform: 'darwin',
+    exec,
+  });
+  expect(out1).toBe(stagingDir);
+  expect(calls).toEqual([['strip', '-x', stagedBinary]]);
+  expect(fs.readFileSync(stagedBinary, 'utf8')).toBe('stripped-macho');
+  // Cargo's target/release binary must remain completely untouched.
+  expect(fs.readFileSync(cargoBinary, 'utf8')).toBe(
+    'unstripped-macho-with-symbols',
+  );
+
+  // Second incremental run with --keep-symbols copies the untouched Cargo
+  // binary and skips stripping.
+  calls.length = 0;
+  const out2 = stageReleaseBinary({
+    crateDir,
+    binaryName: 'my-app',
+    stagingDir,
+    keepSymbols: true,
+    env: {},
+    platform: 'darwin',
+    exec,
+  });
+  expect(out2).toBe(stagingDir);
+  expect(calls).toEqual([]);
+  expect(fs.readFileSync(stagedBinary, 'utf8')).toBe(
+    'unstripped-macho-with-symbols',
+  );
 });

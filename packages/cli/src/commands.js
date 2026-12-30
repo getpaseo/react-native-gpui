@@ -1686,27 +1686,93 @@ export function signCollectedNodeAddons({
 }
 
 /**
- * Strip the symbol table from the release binary, once its debug info is safe.
+ * Whether `package-desktop` should skip stripping local symbols from the
+ * packaged release binary (`--keep-symbols` or `RN_GPUI_KEEP_SYMBOLS=1`).
+ */
+export function shouldKeepSymbols({
+  keepSymbols = false,
+  env = process.env,
+} = {}) {
+  if (keepSymbols === true) return true;
+  const value = env?.RN_GPUI_KEEP_SYMBOLS;
+  return value === '1' || value === 'true';
+}
+
+/**
+ * Strip the symbol table from a release binary (or a staged copy), once its
+ * debug info is safe.
  *
  * Cargo's own `strip = "symbols"` runs inside the linker, before `dsymutil`, so
  * it leaves an empty dSYM. Stripping here instead — after the dSYM is written and
  * before the packager copies the binary — gets both: a 10 MB smaller binary and
  * a debug file that can symbolize a crash.
  */
-function stripReleaseBinary({ crateDir, binaryName }) {
-  const binary = path.join(targetProfileDir(crateDir, 'release'), binaryName);
-  if (!fs.existsSync(binary)) return;
+export function stripReleaseBinary({
+  crateDir,
+  binaryName,
+  binaryPath,
+  keepSymbols = false,
+  env = process.env,
+  platform = process.platform,
+  exec = execFileSync,
+}) {
+  const binary =
+    binaryPath ?? path.join(targetProfileDir(crateDir, 'release'), binaryName);
+  if (!fs.existsSync(binary)) return false;
+  if (shouldKeepSymbols({ keepSymbols, env })) {
+    console.log(`keeping symbols in ${path.basename(binary)}`);
+    return false;
+  }
   try {
-    if (process.platform === 'win32') return; // The linker already omits it.
+    if (platform === 'win32') return false; // The linker already omits it.
     // `-x` removes every symbol that is not exported, which is the 10 MB the
     // symbol table costs. `-S` only removes debug info and leaves the table.
-    execFileSync('strip', ['-x', binary], { stdio: 'inherit' });
+    exec('strip', ['-x', binary], { stdio: 'inherit' });
     console.log(`stripped symbols from ${path.basename(binary)}`);
+    return true;
   } catch {
     console.log(
       `could not strip ${path.basename(binary)}; the package will be larger`,
     );
+    return false;
   }
+}
+
+/**
+ * Copy Cargo's release executable into `stagingDir` and strip only the staged
+ * copy (unless `--keep-symbols` / `RN_GPUI_KEEP_SYMBOLS=1` is set).
+ *
+ * Leaving Cargo's `target/release/<binary>` untouched ensures a subsequent
+ * incremental `package-desktop --keep-symbols` run never silently packages a
+ * binary stripped by an earlier default packaging run.
+ */
+export function stageReleaseBinary({
+  crateDir,
+  binaryName,
+  stagingDir,
+  keepSymbols = false,
+  env = process.env,
+  platform = process.platform,
+  exec = execFileSync,
+}) {
+  const exeName = platform === 'win32' ? `${binaryName}.exe` : binaryName;
+  const source = path.join(targetProfileDir(crateDir, 'release'), exeName);
+  if (!fs.existsSync(source)) return undefined;
+  fs.mkdirSync(stagingDir, { recursive: true });
+  const staged = path.join(stagingDir, exeName);
+  fs.copyFileSync(source, staged);
+  if (platform !== 'win32') {
+    fs.chmodSync(staged, fs.statSync(source).mode);
+  }
+  stripReleaseBinary({
+    binaryPath: staged,
+    binaryName: exeName,
+    keepSymbols,
+    env,
+    platform,
+    exec,
+  });
+  return stagingDir;
 }
 
 /**
@@ -1818,6 +1884,7 @@ export async function packageDesktop({
   projectRoot = process.cwd(),
   targets,
   outDir,
+  keepSymbols = false,
 } = {}) {
   projectRoot = path.resolve(projectRoot);
   const config = loadDesktopConfig(projectRoot, process.platform);
@@ -1856,10 +1923,16 @@ export async function packageDesktop({
   const binaryName = desktopCrateName(crateDir);
   const buildDir = path.join(crateDir, 'build');
 
-  // Cargo owns the packed debug output and its symlink in the profile directory.
-  // Replacing that symlink with a directory makes the next Cargo build fail.
-  // Keep its output intact and copy the symbols after packaging.
-  stripReleaseBinary({ crateDir, binaryName });
+  // Cargo owns the release executable, the packed debug output, and its symlink
+  // in the profile directory. Stage a copy of the binary and strip only the
+  // staged copy so Cargo's target/release binary stays unstripped for future
+  // `--keep-symbols` runs and `.dSYM` stays intact.
+  const stagedBinDir = stageReleaseBinary({
+    crateDir,
+    binaryName,
+    stagingDir: path.join(path.dirname(shippedBundle), 'bin'),
+    keepSymbols,
+  });
 
   // 2. Icons, from the one PNG the config names.
   const icons = generateIcons(config, { crateDir, projectRoot });
@@ -1887,6 +1960,7 @@ export async function packageDesktop({
   const packagerConfig = toPackagerConfig(config, {
     crateDir,
     binaryName,
+    binariesDir: stagedBinDir,
     rpathDir: appJson.name,
     os: desktopOs(process.platform),
     bundleDir: path.dirname(shippedBundle),

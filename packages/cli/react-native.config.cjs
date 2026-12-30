@@ -120,6 +120,7 @@ module.exports = {
           projectRoot: options.projectRoot,
           targets: options.target,
           outDir: options.out,
+          keepSymbols: options.keepSymbols === true,
         });
       },
       options: [
@@ -133,6 +134,11 @@ module.exports = {
           description: 'React Native project directory',
         },
         { name: '--out <dir>', description: 'Output directory' },
+        {
+          name: '--keep-symbols',
+          description:
+            'Keep local symbols in the packaged release binary instead of stripping them (also enabled by RN_GPUI_KEEP_SYMBOLS=1)',
+        },
       ],
       examples: [
         {
