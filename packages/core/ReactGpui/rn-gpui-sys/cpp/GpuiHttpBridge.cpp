@@ -11,13 +11,10 @@
 // never met the generated declaration, so only Windows refused.
 #include "rn-gpui-sys/src/lib.rs.h" // rn_gpui_http_complete
 
-#include <atomic>
-#include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 
 #include "GpuiHttpClient.h"
 
@@ -31,23 +28,31 @@ namespace http = facebook::react::http;
 using facebook::react::IHttpClient;
 
 /// One response, assembled from the client's callbacks.
-struct Result {
+struct HttpBridgeResult {
   int status{0};
   http::Headers headers;
   std::string body;
-  std::string error;
-  bool done{false};
 };
 
 /// The handle a cancelled request is found by.
-struct InFlight {
+struct HttpBridgeInFlight {
   std::mutex mutex;
   bool cancelled{false};
+  bool completed{false};
   std::unique_ptr<http::IRequestToken> token;
 };
 
-std::mutex g_requestsMutex;
-std::map<std::uint64_t, std::shared_ptr<InFlight>> g_requests;
+struct HttpBridgeRegistry {
+  std::mutex mutex;
+  std::map<std::uint64_t, std::shared_ptr<HttpBridgeInFlight>> requests;
+};
+
+// Immortal singleton: `onResponseComplete` runs on the detached `CURLM` thread
+// and may outlive normal C++ static destructors at exit.
+HttpBridgeRegistry& bridgeRegistry() {
+  static auto* registry = new HttpBridgeRegistry();
+  return *registry;
+}
 
 /// "name: value" lines, newline separated. One string rather than a cxx struct:
 /// header maps are small and this crosses the boundary rarely.
@@ -101,10 +106,11 @@ void rn_gpui_http_request(
     ::rust::Str url,
     ::rust::Str headers,
     ::rust::Str body) {
-  auto state = std::make_shared<InFlight>();
+  auto state = std::make_shared<HttpBridgeInFlight>();
   {
-    std::lock_guard<std::mutex> lock(g_requestsMutex);
-    g_requests[request_id] = state;
+    auto& registry = bridgeRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.requests[request_id] = state;
   }
 
   const std::string methodText(method.data(), method.size());
@@ -112,127 +118,110 @@ void rn_gpui_http_request(
   const std::string headersText(headers.data(), headers.size());
   const std::string bodyText(body.data(), body.size());
 
-  std::thread(
-      [request_id, state, methodText, urlText, headersText, bodyText]() {
-        auto result = std::make_shared<Result>();
-        auto finished = std::make_shared<std::mutex>();
-        auto condition = std::make_shared<std::condition_variable>();
+  auto result = std::make_shared<HttpBridgeResult>();
 
-        http::NetworkCallbacks callbacks;
-        callbacks.onResponse = [result](
-                                   uint16_t code,
-                                   http::Headers responseHeaders,
-                                   std::string /*responseUrl*/) {
-          result->status = code;
-          result->headers = std::move(responseHeaders);
-        };
-        callbacks.onBody = [result](std::unique_ptr<folly::IOBuf> data) {
-          if (!data) {
-            return;
-          }
-          for (const auto& range : *data) {
-            result->body.append(
-                reinterpret_cast<const char*>(range.data()), range.size());
-          }
-        };
-        callbacks.onResponseComplete = [result, finished, condition](
-                                           std::string error,
-                                           bool /*timeoutError*/) {
-          result->error = std::move(error);
-          {
-            std::lock_guard<std::mutex> lock(*finished);
-            result->done = true;
-          }
-          condition->notify_all();
-        };
+  http::NetworkCallbacks callbacks;
+  callbacks.onResponse = [result](
+                             uint16_t code,
+                             http::Headers responseHeaders,
+                             std::string /*responseUrl*/) {
+    result->status = code;
+    result->headers = std::move(responseHeaders);
+  };
+  callbacks.onBody = [result](std::unique_ptr<folly::IOBuf> data) {
+    if (!data) {
+      return;
+    }
+    for (const auto& range : *data) {
+      result->body.append(
+          reinterpret_cast<const char*>(range.data()), range.size());
+    }
+  };
+  callbacks.onResponseComplete = [request_id, state, result](
+                                     std::string error, bool /*timeoutError*/) {
+    {
+      auto& registry = bridgeRegistry();
+      std::lock_guard<std::mutex> lock(registry.mutex);
+      registry.requests.erase(request_id);
+    }
+    bool wasCancelled = false;
+    std::unique_ptr<http::IRequestToken> tokenToDrop;
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      wasCancelled = state->cancelled;
+      state->completed = true;
+      tokenToDrop = std::move(state->token);
+    }
+    tokenToDrop.reset();
+    if (wasCancelled) {
+      return;
+    }
+    const auto serialized = serializeHeaders(result->headers);
+    // `rust::Slice` for the body: it is raw response bytes, and an image
+    // response is not UTF-8.
+    rn_gpui_http_complete(
+        request_id,
+        result->status,
+        ::rust::Str(serialized.data(), serialized.size()),
+        ::rust::Slice<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(result->body.data()),
+            result->body.size()),
+        ::rust::Str(error.data(), error.size()));
+  };
 
-        // One client per request: `CurlHttpClient` is stateless, and the
-        // cookies it shares live in a process-wide handle created on first use.
-        // An empty string body still sets CURLOPT_POSTFIELDS, which turns a
-        // GET into a POST.
-        http::Body requestBody;
-        if (!bodyText.empty()) {
-          requestBody.string = bodyText;
-        }
-        bool cancelledBeforeStart = false;
-        {
-          std::lock_guard<std::mutex> lock(state->mutex);
-          cancelledBeforeStart = state->cancelled;
-        }
-        if (cancelledBeforeStart) {
-          std::lock_guard<std::mutex> mapLock(g_requestsMutex);
-          g_requests.erase(request_id);
-          return;
-        }
+  // An empty string body still sets CURLOPT_POSTFIELDS, which turns a GET into
+  // a POST.
+  http::Body requestBody;
+  if (!bodyText.empty()) {
+    requestBody.string = bodyText;
+  }
 
-        auto client = gpui_http_client_factory()();
-        auto token = client->sendRequest(
-            std::move(callbacks),
-            methodText,
-            urlText,
-            parseHeaders(headersText),
-            std::move(requestBody));
-        {
-          std::lock_guard<std::mutex> lock(state->mutex);
-          if (state->cancelled) {
-            if (token) {
-              token->cancel();
-            }
-          } else {
-            state->token = std::move(token);
-          }
-        }
+  auto client = gpui_http_client_factory()();
+  auto token = client->sendRequest(
+      std::move(callbacks),
+      methodText,
+      urlText,
+      parseHeaders(headersText),
+      std::move(requestBody));
 
-        // `sendRequest` returns as soon as the transfer has been started on its
-        // own thread, so the response is awaited here rather than assumed.
-        {
-          std::unique_lock<std::mutex> lock(*finished);
-          condition->wait(lock, [&result] { return result->done; });
-        }
-        {
-          std::lock_guard<std::mutex> lock(g_requestsMutex);
-          g_requests.erase(request_id);
-        }
-        bool wasCancelled = false;
-        {
-          std::lock_guard<std::mutex> lock(state->mutex);
-          wasCancelled = state->cancelled;
-          state->token.reset();
-        }
-        if (wasCancelled) {
-          return;
-        }
-        const auto serialized = serializeHeaders(result->headers);
-        // `rust::Slice` for the body: it is raw response bytes, and an image
-        // response is not UTF-8.
-        rn_gpui_http_complete(
-            request_id,
-            result->status,
-            ::rust::Str(serialized.data(), serialized.size()),
-            ::rust::Slice<const std::uint8_t>(
-                reinterpret_cast<const std::uint8_t*>(result->body.data()),
-                result->body.size()),
-            ::rust::Str(result->error.data(), result->error.size()));
-      })
-      .detach();
+  bool cancelNow = false;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->completed) {
+      // Already finished on the multi thread; let `token` drop outside lock.
+    } else if (state->cancelled) {
+      cancelNow = true;
+    } else {
+      state->token = std::move(token);
+    }
+  }
+  if (cancelNow && token) {
+    token->cancel();
+  }
 }
 
 void rn_gpui_http_request_cancel(std::uint64_t request_id) {
-  std::shared_ptr<InFlight> state;
+  std::shared_ptr<HttpBridgeInFlight> state;
   {
-    std::lock_guard<std::mutex> lock(g_requestsMutex);
-    const auto it = g_requests.find(request_id);
-    if (it != g_requests.end()) {
+    auto& registry = bridgeRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto it = registry.requests.find(request_id);
+    if (it != registry.requests.end()) {
       state = it->second;
+      registry.requests.erase(it);
     }
   }
   if (!state) {
     return;
   }
-  std::lock_guard<std::mutex> lock(state->mutex);
-  state->cancelled = true;
-  if (state->token) {
-    state->token->cancel();
+  std::unique_ptr<http::IRequestToken> token;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->cancelled = true;
+    token = std::move(state->token);
+  }
+  if (token) {
+    token->cancel();
   }
 }
 

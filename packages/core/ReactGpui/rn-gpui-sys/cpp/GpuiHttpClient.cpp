@@ -8,10 +8,15 @@
 #include <folly/Uri.h>
 #include <folly/io/IOBuf.h>
 #include <glog/logging.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -26,6 +31,18 @@
 namespace rngpui {
 namespace {
 using namespace facebook::react;
+using HttpClock = std::chrono::steady_clock;
+
+// Bounded libcurl multi pool limits with per-host fairness: caps active
+// transfers per host so a stalled or slow host cannot starve unrelated hosts
+// or localhost APIs, while keeping total sockets and FDs tightly bounded under
+// low Unix FD limits (e.g. macOS 256-FD GUI default).
+constexpr size_t kMaxActivePerHost = 6;
+constexpr size_t kMaxActiveTransfers = 48;
+constexpr long kMaxTotalConnections = 32;
+constexpr long kMaxHostConnections = 6;
+constexpr long kMaxCachedConnections = 16;
+constexpr int kMaxMultiPollTimeoutMs = 500;
 
 // curl_global_init() is not thread-safe and has to run before any other libcurl
 // call, so every client construction goes through call_once().
@@ -65,33 +82,45 @@ struct SharedCookies {
   }
 };
 
+// Immortal singleton: accessed by the detached multi loop thread across exit.
 SharedCookies& sharedCookies() {
-  static SharedCookies cookies;
-  return cookies;
+  static auto* cookies = new SharedCookies();
+  return *cookies;
 }
 
-// Shared by the worker thread and the token handed back to the caller: cancel()
+// Shared by the multi pool and the token handed back to the caller: cancel()
 // can be called from any thread at any time.
-struct Cancellation {
+struct CurlCancellation {
   std::atomic<bool> cancelled{false};
 };
 
-std::atomic<uint64_t> httpRequestsInFlight{0};
-std::mutex httpRequestsMutex;
-std::unordered_map<std::string, uint64_t> httpRequestUrlsInFlight;
+struct InFlightTracker {
+  std::atomic<uint64_t> count{0};
+  std::mutex mutex;
+  std::unordered_map<std::string, uint64_t> urls;
+};
+
+// Immortal singleton: mutated by `~RequestActivity()` on the detached multi
+// loop thread across process teardown.
+InFlightTracker& inFlightTracker() {
+  static auto* tracker = new InFlightTracker();
+  return *tracker;
+}
 
 struct RequestActivity {
   explicit RequestActivity(const std::string& url) : url_(url) {
-    httpRequestsInFlight.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lock(httpRequestsMutex);
-    ++httpRequestUrlsInFlight[url_];
+    auto& tracker = inFlightTracker();
+    tracker.count.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(tracker.mutex);
+    ++tracker.urls[url_];
   }
   ~RequestActivity() {
-    httpRequestsInFlight.fetch_sub(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lock(httpRequestsMutex);
-    auto it = httpRequestUrlsInFlight.find(url_);
-    if (it != httpRequestUrlsInFlight.end() && --it->second == 0) {
-      httpRequestUrlsInFlight.erase(it);
+    auto& tracker = inFlightTracker();
+    tracker.count.fetch_sub(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(tracker.mutex);
+    auto it = tracker.urls.find(url_);
+    if (it != tracker.urls.end() && --it->second == 0) {
+      tracker.urls.erase(it);
     }
   }
 
@@ -99,21 +128,60 @@ struct RequestActivity {
   std::string url_;
 };
 
-class CurlRequestToken final : public http::IRequestToken {
- public:
-  explicit CurlRequestToken(std::shared_ptr<Cancellation> cancellation)
-      : cancellation_(std::move(cancellation)) {}
-
-  void cancel() noexcept override {
-    cancellation_->cancelled.store(true, std::memory_order_relaxed);
-  }
-
- private:
-  std::shared_ptr<Cancellation> cancellation_;
+struct UrlAuthority {
+  std::string key;
+  bool loopback{false};
 };
 
-struct Transfer {
-  std::shared_ptr<Cancellation> cancellation;
+UrlAuthority parseUrlAuthority(const std::string& url) {
+  const auto marker = url.find("://");
+  if (marker == std::string::npos) {
+    return {"", false};
+  }
+  std::string scheme = url.substr(0, marker);
+  for (char& ch : scheme) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  auto rest = url.substr(marker + 3);
+  rest = rest.substr(0, rest.find_first_of("/?#"));
+  const auto at = rest.rfind('@');
+  if (at != std::string::npos) {
+    rest = rest.substr(at + 1);
+  }
+  std::string host;
+  std::string port;
+  if (!rest.empty() && rest.front() == '[') {
+    const auto close = rest.find(']');
+    if (close != std::string::npos) {
+      host = rest.substr(1, close - 1);
+      if (close + 1 < rest.size() && rest[close + 1] == ':') {
+        port = rest.substr(close + 2);
+      }
+    } else {
+      host = rest;
+    }
+  } else {
+    const auto colon = rest.find(':');
+    host = rest.substr(0, colon);
+    if (colon != std::string::npos) {
+      port = rest.substr(colon + 1);
+    }
+  }
+  for (char& ch : host) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  if (port.empty()) {
+    port = (scheme == "https") ? "443" : "80";
+  }
+  const bool loopback = host == "localhost" || host == "::1" ||
+      host == "127.0.0.1" || host.starts_with("127.") ||
+      (host.size() > 10 &&
+       host.compare(host.size() - 10, 10, ".localhost") == 0);
+  return {scheme + "://" + host + ":" + port, loopback};
+}
+
+struct CurlTransfer {
+  std::shared_ptr<CurlCancellation> cancellation;
   http::NetworkCallbacks callbacks;
   std::string body;
   http::Headers responseHeaders;
@@ -123,15 +191,15 @@ struct Transfer {
   int64_t totalUploadBytes{-1};
 };
 
-bool isCancelled(const Transfer& transfer) {
-  return transfer.cancellation->cancelled.load(std::memory_order_relaxed);
+bool isCancelled(const CurlTransfer& transfer) {
+  return transfer.cancellation->cancelled.load(std::memory_order_acquire);
 }
 
 // Returning a short count makes libcurl abort the transfer with
 // CURLE_WRITE_ERROR, which is how cancellation interrupts a download in
 // progress.
 size_t writeCallback(char* data, size_t size, size_t count, void* userData) {
-  auto& transfer = *static_cast<Transfer*>(userData);
+  auto& transfer = *static_cast<CurlTransfer*>(userData);
   if (isCancelled(transfer)) {
     return 0;
   }
@@ -165,7 +233,7 @@ size_t writeCallback(char* data, size_t size, size_t count, void* userData) {
 // libcurl hands the header block over one line at a time, status line first and
 // a blank line last.
 size_t headerCallback(char* data, size_t size, size_t count, void* userData) {
-  auto& transfer = *static_cast<Transfer*>(userData);
+  auto& transfer = *static_cast<CurlTransfer*>(userData);
   const size_t length = size * count;
   const std::string_view line(data, length);
 
@@ -207,7 +275,7 @@ int progressCallback(
     curl_off_t /*dlnow*/,
     curl_off_t ultotal,
     curl_off_t ulnow) {
-  auto& transfer = *static_cast<Transfer*>(userData);
+  auto& transfer = *static_cast<CurlTransfer*>(userData);
   if (dltotal > 0) {
     transfer.totalBytes = static_cast<int64_t>(dltotal);
   }
@@ -229,14 +297,25 @@ struct CurlHandle {
   curl_slist* headers{nullptr};
   curl_mime* mime{nullptr};
 
-  ~CurlHandle() {
-    if (mime != nullptr) {
-      curl_mime_free(mime);
-    }
-    curl_slist_free_all(headers);
+  void reset() {
+    // libcurl requires mime and slist headers to remain valid until after
+    // curl_easy_cleanup().
     if (handle != nullptr) {
       curl_easy_cleanup(handle);
+      handle = nullptr;
     }
+    if (mime != nullptr) {
+      curl_mime_free(mime);
+      mime = nullptr;
+    }
+    if (headers != nullptr) {
+      curl_slist_free_all(headers);
+      headers = nullptr;
+    }
+  }
+
+  ~CurlHandle() {
+    reset();
   }
 };
 
@@ -305,202 +384,608 @@ bool addFormData(curl_mime* mime, const http::FormData& fields) {
   return true;
 }
 
-void performRequest(
-    Transfer transfer,
-    const std::string& method,
-    const std::string& url,
-    const http::Headers& requestHeaders,
-    const http::Body& requestBody,
-    uint32_t timeout) {
-  const RequestActivity activity(url);
-  const auto complete = [&transfer](std::string error, bool timeoutError) {
-    if (transfer.callbacks.onResponseComplete) {
-      transfer.callbacks.onResponseComplete(std::move(error), timeoutError);
-    }
-  };
+struct EagerBlobResponse {
+  bool invalidUrl{false};
+  std::string invalidUrlError;
+  std::optional<std::string> data;
+};
 
-  if (url.starts_with("blob:")) {
-    try {
-      const folly::Uri uri(url);
-      auto path = uri.path();
-      while (!path.empty() && path.front() == '/') {
-        path.erase(path.begin());
-      }
-      uint64_t offset = 0;
-      uint64_t size = std::numeric_limits<uint64_t>::max();
-      const auto query = uri.query();
-      const auto offsetKey = query.find("offset=");
-      if (offsetKey != std::string::npos) {
-        offset = std::stoull(query.substr(offsetKey + 7));
-      }
-      const auto sizeKey = query.find("size=");
-      if (sizeKey != std::string::npos) {
-        size = std::stoull(query.substr(sizeKey + 5));
-      }
-      auto data = readBlob(path, offset, size);
-      if (!data) {
-        if (transfer.callbacks.onResponse) {
-          transfer.callbacks.onResponse(404, {}, url);
-        }
-        complete("Blob URL is no longer available", false);
-        return;
-      }
-      if (transfer.callbacks.onResponse) {
-        transfer.callbacks.onResponse(
-            200,
-            {{"Content-Length", std::to_string(data->size())},
-             {"Content-Type", "application/octet-stream"}},
-            url);
-      }
-      if (transfer.callbacks.sendIncrementalUpdates &&
-          transfer.callbacks.onBodyIncremental) {
-        transfer.callbacks.onBodyIncremental(
-            0,
-            static_cast<int64_t>(data->size()),
-            folly::IOBuf::copyBuffer(*data));
-      } else if (transfer.callbacks.onBody) {
-        transfer.callbacks.onBody(folly::IOBuf::copyBuffer(*data));
-      }
-      complete("", false);
-    } catch (const std::exception& error) {
-      complete(std::string("Invalid Blob URL: ") + error.what(), false);
+EagerBlobResponse readBlobUrlEagerly(const std::string& url) {
+  EagerBlobResponse response;
+  try {
+    const folly::Uri uri(url);
+    auto path = uri.path();
+    while (!path.empty() && path.front() == '/') {
+      path.erase(path.begin());
     }
-    return;
+    uint64_t offset = 0;
+    uint64_t size = std::numeric_limits<uint64_t>::max();
+    const auto query = uri.query();
+    const auto offsetKey = query.find("offset=");
+    if (offsetKey != std::string::npos) {
+      offset = std::stoull(query.substr(offsetKey + 7));
+    }
+    const auto sizeKey = query.find("size=");
+    if (sizeKey != std::string::npos) {
+      size = std::stoull(query.substr(sizeKey + 5));
+    }
+    response.data = readBlob(path, offset, size);
+  } catch (const std::exception& error) {
+    response.invalidUrl = true;
+    response.invalidUrlError = std::string("Invalid Blob URL: ") + error.what();
   }
+  return response;
+}
 
+struct CurlHttpRequest {
+  CurlTransfer transfer;
+  std::string method;
+  std::string url;
+  UrlAuthority authority;
+  http::Headers requestHeaders;
+  http::Body requestBody;
+  std::optional<std::string> requestBodyBuffer;
+  std::optional<EagerBlobResponse> eagerBlob;
+  uint32_t timeout{0};
+  HttpClock::time_point submittedAt{HttpClock::now()};
+  size_t resolverAttempt{0};
   CurlHandle curl;
-  curl.handle = curl_easy_init();
-  if (curl.handle == nullptr) {
-    complete("libcurl: could not create an easy handle", false);
+  std::unique_ptr<RequestActivity> activity;
+};
+
+void completeRequest(
+    std::shared_ptr<CurlHttpRequest> req,
+    std::string error,
+    bool timeoutError) {
+  if (req->transfer.callbacks.onResponseComplete) {
+    req->transfer.callbacks.onResponseComplete(std::move(error), timeoutError);
+  }
+  req->activity.reset();
+}
+
+void deliverBlobRequest(std::shared_ptr<CurlHttpRequest> req) {
+  if (isCancelled(req->transfer)) {
+    completeRequest(std::move(req), "Request cancelled", false);
     return;
   }
+  const auto& blob = *req->eagerBlob;
+  if (blob.invalidUrl) {
+    completeRequest(std::move(req), blob.invalidUrlError, false);
+    return;
+  }
+  if (!blob.data) {
+    if (req->transfer.callbacks.onResponse) {
+      req->transfer.callbacks.onResponse(404, {}, req->url);
+    }
+    completeRequest(std::move(req), "Blob URL is no longer available", false);
+    return;
+  }
+  if (req->transfer.callbacks.onResponse) {
+    req->transfer.callbacks.onResponse(
+        200,
+        {{"Content-Length", std::to_string(blob.data->size())},
+         {"Content-Type", "application/octet-stream"}},
+        req->url);
+  }
+  if (req->transfer.callbacks.sendIncrementalUpdates &&
+      req->transfer.callbacks.onBodyIncremental) {
+    req->transfer.callbacks.onBodyIncremental(
+        0,
+        static_cast<int64_t>(blob.data->size()),
+        folly::IOBuf::copyBuffer(*blob.data));
+  } else if (req->transfer.callbacks.onBody) {
+    req->transfer.callbacks.onBody(folly::IOBuf::copyBuffer(*blob.data));
+  }
+  completeRequest(std::move(req), "", false);
+}
 
-  for (const auto& [name, value] : requestHeaders) {
-    const std::string line = name + ": " + value;
-    curl.headers = curl_slist_append(curl.headers, line.c_str());
+// Applies the remaining timeout budget on `req.curl.handle`, clamping to
+// `long::max()` so uint32_t values > INT32_MAX never wrap negative on Windows
+// LLP64. Returns false if the request's timeout has already expired.
+bool applyRemainingTimeout(
+    CurlHttpRequest& req,
+    std::string& errorOut,
+    bool& timeoutOut) {
+  timeoutOut = false;
+  if (req.timeout == 0) {
+    return true;
+  }
+  const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             HttpClock::now() - req.submittedAt)
+                             .count();
+  const int64_t remainingMs = static_cast<int64_t>(req.timeout) - elapsedMs;
+  if (remainingMs <= 0) {
+    errorOut = curl_easy_strerror(CURLE_OPERATION_TIMEDOUT);
+    timeoutOut = true;
+    return false;
+  }
+  const int64_t clamped = std::min<int64_t>(
+      remainingMs, static_cast<int64_t>(std::numeric_limits<long>::max()));
+  const long timeoutMs = std::max<long>(1L, static_cast<long>(clamped));
+  if (req.curl.handle != nullptr) {
+    curl_easy_setopt(req.curl.handle, CURLOPT_TIMEOUT_MS, timeoutMs);
+  }
+  return true;
+}
+
+bool prepareEasyHandle(
+    CurlHttpRequest& req,
+    std::string& errorOut,
+    bool& timeoutOut) {
+  timeoutOut = false;
+  if (isCancelled(req.transfer)) {
+    errorOut = "Request cancelled";
+    return false;
+  }
+  if (!applyRemainingTimeout(req, errorOut, timeoutOut)) {
+    return false;
   }
 
-  curl_easy_setopt(curl.handle, CURLOPT_URL, url.c_str());
-  curl_easy_setopt(curl.handle, CURLOPT_USERAGENT, "react-native-gpui/0.1");
-  applyNetworkConfig(curl.handle, url);
-  curl_easy_setopt(curl.handle, CURLOPT_NOSIGNAL, 1L);
-  curl_easy_setopt(curl.handle, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(curl.handle, CURLOPT_ACCEPT_ENCODING, "");
-  curl_easy_setopt(curl.handle, CURLOPT_SHARE, sharedCookies().handle);
-  if (requestBody.withCredentials) {
+  req.curl.handle = curl_easy_init();
+  if (req.curl.handle == nullptr) {
+    errorOut = "libcurl: could not create an easy handle";
+    return false;
+  }
+
+  for (const auto& [name, value] : req.requestHeaders) {
+    const std::string line = name + ": " + value;
+    req.curl.headers = curl_slist_append(req.curl.headers, line.c_str());
+  }
+
+  curl_easy_setopt(req.curl.handle, CURLOPT_URL, req.url.c_str());
+  curl_easy_setopt(req.curl.handle, CURLOPT_USERAGENT, "react-native-gpui/0.1");
+  applyNetworkConfig(req.curl.handle, req.url);
+  curl_easy_setopt(req.curl.handle, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(req.curl.handle, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(req.curl.handle, CURLOPT_ACCEPT_ENCODING, "");
+  curl_easy_setopt(req.curl.handle, CURLOPT_SHARE, sharedCookies().handle);
+  if (req.requestBody.withCredentials) {
     // Enables libcurl's in-memory cookie engine. Cookie data is shared between
     // requests for the lifetime of the process and is never written to disk.
-    curl_easy_setopt(curl.handle, CURLOPT_COOKIEFILE, "");
+    curl_easy_setopt(req.curl.handle, CURLOPT_COOKIEFILE, "");
   }
-  curl_easy_setopt(curl.handle, CURLOPT_WRITEFUNCTION, writeCallback);
-  curl_easy_setopt(curl.handle, CURLOPT_WRITEDATA, &transfer);
-  curl_easy_setopt(curl.handle, CURLOPT_HEADERFUNCTION, headerCallback);
-  curl_easy_setopt(curl.handle, CURLOPT_HEADERDATA, &transfer);
-  curl_easy_setopt(curl.handle, CURLOPT_NOPROGRESS, 0L);
-  curl_easy_setopt(curl.handle, CURLOPT_XFERINFOFUNCTION, progressCallback);
-  curl_easy_setopt(curl.handle, CURLOPT_XFERINFODATA, &transfer);
-  if (curl.headers != nullptr) {
-    curl_easy_setopt(curl.handle, CURLOPT_HTTPHEADER, curl.headers);
+  curl_easy_setopt(req.curl.handle, CURLOPT_WRITEFUNCTION, writeCallback);
+  curl_easy_setopt(req.curl.handle, CURLOPT_WRITEDATA, &req.transfer);
+  curl_easy_setopt(req.curl.handle, CURLOPT_HEADERFUNCTION, headerCallback);
+  curl_easy_setopt(req.curl.handle, CURLOPT_HEADERDATA, &req.transfer);
+  curl_easy_setopt(req.curl.handle, CURLOPT_NOPROGRESS, 0L);
+  curl_easy_setopt(req.curl.handle, CURLOPT_XFERINFOFUNCTION, progressCallback);
+  curl_easy_setopt(req.curl.handle, CURLOPT_XFERINFODATA, &req.transfer);
+  if (req.curl.headers != nullptr) {
+    curl_easy_setopt(req.curl.handle, CURLOPT_HTTPHEADER, req.curl.headers);
   }
-  if (timeout > 0) {
+  if (req.timeout > 0) {
     // `XMLHttpRequest.timeout` is in milliseconds, 0 meaning "no timeout".
-    curl_easy_setopt(
-        curl.handle, CURLOPT_TIMEOUT_MS, static_cast<long>(timeout));
+    if (!applyRemainingTimeout(req, errorOut, timeoutOut)) {
+      req.curl.reset();
+      return false;
+    }
   } else {
-    curl_easy_setopt(curl.handle, CURLOPT_CONNECTTIMEOUT_MS, 30000L);
+    curl_easy_setopt(req.curl.handle, CURLOPT_CONNECTTIMEOUT_MS, 30000L);
   }
-  curl_easy_setopt(curl.handle, CURLOPT_TCP_KEEPALIVE, 1L);
-  if (method != "GET" && method != "get") {
-    curl_easy_setopt(curl.handle, CURLOPT_CUSTOMREQUEST, method.c_str());
+  curl_easy_setopt(req.curl.handle, CURLOPT_TCP_KEEPALIVE, 1L);
+  if (req.method != "GET" && req.method != "get") {
+    curl_easy_setopt(
+        req.curl.handle, CURLOPT_CUSTOMREQUEST, req.method.c_str());
   }
-  // libcurl reads CURLOPT_POSTFIELDS during the transfer, without a copy.
-  std::optional<std::string> requestBodyBuffer;
-  if (requestBody.formData) {
-    curl.mime = curl_mime_init(curl.handle);
-    if (curl.mime == nullptr ||
-        !addFormData(curl.mime, *requestBody.formData)) {
-      complete("Invalid FormData request body", false);
-      return;
+
+  // libcurl reads CURLOPT_POSTFIELDS during the transfer, without a copy, so
+  // decoded buffers live on `req` until `req.curl.reset()`.
+  if (req.requestBody.formData) {
+    req.curl.mime = curl_mime_init(req.curl.handle);
+    if (req.curl.mime == nullptr ||
+        !addFormData(req.curl.mime, *req.requestBody.formData)) {
+      req.curl.reset();
+      errorOut = "Invalid FormData request body";
+      return false;
     }
-    curl_easy_setopt(curl.handle, CURLOPT_MIMEPOST, curl.mime);
-  } else if (requestBody.blob) {
-    auto blob = readBlob(
-        requestBody.blob->blobId,
-        requestBody.blob->offset,
-        requestBody.blob->size);
-    if (!blob) {
-      complete("Blob request body is no longer available", false);
-      return;
-    }
-    requestBodyBuffer = std::move(*blob);
-    curl_easy_setopt(
-        curl.handle, CURLOPT_POSTFIELDS, requestBodyBuffer->data());
-    curl_easy_setopt(
-        curl.handle,
-        CURLOPT_POSTFIELDSIZE_LARGE,
-        static_cast<curl_off_t>(requestBodyBuffer->size()));
-  } else if (requestBody.base64) {
-    requestBodyBuffer = decodeBase64(*requestBody.base64);
-    if (!requestBodyBuffer) {
-      complete("Invalid base64 request body", false);
-      return;
+    curl_easy_setopt(req.curl.handle, CURLOPT_MIMEPOST, req.curl.mime);
+  } else if (req.requestBody.blob) {
+    // `sendRequest()` eagerly copied valid blobs into `requestBody.string`; a
+    // remaining `blob` means the blob was already gone before submission.
+    req.curl.reset();
+    errorOut = "Blob request body is no longer available";
+    return false;
+  } else if (req.requestBody.base64) {
+    req.requestBodyBuffer = decodeBase64(*req.requestBody.base64);
+    if (!req.requestBodyBuffer) {
+      req.curl.reset();
+      errorOut = "Invalid base64 request body";
+      return false;
     }
     curl_easy_setopt(
-        curl.handle, CURLOPT_POSTFIELDS, requestBodyBuffer->data());
+        req.curl.handle, CURLOPT_POSTFIELDS, req.requestBodyBuffer->data());
     curl_easy_setopt(
-        curl.handle,
+        req.curl.handle,
         CURLOPT_POSTFIELDSIZE_LARGE,
-        static_cast<curl_off_t>(requestBodyBuffer->size()));
-  } else if (requestBody.string.has_value()) {
+        static_cast<curl_off_t>(req.requestBodyBuffer->size()));
+  } else if (req.requestBody.string.has_value()) {
     curl_easy_setopt(
-        curl.handle, CURLOPT_POSTFIELDS, requestBody.string->data());
+        req.curl.handle, CURLOPT_POSTFIELDS, req.requestBody.string->data());
     curl_easy_setopt(
-        curl.handle,
+        req.curl.handle,
         CURLOPT_POSTFIELDSIZE_LARGE,
-        static_cast<curl_off_t>(requestBody.string->size()));
+        static_cast<curl_off_t>(req.requestBody.string->size()));
   }
 
-  CURLcode result = curl_easy_perform(curl.handle);
-  // A name the DNS-over-HTTPS server could not give goes to the next server,
-  // then to the system resolver, as long as nothing has come back yet.
-  for (size_t resolverAttempt = 0; result == CURLE_COULDNT_RESOLVE_HOST &&
-       transfer.responseHeaders.empty() && transfer.body.empty() &&
-       !isCancelled(transfer) &&
-       fallBackResolver(curl.handle, resolverAttempt);) {
-    result = curl_easy_perform(curl.handle);
-  }
-
-  long responseCode = 0;
-  char* effectiveUrlValue = nullptr;
-  curl_easy_getinfo(curl.handle, CURLINFO_RESPONSE_CODE, &responseCode);
-  curl_easy_getinfo(curl.handle, CURLINFO_EFFECTIVE_URL, &effectiveUrlValue);
-  const std::string effectiveUrl =
-      effectiveUrlValue == nullptr ? url : effectiveUrlValue;
-  curl_easy_cleanup(curl.handle);
-  curl.handle = nullptr;
-
-  if (isCancelled(transfer)) {
-    complete("Request cancelled", false);
-    return;
-  }
-  if (result != CURLE_OK) {
-    const auto error = curl_easy_strerror(result);
-    LOG(ERROR) << "[gpui-http] " << method << " " << url
-               << " failed: " << error;
-    complete(error, result == CURLE_OPERATION_TIMEDOUT);
-    return;
-  }
-
-  const auto statusCode = static_cast<uint16_t>(responseCode);
-  if (transfer.callbacks.onResponse) {
-    transfer.callbacks.onResponse(
-        statusCode, transfer.responseHeaders, effectiveUrl);
-  }
-  if (transfer.callbacks.onBody && !transfer.callbacks.sendIncrementalUpdates) {
-    transfer.callbacks.onBody(folly::IOBuf::copyBuffer(transfer.body));
-  }
-  complete("", false);
+  return true;
 }
+
+class CurlMultiPool {
+ public:
+  CurlMultiPool() {
+    ensureCurlInitialized();
+    multi_ = curl_multi_init();
+    if (multi_ != nullptr) {
+      curl_multi_setopt(
+          multi_, CURLMOPT_MAX_TOTAL_CONNECTIONS, kMaxTotalConnections);
+      curl_multi_setopt(
+          multi_, CURLMOPT_MAX_HOST_CONNECTIONS, kMaxHostConnections);
+      curl_multi_setopt(multi_, CURLMOPT_MAXCONNECTS, kMaxCachedConnections);
+      curl_multi_setopt(multi_, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+    }
+    std::thread([this]() { runLoop(); }).detach();
+  }
+
+  void submit(std::shared_ptr<CurlHttpRequest> req) {
+    {
+      std::lock_guard<std::mutex> lock(queueMutex_);
+      incoming_.push_back(std::move(req));
+    }
+    cv_.notify_one();
+    if (multi_ != nullptr) {
+      curl_multi_wakeup(multi_);
+    }
+  }
+
+  void notifyCancel(const std::shared_ptr<CurlCancellation>& cancellation) {
+    cancellation->cancelled.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(queueMutex_);
+      hasCancellations_ = true;
+    }
+    cv_.notify_one();
+    if (multi_ != nullptr) {
+      curl_multi_wakeup(multi_);
+    }
+  }
+
+ private:
+  void runLoop() {
+    std::deque<std::shared_ptr<CurlHttpRequest>> pending;
+    std::unordered_map<CURL*, std::shared_ptr<CurlHttpRequest>> active;
+    std::unordered_map<std::string, size_t> activePerHost;
+
+    for (;;) {
+      bool sawCancellations = false;
+      {
+        std::unique_lock<std::mutex> lock(queueMutex_);
+        if (active.empty() && pending.empty() && incoming_.empty() &&
+            !hasCancellations_) {
+          cv_.wait(lock, [this]() {
+            return !incoming_.empty() || hasCancellations_;
+          });
+        }
+        while (!incoming_.empty()) {
+          pending.push_back(std::move(incoming_.front()));
+          incoming_.pop_front();
+        }
+        sawCancellations = hasCancellations_;
+        hasCancellations_ = false;
+      }
+
+      if (sawCancellations) {
+        cancelActiveTransfers(active, activePerHost);
+        cancelPendingTransfers(pending);
+      }
+
+      expireTimedOutPending(pending);
+      promotePendingTransfers(pending, active, activePerHost);
+
+      if (active.empty()) {
+        continue;
+      }
+
+      int stillRunning = 0;
+      CURLMcode mc = CURLM_OK;
+      do {
+        mc = curl_multi_perform(multi_, &stillRunning);
+      } while (mc == CURLM_CALL_MULTI_PERFORM);
+      if (mc != CURLM_OK) {
+        LOG(WARNING) << "[gpui-http] curl_multi_perform failed: "
+                     << curl_multi_strerror(mc);
+      }
+
+      const bool completedAny = drainCompletedTransfers(active, activePerHost);
+
+      if (completedAny && !pending.empty()) {
+        continue;
+      }
+
+      bool hasQueuedWork = false;
+      {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        hasQueuedWork = !incoming_.empty() || hasCancellations_;
+      }
+      if (hasQueuedWork || active.empty()) {
+        continue;
+      }
+
+      const int pollTimeoutMs = computePollTimeoutMs(pending);
+      const CURLMcode pollRc =
+          curl_multi_poll(multi_, nullptr, 0, pollTimeoutMs, nullptr);
+      if (pollRc != CURLM_OK) {
+        LOG(WARNING) << "[gpui-http] curl_multi_poll failed: "
+                     << curl_multi_strerror(pollRc);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    }
+  }
+
+  static void decrementHostActive(
+      std::unordered_map<std::string, size_t>& activePerHost,
+      const std::string& hostKey) {
+    auto it = activePerHost.find(hostKey);
+    if (it != activePerHost.end() && --it->second == 0) {
+      activePerHost.erase(it);
+    }
+  }
+
+  void cancelActiveTransfers(
+      std::unordered_map<CURL*, std::shared_ptr<CurlHttpRequest>>& active,
+      std::unordered_map<std::string, size_t>& activePerHost) {
+    std::vector<std::shared_ptr<CurlHttpRequest>> cancelled;
+    for (auto it = active.begin(); it != active.end();) {
+      if (isCancelled(it->second->transfer)) {
+        curl_multi_remove_handle(multi_, it->first);
+        it->second->curl.reset();
+        decrementHostActive(activePerHost, it->second->authority.key);
+        cancelled.push_back(std::move(it->second));
+        it = active.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto& req : cancelled) {
+      completeRequest(std::move(req), "Request cancelled", false);
+    }
+  }
+
+  void cancelPendingTransfers(
+      std::deque<std::shared_ptr<CurlHttpRequest>>& pending) {
+    std::deque<std::shared_ptr<CurlHttpRequest>> kept;
+    while (!pending.empty()) {
+      auto req = std::move(pending.front());
+      pending.pop_front();
+      if (isCancelled(req->transfer)) {
+        completeRequest(std::move(req), "Request cancelled", false);
+      } else {
+        kept.push_back(std::move(req));
+      }
+    }
+    pending = std::move(kept);
+  }
+
+  void expireTimedOutPending(
+      std::deque<std::shared_ptr<CurlHttpRequest>>& pending) {
+    if (pending.empty()) {
+      return;
+    }
+    const auto now = HttpClock::now();
+    std::deque<std::shared_ptr<CurlHttpRequest>> kept;
+    while (!pending.empty()) {
+      auto req = std::move(pending.front());
+      pending.pop_front();
+      if (!req->eagerBlob && req->timeout > 0) {
+        const auto elapsedMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - req->submittedAt)
+                .count();
+        if (elapsedMs >= static_cast<int64_t>(req->timeout)) {
+          completeRequest(
+              std::move(req),
+              curl_easy_strerror(CURLE_OPERATION_TIMEDOUT),
+              true);
+          continue;
+        }
+      }
+      kept.push_back(std::move(req));
+    }
+    pending = std::move(kept);
+  }
+
+  void promotePendingTransfers(
+      std::deque<std::shared_ptr<CurlHttpRequest>>& pending,
+      std::unordered_map<CURL*, std::shared_ptr<CurlHttpRequest>>& active,
+      std::unordered_map<std::string, size_t>& activePerHost) {
+    if (pending.empty()) {
+      return;
+    }
+    std::deque<std::shared_ptr<CurlHttpRequest>> remaining;
+    while (!pending.empty()) {
+      auto req = std::move(pending.front());
+      pending.pop_front();
+
+      if (isCancelled(req->transfer)) {
+        completeRequest(std::move(req), "Request cancelled", false);
+        continue;
+      }
+      // Local in-memory `blob:` reads consume zero FDs/sockets and must never
+      // be blocked behind HTTP transfer limits.
+      if (req->eagerBlob.has_value()) {
+        deliverBlobRequest(std::move(req));
+        continue;
+      }
+
+      const size_t hostActive = activePerHost[req->authority.key];
+      const bool underHostCap = hostActive < kMaxActivePerHost;
+      const bool underGlobalCap =
+          active.size() < kMaxActiveTransfers || req->authority.loopback;
+      if (!underHostCap || !underGlobalCap) {
+        remaining.push_back(std::move(req));
+        continue;
+      }
+
+      if (multi_ == nullptr) {
+        completeRequest(
+            std::move(req), "libcurl: could not create a multi handle", false);
+        continue;
+      }
+
+      std::string error;
+      bool timedOut = false;
+      if (!prepareEasyHandle(*req, error, timedOut)) {
+        completeRequest(std::move(req), std::move(error), timedOut);
+        continue;
+      }
+
+      const CURLMcode addResult =
+          curl_multi_add_handle(multi_, req->curl.handle);
+      if (addResult != CURLM_OK) {
+        req->curl.reset();
+        completeRequest(std::move(req), curl_multi_strerror(addResult), false);
+        continue;
+      }
+      ++activePerHost[req->authority.key];
+      active.emplace(req->curl.handle, std::move(req));
+    }
+    pending = std::move(remaining);
+  }
+
+  bool drainCompletedTransfers(
+      std::unordered_map<CURL*, std::shared_ptr<CurlHttpRequest>>& active,
+      std::unordered_map<std::string, size_t>& activePerHost) {
+    bool completedAny = false;
+    int msgsLeft = 0;
+    while (CURLMsg* msg = curl_multi_info_read(multi_, &msgsLeft)) {
+      if (msg->msg != CURLMSG_DONE) {
+        continue;
+      }
+      CURL* easy = msg->easy_handle;
+      CURLcode result = msg->data.result;
+      auto it = active.find(easy);
+      if (it == active.end()) {
+        continue;
+      }
+      auto req = std::move(it->second);
+      active.erase(it);
+      curl_multi_remove_handle(multi_, easy);
+
+      // A name the DNS-over-HTTPS server could not give goes to the next
+      // server, then to the system resolver, as long as nothing has come back
+      // yet and the request's timeout budget has not expired.
+      if (result == CURLE_COULDNT_RESOLVE_HOST &&
+          req->transfer.responseHeaders.empty() && req->transfer.body.empty() &&
+          !isCancelled(req->transfer) &&
+          fallBackResolver(req->curl.handle, req->resolverAttempt)) {
+        std::string timeoutErrorText;
+        bool timedOut = false;
+        if (!applyRemainingTimeout(*req, timeoutErrorText, timedOut)) {
+          result = CURLE_OPERATION_TIMEDOUT;
+        } else {
+          const CURLMcode readd =
+              curl_multi_add_handle(multi_, req->curl.handle);
+          if (readd == CURLM_OK) {
+            active.emplace(req->curl.handle, std::move(req));
+            continue;
+          }
+          result = CURLE_FAILED_INIT;
+        }
+      }
+
+      decrementHostActive(activePerHost, req->authority.key);
+      completedAny = true;
+      long responseCode = 0;
+      char* effectiveUrlValue = nullptr;
+      curl_easy_getinfo(
+          req->curl.handle, CURLINFO_RESPONSE_CODE, &responseCode);
+      curl_easy_getinfo(
+          req->curl.handle, CURLINFO_EFFECTIVE_URL, &effectiveUrlValue);
+      const std::string effectiveUrl =
+          effectiveUrlValue == nullptr ? req->url : effectiveUrlValue;
+      req->curl.reset();
+
+      if (isCancelled(req->transfer)) {
+        completeRequest(std::move(req), "Request cancelled", false);
+        continue;
+      }
+      if (result != CURLE_OK) {
+        const auto error = curl_easy_strerror(result);
+        LOG(ERROR) << "[gpui-http] " << req->method << " " << req->url
+                   << " failed: " << error;
+        completeRequest(
+            std::move(req), error, result == CURLE_OPERATION_TIMEDOUT);
+        continue;
+      }
+
+      const auto statusCode = static_cast<uint16_t>(responseCode);
+      if (req->transfer.callbacks.onResponse) {
+        req->transfer.callbacks.onResponse(
+            statusCode, req->transfer.responseHeaders, effectiveUrl);
+      }
+      if (req->transfer.callbacks.onBody &&
+          !req->transfer.callbacks.sendIncrementalUpdates) {
+        req->transfer.callbacks.onBody(
+            folly::IOBuf::copyBuffer(req->transfer.body));
+      }
+      completeRequest(std::move(req), "", false);
+    }
+    return completedAny;
+  }
+
+  int computePollTimeoutMs(
+      const std::deque<std::shared_ptr<CurlHttpRequest>>& pending) const {
+    int pollTimeoutMs = kMaxMultiPollTimeoutMs;
+    if (pending.empty()) {
+      return pollTimeoutMs;
+    }
+    const auto now = HttpClock::now();
+    for (const auto& req : pending) {
+      if (req->timeout == 0) {
+        continue;
+      }
+      const auto elapsedMs =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              now - req->submittedAt)
+              .count();
+      const int64_t remaining = static_cast<int64_t>(req->timeout) - elapsedMs;
+      if (remaining <= 0) {
+        return 1;
+      }
+      if (remaining < pollTimeoutMs) {
+        pollTimeoutMs = static_cast<int>(remaining);
+      }
+    }
+    return pollTimeoutMs;
+  }
+
+  CURLM* multi_{nullptr};
+  std::mutex queueMutex_;
+  std::condition_variable cv_;
+  std::deque<std::shared_ptr<CurlHttpRequest>> incoming_;
+  bool hasCancellations_{false};
+};
+
+// Intentional immortal singleton: the multi loop thread is detached and must
+// outlive static destructors on exit so in-flight callbacks and `cancel()`
+// never touch destroyed state during shutdown.
+CurlMultiPool& multiPool() {
+  static auto* pool = new CurlMultiPool();
+  return *pool;
+}
+
+class CurlRequestToken final : public http::IRequestToken {
+ public:
+  explicit CurlRequestToken(std::shared_ptr<CurlCancellation> cancellation)
+      : cancellation_(std::move(cancellation)) {}
+
+  void cancel() noexcept override {
+    multiPool().notifyCancel(cancellation_);
+  }
+
+ private:
+  std::shared_ptr<CurlCancellation> cancellation_;
+};
 
 class CurlHttpClient final : public IHttpClient {
  public:
@@ -512,36 +997,36 @@ class CurlHttpClient final : public IHttpClient {
       const http::Body& body = {},
       uint32_t timeout = 0,
       std::optional<std::string> /*loggingId*/ = std::nullopt) override {
-    ensureCurlInitialized();
+    auto cancellation = std::make_shared<CurlCancellation>();
+    auto req = std::make_shared<CurlHttpRequest>();
+    req->transfer.cancellation = cancellation;
+    req->transfer.callbacks = std::move(callbacks);
+    req->method = method;
+    req->url = url;
+    req->authority = parseUrlAuthority(url);
+    req->requestHeaders = headers;
+    req->requestBody = body;
+    req->timeout = timeout;
+    req->submittedAt = HttpClock::now();
+    req->activity = std::make_unique<RequestActivity>(url);
 
-    auto cancellation = std::make_shared<Cancellation>();
-    Transfer transfer;
-    transfer.cancellation = cancellation;
-    transfer.callbacks = std::move(callbacks);
-
-    // Read before returning: JavaScript can release the blob after that.
-    http::Body requestBody = body;
-    if (body.blob) {
-      if (auto bytes =
-              readBlob(body.blob->blobId, body.blob->offset, body.blob->size)) {
-        requestBody.string = std::move(*bytes);
-        requestBody.blob.reset();
+    // Read blobs eagerly before returning: JavaScript can release them right
+    // after `sendRequest`, and reading here keeps the detached multi thread
+    // independent of BlobModule's static state on exit.
+    if (url.starts_with("blob:")) {
+      req->eagerBlob = readBlobUrlEagerly(url);
+    }
+    if (req->requestBody.blob) {
+      if (auto bytes = readBlob(
+              req->requestBody.blob->blobId,
+              req->requestBody.blob->offset,
+              req->requestBody.blob->size)) {
+        req->requestBody.string = std::move(*bytes);
+        req->requestBody.blob.reset();
       }
     }
 
-    // The request runs to completion on its own thread: callers block on a
-    // future that these callbacks resolve, so the request must not occupy the
-    // calling thread.
-    std::thread(
-        performRequest,
-        std::move(transfer),
-        method,
-        url,
-        headers,
-        std::move(requestBody),
-        timeout)
-        .detach();
-
+    multiPool().submit(std::move(req));
     return std::make_unique<CurlRequestToken>(std::move(cancellation));
   }
 };
@@ -549,14 +1034,15 @@ class CurlHttpClient final : public IHttpClient {
 } // namespace
 
 extern "C" uint64_t rn_gpui_http_requests_in_flight() noexcept {
-  return httpRequestsInFlight.load(std::memory_order_relaxed);
+  return inFlightTracker().count.load(std::memory_order_relaxed);
 }
 
 extern "C" uint64_t rn_gpui_http_requests_not_ignored(
     const char* newline_separated_patterns) noexcept {
-  std::lock_guard<std::mutex> lock(httpRequestsMutex);
+  auto& tracker = inFlightTracker();
+  std::lock_guard<std::mutex> lock(tracker.mutex);
   uint64_t count = 0;
-  for (const auto& [url, active] : httpRequestUrlsInFlight) {
+  for (const auto& [url, active] : tracker.urls) {
     bool ignored = false;
     if (newline_separated_patterns != nullptr) {
       const std::string patterns(newline_separated_patterns);

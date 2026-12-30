@@ -49,9 +49,17 @@ struct Config {
   std::vector<std::string> doh;
 };
 
-std::mutex configMutex;
-Config config;
-std::string caFile;
+struct NetworkConfigState {
+  std::mutex mutex;
+  Config config;
+  std::string caFile;
+};
+
+// Immortal singleton: read by the detached HTTP multi loop thread across exit.
+NetworkConfigState& networkConfigState() {
+  static auto* state = new NetworkConfigState();
+  return *state;
+}
 
 std::string lower(std::string value) {
   std::transform(
@@ -357,15 +365,24 @@ int number(CFDictionaryRef dictionary, CFStringRef key) {
 }
 
 // The system's proxies, read at most every few seconds.
+struct SystemRulesCache {
+  std::mutex mutex;
+  Rules cached;
+  std::chrono::steady_clock::time_point readAt;
+  bool haveCache{false};
+};
+
+SystemRulesCache& systemRulesCache() {
+  static auto* cache = new SystemRulesCache();
+  return *cache;
+}
+
 Rules systemRules() {
-  static std::mutex mutex;
-  static Rules cached;
-  static std::chrono::steady_clock::time_point readAt;
-  static bool haveCache = false;
-  std::lock_guard<std::mutex> lock(mutex);
+  auto& cache = systemRulesCache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
   const auto now = std::chrono::steady_clock::now();
-  if (haveCache && now - readAt < std::chrono::seconds(5)) {
-    return cached;
+  if (cache.haveCache && now - cache.readAt < std::chrono::seconds(5)) {
+    return cache.cached;
   }
   Rules rules;
   if (const auto settings = SCDynamicStoreCopyProxies(nullptr)) {
@@ -424,9 +441,9 @@ Rules systemRules() {
     }
     CFRelease(settings);
   }
-  cached = rules;
-  readAt = now;
-  haveCache = true;
+  cache.cached = rules;
+  cache.readAt = now;
+  cache.haveCache = true;
   return rules;
 }
 #endif
@@ -465,8 +482,9 @@ std::optional<std::string> proxyFor(
 std::optional<std::string> resolveProxy(const std::string& url) {
   Config snapshot;
   {
-    std::lock_guard<std::mutex> lock(configMutex);
-    snapshot = config;
+    auto& state = networkConfigState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    snapshot = state.config;
   }
   switch (snapshot.mode) {
     case Mode::Direct:
@@ -513,14 +531,16 @@ rust::String rn_gpui_network_configure(
     return "unknown proxy mode \"" + modeText + "\"";
   }
   next.doh = split(std::string(doh), "\n");
-  std::lock_guard<std::mutex> lock(configMutex);
-  config = std::move(next);
+  auto& state = networkConfigState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.config = std::move(next);
   return "";
 }
 
 void rn_gpui_network_set_ca_file(rust::Str path) {
-  std::lock_guard<std::mutex> lock(configMutex);
-  caFile = std::string(path);
+  auto& state = networkConfigState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.caFile = std::string(path);
 }
 
 rust::String rn_gpui_network_proxy_for(rust::Str url) {
@@ -532,9 +552,10 @@ void applyNetworkConfig(CURL* handle, const std::string& url) {
   Config snapshot;
   std::string trusted;
   {
-    std::lock_guard<std::mutex> lock(configMutex);
-    snapshot = config;
-    trusted = caFile;
+    auto& state = networkConfigState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    snapshot = state.config;
+    trusted = state.caFile;
   }
   if (!trusted.empty()) {
     curl_easy_setopt(handle, CURLOPT_CAINFO, trusted.c_str());
@@ -554,8 +575,9 @@ void applyNetworkConfig(CURL* handle, const std::string& url) {
 bool fallBackResolver(CURL* handle, size_t& attempt) {
   std::vector<std::string> servers;
   {
-    std::lock_guard<std::mutex> lock(configMutex);
-    servers = config.doh;
+    auto& state = networkConfigState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    servers = state.config.doh;
   }
   if (servers.empty() || attempt >= servers.size()) {
     return false;

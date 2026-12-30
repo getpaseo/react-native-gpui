@@ -23,6 +23,11 @@
 #include <unordered_map>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <sys/resource.h>
+#endif
+
 extern "C" uint64_t rn_gpui_http_requests_in_flight() noexcept;
 
 // Minimal stubs for symbols GpuiHttpClient / GpuiHttpBridge call outside the
@@ -496,6 +501,634 @@ void checkHttpBridgeCancelAbortsCurl() {
   serverThread.join();
 }
 
+#if !defined(_WIN32)
+size_t countOpenFds() {
+#if defined(__APPLE__)
+  const char* dirPath = "/dev/fd";
+#else
+  const char* dirPath = "/proc/self/fd";
+#endif
+  DIR* dir = opendir(dirPath);
+  if (dir == nullptr) {
+    return 0;
+  }
+  size_t count = 0;
+  while (struct dirent* entry = readdir(dir)) {
+    if (entry->d_name[0] != '.') {
+      ++count;
+    }
+  }
+  closedir(dir);
+  return count > 0 ? count - 1 : 0;
+}
+#endif
+
+// 5. Burst 100 concurrent HTTP requests under RLIMIT_NOFILE=256 (Unix):
+//    100/100 must succeed, connections must be pooled/reused, and peak FDs
+//    must stay tightly bounded.
+void checkBurst100ConcurrentRequestsUnderLowFdLimit() {
+#if !defined(_WIN32)
+  struct rlimit prevLimit {};
+  bool loweredLimit = false;
+  if (getrlimit(RLIMIT_NOFILE, &prevLimit) == 0) {
+    const rlim_t target = prevLimit.rlim_max < 256 ? prevLimit.rlim_max : 256;
+    if (target < prevLimit.rlim_cur) {
+      struct rlimit lowLimit {
+        target, prevLimit.rlim_max
+      };
+      if (setrlimit(RLIMIT_NOFILE, &lowLimit) == 0) {
+        loweredLimit = true;
+      }
+    }
+  }
+#endif
+
+  constexpr int kBurstCount = 100;
+  boost::asio::io_context io;
+  tcp::acceptor acceptor(
+      io, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+  const uint16_t port = acceptor.local_endpoint().port();
+
+  std::atomic<bool> stopping{false};
+  std::atomic<int> acceptedConnections{0};
+  std::atomic<int> servedRequests{0};
+  std::mutex socketsMutex;
+  std::vector<std::shared_ptr<tcp::socket>> acceptedSockets;
+  std::vector<std::thread> workers;
+
+  std::thread acceptThread([&] {
+    while (!stopping.load()) {
+      boost::system::error_code ec;
+      auto sock = std::make_shared<tcp::socket>(io);
+      acceptor.accept(*sock, ec);
+      if (ec || stopping.load()) {
+        break;
+      }
+      acceptedConnections.fetch_add(1);
+      {
+        std::lock_guard<std::mutex> lock(socketsMutex);
+        acceptedSockets.push_back(sock);
+      }
+      workers.emplace_back([sock, &servedRequests] {
+        try {
+          boost::asio::streambuf buf;
+          for (;;) {
+            boost::system::error_code readEc;
+            boost::asio::read_until(*sock, buf, "\r\n\r\n", readEc);
+            if (readEc) {
+              break;
+            }
+            const auto headerEnd = std::string(
+                                       boost::asio::buffers_begin(buf.data()),
+                                       boost::asio::buffers_end(buf.data()))
+                                       .find("\r\n\r\n");
+            buf.consume(headerEnd + 4);
+            servedRequests.fetch_add(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const std::string reply =
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\npong";
+            boost::asio::write(*sock, boost::asio::buffer(reply), readEc);
+            if (readEc) {
+              break;
+            }
+          }
+        } catch (...) {
+        }
+      });
+    }
+  });
+
+#if !defined(_WIN32)
+  const size_t baselineFds = countOpenFds();
+  std::atomic<size_t> peakFds{baselineFds};
+  std::atomic<bool> stopSampler{false};
+  std::thread sampler([&] {
+    while (!stopSampler.load()) {
+      const size_t open = countOpenFds();
+      size_t prev = peakFds.load();
+      while (open > prev && !peakFds.compare_exchange_weak(prev, open)) {
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
+#endif
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  int completed = 0;
+  int succeeded = 0;
+
+  auto client = rngpui::gpui_http_client_factory()();
+  std::vector<std::unique_ptr<facebook::react::http::IRequestToken>> tokens;
+  tokens.reserve(kBurstCount);
+
+  for (int i = 0; i < kBurstCount; ++i) {
+    auto status = std::make_shared<uint16_t>(0);
+    auto bodyText = std::make_shared<std::string>();
+    facebook::react::http::NetworkCallbacks callbacks;
+    callbacks.onResponse =
+        [status](uint16_t code, facebook::react::http::Headers, std::string) {
+          *status = code;
+        };
+    callbacks.onBody = [bodyText](std::unique_ptr<folly::IOBuf> buf) {
+      if (buf) {
+        *bodyText = buf->moveToFbString().toStdString();
+      }
+    };
+    callbacks.onResponseComplete = [&, status, bodyText](
+                                       std::string err, bool) {
+      std::lock_guard<std::mutex> lock(mutex);
+      ++completed;
+      if (err.empty() && *status == 200 && *bodyText == "pong") {
+        ++succeeded;
+      }
+      if (completed == kBurstCount) {
+        cv.notify_all();
+      }
+    };
+    tokens.push_back(client->sendRequest(
+        std::move(callbacks),
+        "GET",
+        "http://127.0.0.1:" + std::to_string(port) + "/img/" +
+            std::to_string(i),
+        {},
+        {},
+        10000));
+  }
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool allDone = cv.wait_for(lock, std::chrono::seconds(15), [&] {
+      return completed == kBurstCount;
+    });
+    check(
+        allDone,
+        "http-burst: all 100 concurrent requests completed (completed=" +
+            std::to_string(completed) + ")");
+  }
+
+#if !defined(_WIN32)
+  stopSampler.store(true);
+  sampler.join();
+#endif
+
+  stopping.store(true);
+  {
+    boost::system::error_code ec;
+    tcp::socket wake(io);
+    wake.connect(
+        tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), port), ec);
+  }
+  acceptThread.join();
+  {
+    std::lock_guard<std::mutex> lock(socketsMutex);
+    for (auto& sock : acceptedSockets) {
+      boost::system::error_code ec;
+      sock->shutdown(tcp::socket::shutdown_both, ec);
+      sock->close(ec);
+    }
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+
+#if !defined(_WIN32)
+  if (loweredLimit) {
+    setrlimit(RLIMIT_NOFILE, &prevLimit);
+  }
+  const size_t peakDelta =
+      peakFds.load() > baselineFds ? peakFds.load() - baselineFds : 0;
+  std::printf(
+      "http-burst: %d/%d ok, connections=%d, baseline_fds=%zu, peak_fds=%zu, delta=%zu\n",
+      succeeded,
+      kBurstCount,
+      acceptedConnections.load(),
+      baselineFds,
+      peakFds.load(),
+      peakDelta);
+  check(
+      peakDelta <= 96,
+      "http-burst: peak FD delta stays bounded <= 96 (delta=" +
+          std::to_string(peakDelta) + ")");
+#endif
+
+  check(
+      succeeded == kBurstCount,
+      "http-burst: 100/100 requests succeeded (got " +
+          std::to_string(succeeded) + ")");
+  check(
+      acceptedConnections.load() <= 24,
+      "http-burst: connections reused via CURLM pool (accepted=" +
+          std::to_string(acceptedConnections.load()) + ")");
+}
+
+// 6. Incremental streaming callbacks must deliver chunks incrementally as they
+//    arrive (server waits for chunk 1 callback before sending chunk 2).
+void checkIncrementalStreamingDeliversChunks() {
+  boost::asio::io_context io;
+  tcp::acceptor acceptor(
+      io, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+  const uint16_t port = acceptor.local_endpoint().port();
+
+  std::mutex chunkMutex;
+  std::condition_variable chunkCv;
+  bool firstChunkReceived = false;
+
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(io);
+      acceptor.accept(sock);
+      boost::asio::streambuf buf;
+      boost::asio::read_until(sock, buf, "\r\n\r\n");
+      const std::string hdr =
+          "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
+      boost::asio::write(sock, boost::asio::buffer(hdr));
+      boost::asio::write(sock, boost::asio::buffer("hello", 5));
+      {
+        std::unique_lock<std::mutex> lock(chunkMutex);
+        chunkCv.wait_for(
+            lock, std::chrono::seconds(5), [&] { return firstChunkReceived; });
+      }
+      boost::asio::write(sock, boost::asio::buffer("world", 5));
+    } catch (...) {
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool done = false;
+  std::string streamed;
+  int chunks = 0;
+  std::string errorText;
+
+  auto client = rngpui::gpui_http_client_factory()();
+  facebook::react::http::NetworkCallbacks callbacks;
+  callbacks.sendIncrementalUpdates = true;
+  callbacks.onBodyIncremental =
+      [&](int64_t, int64_t, std::unique_ptr<folly::IOBuf> chunk) -> int64_t {
+    const std::string piece = chunk->moveToFbString().toStdString();
+    streamed += piece;
+    ++chunks;
+    if (streamed.size() >= 5) {
+      std::lock_guard<std::mutex> lock(chunkMutex);
+      firstChunkReceived = true;
+      chunkCv.notify_all();
+    }
+    return static_cast<int64_t>(piece.size());
+  };
+  callbacks.onResponseComplete = [&](std::string err, bool) {
+    std::lock_guard<std::mutex> lock(mutex);
+    errorText = std::move(err);
+    done = true;
+    cv.notify_all();
+  };
+
+  auto token = client->sendRequest(
+      std::move(callbacks),
+      "GET",
+      "http://127.0.0.1:" + std::to_string(port) + "/stream",
+      {},
+      {},
+      5000);
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ok =
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; });
+    check(ok, "http-stream: incremental request completed");
+  }
+  serverThread.join();
+
+  check(
+      errorText.empty() && streamed == "helloworld" && chunks >= 2,
+      "http-stream: delivered incrementally in >=2 chunks (streamed=" +
+          streamed + ", chunks=" + std::to_string(chunks) +
+          ", err=" + errorText + ")");
+}
+
+// 7. 24 stalled requests to Host A must NOT starve Host B or local `blob:`
+//    requests, and queued Host A requests must honor cancel and timeout.
+void checkCrossHostFairnessAndBlobUnblockedUnderSaturation() {
+  boost::asio::io_context ioA;
+  tcp::acceptor acceptorA(
+      ioA, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+  const uint16_t portA = acceptorA.local_endpoint().port();
+
+  boost::asio::io_context ioB;
+  tcp::acceptor acceptorB(
+      ioB, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+  const uint16_t portB = acceptorB.local_endpoint().port();
+
+  std::atomic<bool> stopA{false};
+  std::mutex socketsAMutex;
+  std::vector<std::shared_ptr<tcp::socket>> socketsA;
+  std::thread serverA([&] {
+    while (!stopA.load()) {
+      boost::system::error_code ec;
+      auto sock = std::make_shared<tcp::socket>(ioA);
+      acceptorA.accept(*sock, ec);
+      if (ec || stopA.load()) {
+        break;
+      }
+      // Accept TCP and stall without replying.
+      std::lock_guard<std::mutex> lock(socketsAMutex);
+      socketsA.push_back(std::move(sock));
+    }
+  });
+
+  std::thread serverB([&] {
+    try {
+      tcp::socket sock(ioB);
+      acceptorB.accept(sock);
+      boost::asio::streambuf buf;
+      boost::asio::read_until(sock, buf, "\r\n\r\n");
+      const std::string reply =
+          "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfast";
+      boost::asio::write(sock, boost::asio::buffer(reply));
+    } catch (...) {
+    }
+  });
+
+  auto client = rngpui::gpui_http_client_factory()();
+
+  // Saturate Host A with 24 hung requests (6 active + 18 queued on Host A).
+  std::vector<std::unique_ptr<facebook::react::http::IRequestToken>> hungTokens;
+  hungTokens.reserve(24);
+  for (int i = 0; i < 24; ++i) {
+    hungTokens.push_back(client->sendRequest(
+        {},
+        "GET",
+        "http://127.0.0.1:" + std::to_string(portA) + "/hang/" +
+            std::to_string(i),
+        {},
+        {},
+        0));
+  }
+
+  // (a) Host B must complete promptly without waiting on Host A.
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    uint16_t status = 0;
+    std::string bodyText;
+    std::string errText;
+
+    facebook::react::http::NetworkCallbacks callbacks;
+    callbacks.onResponse = [&](uint16_t code,
+                               facebook::react::http::Headers,
+                               std::string) { status = code; };
+    callbacks.onBody = [&](std::unique_ptr<folly::IOBuf> buf) {
+      if (buf) {
+        bodyText = buf->moveToFbString().toStdString();
+      }
+    };
+    callbacks.onResponseComplete = [&](std::string err, bool) {
+      std::lock_guard<std::mutex> lock(mutex);
+      errText = std::move(err);
+      done = true;
+      cv.notify_all();
+    };
+
+    const auto start = Clock::now();
+    auto tokenB = client->sendRequest(
+        std::move(callbacks),
+        "GET",
+        "http://127.0.0.1:" + std::to_string(portB) + "/fast",
+        {},
+        {},
+        5000);
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ok =
+        cv.wait_for(lock, std::chrono::seconds(2), [&] { return done; });
+    const auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            Clock::now() - start)
+            .count();
+    check(
+        ok && status == 200 && bodyText == "fast" && errText.empty(),
+        "http-fairness: Host B unblocked by 24 hung Host A requests (ok=" +
+            std::to_string(ok) + ", elapsed=" + std::to_string(elapsedMs) +
+            "ms, err=" + errText + ")");
+  }
+
+  // (b) Local `blob:` GET must complete promptly even while Host A is busy.
+  {
+    const std::string blobId = "fairness-blob-1";
+    facebook::react::testStoreBlob(blobId, "blob-payload");
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    uint16_t status = 0;
+    std::string bodyText;
+    std::string errText;
+
+    facebook::react::http::NetworkCallbacks callbacks;
+    callbacks.onResponse = [&](uint16_t code,
+                               facebook::react::http::Headers,
+                               std::string) { status = code; };
+    callbacks.onBody = [&](std::unique_ptr<folly::IOBuf> buf) {
+      if (buf) {
+        bodyText = buf->moveToFbString().toStdString();
+      }
+    };
+    callbacks.onResponseComplete = [&](std::string err, bool) {
+      std::lock_guard<std::mutex> lock(mutex);
+      errText = std::move(err);
+      done = true;
+      cv.notify_all();
+    };
+
+    auto blobToken = client->sendRequest(
+        std::move(callbacks), "GET", "blob://gpui.local/" + blobId, {}, {}, 0);
+    // Erase immediately after sendRequest to verify eager blob URL read too.
+    facebook::react::testEraseBlob(blobId);
+
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ok =
+        cv.wait_for(lock, std::chrono::seconds(1), [&] { return done; });
+    check(
+        ok && status == 200 && bodyText == "blob-payload" && errText.empty(),
+        "http-fairness: blob: GET unblocked while HTTP saturated (ok=" +
+            std::to_string(ok) + ", body=" + bodyText + ", err=" + errText +
+            ")");
+  }
+
+  // (c) Cancelling a queued request on saturated Host A completes promptly.
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    std::string errText;
+
+    facebook::react::http::NetworkCallbacks callbacks;
+    callbacks.onResponseComplete = [&](std::string err, bool) {
+      std::lock_guard<std::mutex> lock(mutex);
+      errText = std::move(err);
+      done = true;
+      cv.notify_all();
+    };
+    auto queuedToken = client->sendRequest(
+        std::move(callbacks),
+        "GET",
+        "http://127.0.0.1:" + std::to_string(portA) + "/queued-cancel",
+        {},
+        {},
+        0);
+    queuedToken->cancel();
+
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ok =
+        cv.wait_for(lock, std::chrono::seconds(1), [&] { return done; });
+    check(
+        ok && errText == "Request cancelled",
+        "http-queued-cancel: queued request aborted promptly (ok=" +
+            std::to_string(ok) + ", err=" + errText + ")");
+  }
+
+  // (d) A queued request on saturated Host A with timeout=150ms expires on
+  // time.
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    bool timedOut = false;
+
+    facebook::react::http::NetworkCallbacks callbacks;
+    callbacks.onResponseComplete = [&](std::string, bool isTimeout) {
+      std::lock_guard<std::mutex> lock(mutex);
+      timedOut = isTimeout;
+      done = true;
+      cv.notify_all();
+    };
+    auto queuedTimeoutToken = client->sendRequest(
+        std::move(callbacks),
+        "GET",
+        "http://127.0.0.1:" + std::to_string(portA) + "/queued-timeout",
+        {},
+        {},
+        150);
+
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ok =
+        cv.wait_for(lock, std::chrono::seconds(1), [&] { return done; });
+    check(
+        ok && timedOut,
+        "http-queued-timeout: queued request timed out on budget (ok=" +
+            std::to_string(ok) + ", timedOut=" + std::to_string(timedOut) +
+            ")");
+  }
+
+  for (auto& token : hungTokens) {
+    token->cancel();
+  }
+  const auto cleanupStart = Clock::now();
+  while (rn_gpui_http_requests_in_flight() > 0 &&
+         Clock::now() - cleanupStart < std::chrono::seconds(2)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  check(
+      rn_gpui_http_requests_in_flight() == 0,
+      "http-fairness: all cancelled hung requests drained (in_flight=" +
+          std::to_string(rn_gpui_http_requests_in_flight()) + ")");
+
+  stopA.store(true);
+  {
+    boost::system::error_code ec;
+    tcp::socket wake(ioA);
+    wake.connect(
+        tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), portA), ec);
+  }
+  serverA.join();
+  serverB.join();
+  {
+    std::lock_guard<std::mutex> lock(socketsAMutex);
+    for (auto& sock : socketsA) {
+      boost::system::error_code ec;
+      sock->shutdown(tcp::socket::shutdown_both, ec);
+      sock->close(ec);
+    }
+  }
+}
+
+// 8. Re-entering sendRequest() and cancel() synchronously from inside
+//    onResponseComplete must never deadlock the multi loop.
+void checkCallbackReentrancyDoesNotDeadlock() {
+  boost::asio::io_context io;
+  tcp::acceptor acceptor(
+      io, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+  const uint16_t port = acceptor.local_endpoint().port();
+
+  std::thread serverThread([&] {
+    try {
+      for (int i = 0; i < 2; ++i) {
+        tcp::socket sock(io);
+        acceptor.accept(sock);
+        boost::asio::streambuf buf;
+        boost::asio::read_until(sock, buf, "\r\n\r\n");
+        const std::string reply =
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        boost::asio::write(sock, boost::asio::buffer(reply));
+      }
+    } catch (...) {
+    }
+  });
+
+  auto client = rngpui::gpui_http_client_factory()();
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool secondDone = false;
+  std::string secondErr;
+  std::unique_ptr<facebook::react::http::IRequestToken> nestedToken;
+  std::unique_ptr<facebook::react::http::IRequestToken> cancelledNestedToken;
+
+  facebook::react::http::NetworkCallbacks firstCallbacks;
+  firstCallbacks.onResponseComplete = [&](std::string, bool) {
+    facebook::react::http::NetworkCallbacks secondCallbacks;
+    secondCallbacks.onResponseComplete = [&](std::string err, bool) {
+      std::lock_guard<std::mutex> lock(mutex);
+      secondErr = std::move(err);
+      secondDone = true;
+      cv.notify_all();
+    };
+    nestedToken = client->sendRequest(
+        std::move(secondCallbacks),
+        "GET",
+        "http://127.0.0.1:" + std::to_string(port) + "/second",
+        {},
+        {},
+        5000);
+    cancelledNestedToken = client->sendRequest(
+        {},
+        "GET",
+        "http://127.0.0.1:" + std::to_string(port) + "/cancel-nested",
+        {},
+        {},
+        5000);
+    cancelledNestedToken->cancel();
+  };
+
+  auto firstToken = client->sendRequest(
+      std::move(firstCallbacks),
+      "GET",
+      "http://127.0.0.1:" + std::to_string(port) + "/first",
+      {},
+      {},
+      5000);
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ok =
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return secondDone; });
+    check(
+        ok && secondErr.empty(),
+        "http-reentrancy: nested sendRequest + cancel completed without deadlock (ok=" +
+            std::to_string(ok) + ", err=" + secondErr + ")");
+  }
+  serverThread.join();
+}
+
 } // namespace
 
 int main() {
@@ -503,6 +1136,10 @@ int main() {
   checkBase64PostBodyArrivesIntact();
   checkBlobPostBodyEagerReadArrivesIntact();
   checkHttpBridgeCancelAbortsCurl();
+  checkBurst100ConcurrentRequestsUnderLowFdLimit();
+  checkIncrementalStreamingDeliversChunks();
+  checkCrossHostFairnessAndBlobUnblockedUnderSaturation();
+  checkCallbackReentrancyDoesNotDeadlock();
 
   if (failures != 0) {
     std::fprintf(
