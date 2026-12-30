@@ -73,11 +73,17 @@ pub fn install() {
 }
 
 /// GPUI's [`HttpClient`], implemented over React Native's client.
-#[derive(Default)]
 pub struct RnHttpClient;
+
+impl Default for RnHttpClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl RnHttpClient {
     pub fn new() -> Self {
+        install();
         Self
     }
 }
@@ -124,11 +130,32 @@ impl HttpClient for RnHttpClient {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(request_id, sender);
 
+            struct PendingRequestGuard {
+                request_id: u64,
+                completed: bool,
+            }
+            impl Drop for PendingRequestGuard {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        pending()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&self.request_id);
+                        rn_gpui_sys::ffi::rn_gpui_http_request_cancel(self.request_id);
+                    }
+                }
+            }
+            let mut guard = PendingRequestGuard {
+                request_id,
+                completed: false,
+            };
+
             rn_gpui_sys::ffi::rn_gpui_http_request(request_id, &method, &uri, &headers, &body);
 
             let completed = receiver
                 .await
                 .map_err(|_| anyhow::anyhow!("the HTTP request was dropped"))?;
+            guard.completed = true;
             if !completed.error.is_empty() {
                 anyhow::bail!("{uri}: {}", completed.error);
             }
@@ -270,5 +297,266 @@ mod tests {
                 });
             }
         });
+    }
+
+    const BURST_REQUESTS: usize = 100;
+    #[cfg(unix)]
+    const LOW_FD_SOFT_LIMIT: u64 = 256;
+    #[cfg(unix)]
+    const MAX_PEAK_FD_DELTA: usize = 96;
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    #[cfg(unix)]
+    fn count_open_fds() -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        let dir = "/proc/self/fd";
+        #[cfg(not(target_os = "linux"))]
+        let dir = "/dev/fd";
+
+        std::fs::read_dir(dir)
+            .ok()
+            .map(|entries| entries.count().saturating_sub(1))
+    }
+
+    fn serve_keepalive_png(
+        mut stream: TcpStream,
+        requests_served: Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+        let Ok(reader_stream) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(reader_stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let mut close_requested = false;
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) if n <= 2 => break,
+                    Ok(_) => {
+                        if line.to_ascii_lowercase().starts_with("connection:")
+                            && line.to_ascii_lowercase().contains("close")
+                        {
+                            close_requested = true;
+                        }
+                    }
+                }
+            }
+            requests_served.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
+                PNG_1X1.len(),
+                if close_requested { "close" } else { "keep-alive" }
+            );
+            if stream.write_all(header.as_bytes()).is_err() || stream.write_all(PNG_1X1).is_err() {
+                break;
+            }
+            if close_requested {
+                break;
+            }
+        }
+    }
+
+    fn run_burst_under_low_fd_limit_in_process() {
+        use std::sync::atomic::AtomicUsize;
+
+        install();
+        let error = rn_gpui_sys::ffi::rn_gpui_network_configure("direct", "", "", "");
+        assert_eq!(error, "");
+
+        #[cfg(unix)]
+        {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `limit` is a valid writable `rlimit`.
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
+            );
+            let target = (LOW_FD_SOFT_LIMIT as libc::rlim_t).min(limit.rlim_max);
+            if target < limit.rlim_cur {
+                let lowered = libc::rlimit {
+                    rlim_cur: target,
+                    rlim_max: limit.rlim_max,
+                };
+                // SAFETY: lowers only soft limit within hard limit in this isolated child process.
+                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let address = listener.local_addr().expect("local_addr");
+        let stopping = Arc::new(AtomicBool::new(false));
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let requests_served = Arc::new(AtomicUsize::new(0));
+
+        let stop = stopping.clone();
+        let accepted = accepted_connections.clone();
+        let served = requests_served.clone();
+        let open_streams: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let streams_for_accept = open_streams.clone();
+        let acceptor = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for incoming in listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                match incoming {
+                    Ok(stream) => {
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        if let Ok(cloned) = stream.try_clone() {
+                            streams_for_accept.lock().unwrap().push(cloned);
+                        }
+                        let served = served.clone();
+                        workers.push(std::thread::spawn(move || {
+                            serve_keepalive_png(stream, served);
+                        }));
+                    }
+                    Err(_) => {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+
+        let client = Arc::new(RnHttpClient::new());
+
+        #[cfg(unix)]
+        let baseline_fds = count_open_fds().unwrap_or(0);
+        #[cfg(unix)]
+        let peak_fds = Arc::new(AtomicUsize::new(baseline_fds));
+        #[cfg(unix)]
+        let stop_sampler = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        let sampler = {
+            let peak_fds = peak_fds.clone();
+            let stop_sampler = stop_sampler.clone();
+            std::thread::spawn(move || {
+                while !stop_sampler.load(Ordering::Relaxed) {
+                    if let Some(open) = count_open_fds() {
+                        peak_fds.fetch_max(open, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            })
+        };
+
+        let results: Vec<Result<Vec<u8>, String>> = futures::executor::block_on(async {
+            let futs = (0..BURST_REQUESTS).map(|i| {
+                let client = client.clone();
+                let url = format!("http://{address}/img/{i}.png");
+                async move {
+                    let request = http::Request::get(&url)
+                        .body(AsyncBody::empty())
+                        .map_err(|e| e.to_string())?;
+                    let response = client.send(request).await.map_err(|e| e.to_string())?;
+                    if response.status() != StatusCode::OK {
+                        return Err(format!("{url}: unexpected status {}", response.status()));
+                    }
+                    let mut body = Vec::new();
+                    response
+                        .into_body()
+                        .read_to_end(&mut body)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(body)
+                }
+            });
+            futures::future::join_all(futs).await
+        });
+
+        #[cfg(unix)]
+        {
+            stop_sampler.store(true, Ordering::Relaxed);
+            let _ = sampler.join();
+        }
+        stopping.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(address);
+        for stream in open_streams.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        let _ = acceptor.join();
+
+        let mut failures = Vec::new();
+        for (i, result) in results.iter().enumerate() {
+            match result {
+                Ok(bytes) if bytes.as_slice() == PNG_1X1 => {}
+                Ok(bytes) => failures.push(format!("req {i}: unexpected body len {}", bytes.len())),
+                Err(err) => failures.push(format!("req {i}: {err}")),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "expected {BURST_REQUESTS}/{BURST_REQUESTS} burst requests to succeed under low FD limit, {} failed (first 5: {:?})",
+            failures.len(),
+            &failures[..failures.len().min(5)]
+        );
+        assert_eq!(requests_served.load(Ordering::SeqCst), BURST_REQUESTS);
+
+        let connections = accepted_connections.load(Ordering::SeqCst);
+        assert!(
+            connections <= 24,
+            "expected pooled HTTP connections across {BURST_REQUESTS} requests, but server accepted {connections}"
+        );
+
+        #[cfg(unix)]
+        {
+            let peak = peak_fds.load(Ordering::Relaxed);
+            let delta = peak.saturating_sub(baseline_fds);
+            eprintln!(
+                "[burst-test] 100/100 ok; baseline_fds={baseline_fds}, peak_fds={peak}, delta={delta}, connections={connections}"
+            );
+            assert!(
+                delta <= MAX_PEAK_FD_DELTA,
+                "peak FD delta {delta} exceeded budget {MAX_PEAK_FD_DELTA} (baseline={baseline_fds}, peak={peak})"
+            );
+        }
+    }
+
+    #[test]
+    fn burst_100_concurrent_http_fetches_succeed_under_low_fd_limit() {
+        if std::env::var_os("RN_GPUI_HTTP_BURST_CHILD").is_some() {
+            run_burst_under_low_fd_limit_in_process();
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test binary path");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("http_client::tests::burst_100_concurrent_http_fetches_succeed_under_low_fd_limit")
+            .arg("--nocapture")
+            .env("RN_GPUI_HTTP_BURST_CHILD", "1")
+            .output()
+            .expect("spawn isolated burst test child process");
+        if !output.status.success() {
+            panic!(
+                "isolated burst test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
     }
 }

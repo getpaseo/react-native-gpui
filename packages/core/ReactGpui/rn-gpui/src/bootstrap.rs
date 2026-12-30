@@ -17,6 +17,88 @@ fn env_string(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+#[cfg(unix)]
+const TARGET_OPEN_FILE_LIMIT: u64 = if cfg!(target_os = "macos") {
+    10_240
+} else {
+    65_536
+};
+
+/// Raises the soft open-file-descriptor limit toward `target` without changing
+/// the hard limit or lowering a higher inherited soft limit.
+///
+/// Mirrors `gpui_util::increase_open_file_limit`: if `setrlimit` fails with
+/// `EINVAL` (for example macOS enforcing a kernel ceiling below `rlim_max`),
+/// binary-searches downward between the current soft limit and `target`.
+#[cfg(unix)]
+fn raise_open_file_limit_with<G, S>(
+    target: u64,
+    get_limit: G,
+    mut set_limit: S,
+) -> std::io::Result<Option<(u64, u64)>>
+where
+    G: FnOnce() -> std::io::Result<(u64, u64)>,
+    S: FnMut(u64, u64) -> std::io::Result<()>,
+{
+    let (soft, hard) = get_limit()?;
+    let hard_cap = if hard == libc::RLIM_INFINITY as u64 {
+        target
+    } else {
+        hard.min(target)
+    };
+    let mut requested = hard_cap;
+    while requested > soft {
+        match set_limit(requested, hard) {
+            Ok(()) => return Ok(Some((soft, requested))),
+            Err(error) => {
+                if error.raw_os_error() != Some(libc::EINVAL) || requested <= soft + 1 {
+                    return Err(error);
+                }
+                requested = soft + (requested - soft) / 2;
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    let result = raise_open_file_limit_with(
+        TARGET_OPEN_FILE_LIMIT,
+        || {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `limit` is a valid writable `rlimit`.
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok((limit.rlim_cur as u64, limit.rlim_max as u64))
+        },
+        |soft, hard| {
+            let limit = libc::rlimit {
+                rlim_cur: soft as libc::rlim_t,
+                rlim_max: hard as libc::rlim_t,
+            };
+            // SAFETY: `limit` keeps `rlim_max` unchanged and sets `rlim_cur` within it.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        },
+    );
+    match result {
+        Ok(Some((from, to))) => {
+            log::info!("raised open file soft limit from {from} to {to}");
+        }
+        Ok(None) => {}
+        Err(error) => {
+            log::debug!("could not raise open file soft limit: {error}");
+        }
+    }
+}
+
 /// Smoke mode answers "does the app start and render?" for CI and packaging
 /// checks: `run_with` exits with a single result line instead of opening a
 /// window for a human. Exit codes: 0 first frame, 1 timeout, 2 JS error.
@@ -1274,6 +1356,8 @@ pub fn run_with(mut config: DesktopAppConfig) {
     rn_gpui_module::note_main_thread();
     let smoke = smoke_enabled();
     install_logger(smoke);
+    #[cfg(unix)]
+    raise_open_file_limit();
     if smoke {
         smoke_start_timeout();
     }
@@ -3477,5 +3561,80 @@ mod tests {
             1,
             "unwinding during early boot must cleanly shut down the early-started host"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_file_limit_raises_to_min_of_hard_and_target() {
+        let mut applied = Vec::new();
+        let raised = raise_open_file_limit_with(
+            10_240,
+            || Ok((256, 65_536)),
+            |soft, hard| {
+                applied.push((soft, hard));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(raised, Some((256, 10_240)));
+        assert_eq!(applied, vec![(10_240, 65_536)]);
+
+        // Caps at hard limit when lower than target.
+        let mut applied = Vec::new();
+        let raised = raise_open_file_limit_with(
+            65_536,
+            || Ok((256, 4_096)),
+            |soft, hard| {
+                applied.push((soft, hard));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(raised, Some((256, 4_096)));
+        assert_eq!(applied, vec![(4_096, 4_096)]);
+
+        // Preserves a higher inherited soft limit without calling setrlimit.
+        let mut called = false;
+        let raised = raise_open_file_limit_with(
+            10_240,
+            || Ok((32_768, 65_536)),
+            |_, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(raised, None);
+        assert!(!called);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_file_limit_binary_searches_on_einval_and_tolerates_eperm() {
+        let ceiling = 2_048;
+        let raised = raise_open_file_limit_with(
+            10_240,
+            || Ok((256, libc::RLIM_INFINITY as u64)),
+            |soft, _| {
+                if soft <= ceiling {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+                }
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(raised, Some((256, to)) if to > 256 && to <= ceiling),
+            "expected binary search to settle within kernel ceiling, got {raised:?}"
+        );
+
+        let err = raise_open_file_limit_with(
+            10_240,
+            || Ok((256, 65_536)),
+            |_, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
     }
 }

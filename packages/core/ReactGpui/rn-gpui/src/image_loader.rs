@@ -1,5 +1,8 @@
 use gpui::{
-    http_client::{HttpClient, Url},
+    http_client::{
+        http::{self, HeaderValue, StatusCode},
+        AsyncBody, HttpClient, Response, Url,
+    },
     App,
 };
 use rn_gpui_sys::{ffi, IMAGE_CACHE_QUERY_HANDLER, IMAGE_HANDLER};
@@ -9,7 +12,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
     io::Cursor,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[cfg(feature = "test-driver")]
@@ -120,18 +123,24 @@ pub(crate) fn clear_cache() {
     }
 }
 
+fn cache_key(uri: &str) -> Cow<'_, str> {
+    dev_server_asset_url(uri)
+}
+
 pub(crate) fn cached_bytes(uri: &str) -> Option<Vec<u8>> {
-    byte_cache().lock().ok()?.entries.get(uri).cloned()
+    let key = cache_key(uri);
+    byte_cache().lock().ok()?.entries.get(key.as_ref()).cloned()
 }
 
 pub(crate) fn cache_bytes(uri: String, bytes: Vec<u8>) {
     if bytes.len() > IMAGE_CACHE_LIMIT {
         return;
     }
+    let key = cache_key(&uri).into_owned();
     if let Ok(mut cache) = byte_cache().lock() {
-        if let Some(old_bytes) = cache.entries.remove(&uri) {
+        if let Some(old_bytes) = cache.entries.remove(&key) {
             cache.byte_count -= old_bytes.len();
-            cache.insertion_order.retain(|entry| entry != &uri);
+            cache.insertion_order.retain(|entry| entry != &key);
         }
         while cache.byte_count + bytes.len() > IMAGE_CACHE_LIMIT {
             let Some(old_uri) = cache.insertion_order.pop_front() else {
@@ -142,9 +151,246 @@ pub(crate) fn cache_bytes(uri: String, bytes: Vec<u8>) {
             }
         }
         cache.byte_count += bytes.len();
-        cache.insertion_order.push_back(uri.clone());
-        cache.entries.insert(uri, bytes);
+        cache.insertion_order.push_back(key.clone());
+        cache.entries.insert(key, bytes);
     }
+}
+
+#[derive(Clone)]
+struct HttpImageResponse {
+    status: StatusCode,
+    body: Arc<Vec<u8>>,
+    total_bytes: i64,
+}
+
+enum InFlightResult {
+    Ready(Result<HttpImageResponse, String>),
+    Retry,
+}
+
+struct InFlightEntry {
+    waiters: Vec<futures::channel::oneshot::Sender<InFlightResult>>,
+}
+
+static IN_FLIGHT_HTTP: OnceLock<Mutex<HashMap<String, InFlightEntry>>> = OnceLock::new();
+
+fn in_flight_http() -> &'static Mutex<HashMap<String, InFlightEntry>> {
+    IN_FLIGHT_HTTP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InFlightLeaderGuard {
+    key: String,
+    finished: bool,
+}
+
+impl InFlightLeaderGuard {
+    fn finish(mut self, result: Result<HttpImageResponse, String>) {
+        self.finished = true;
+        if let Ok(response) = &result {
+            if response.status.is_success() {
+                cache_bytes(self.key.clone(), (*response.body).clone());
+            }
+        }
+        let waiters = in_flight_http()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key)
+            .map(|entry| entry.waiters)
+            .unwrap_or_default();
+        for waiter in waiters {
+            let _ = waiter.send(InFlightResult::Ready(result.clone()));
+        }
+    }
+}
+
+impl Drop for InFlightLeaderGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let waiters = in_flight_http()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key)
+            .map(|entry| entry.waiters)
+            .unwrap_or_default();
+        for waiter in waiters {
+            let _ = waiter.send(InFlightResult::Retry);
+        }
+    }
+}
+
+async fn fetch_http_image(
+    uri: &str,
+    client: Arc<dyn HttpClient>,
+    mut progress: Option<&mut (dyn FnMut(i64, i64) + Send)>,
+) -> Result<HttpImageResponse, String> {
+    let key = cache_key(uri).into_owned();
+    loop {
+        if let Some(bytes) = cached_bytes(&key) {
+            let len = bytes.len() as i64;
+            if let Some(cb) = progress.as_mut() {
+                cb(len, len);
+            }
+            return Ok(HttpImageResponse {
+                status: StatusCode::OK,
+                body: Arc::new(bytes),
+                total_bytes: len,
+            });
+        }
+
+        let waiter_rx = {
+            let mut map = in_flight_http()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = map.get_mut(&key) {
+                let (tx, rx) = futures::channel::oneshot::channel();
+                entry.waiters.push(tx);
+                Some(rx)
+            } else {
+                map.insert(
+                    key.clone(),
+                    InFlightEntry {
+                        waiters: Vec::new(),
+                    },
+                );
+                None
+            }
+        };
+
+        if let Some(rx) = waiter_rx {
+            match rx.await {
+                Ok(InFlightResult::Ready(result)) => {
+                    if let (Ok(response), Some(cb)) = (&result, progress.as_mut()) {
+                        if response.status.is_success() {
+                            cb(response.body.len() as i64, response.total_bytes);
+                        }
+                    }
+                    return result;
+                }
+                Ok(InFlightResult::Retry) | Err(_) => continue,
+            }
+        }
+
+        let guard = InFlightLeaderGuard {
+            key: key.clone(),
+            finished: false,
+        };
+
+        // Re-check after claiming leadership in case a prior leader populated
+        // the byte cache right before releasing its in-flight slot.
+        if let Some(bytes) = cached_bytes(&key) {
+            let len = bytes.len() as i64;
+            let response = HttpImageResponse {
+                status: StatusCode::OK,
+                body: Arc::new(bytes),
+                total_bytes: len,
+            };
+            guard.finish(Ok(response.clone()));
+            if let Some(cb) = progress.as_mut() {
+                cb(len, len);
+            }
+            return Ok(response);
+        }
+
+        let outcome = async {
+            use futures::AsyncReadExt;
+            let mut response = client
+                .get(&key, ().into(), true)
+                .await
+                .map_err(|error| error.to_string())?;
+            let status = response.status();
+            let total = response
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(-1);
+            let mut bytes = Vec::new();
+            let mut chunk = vec![0u8; 16 * 1024];
+            let mut last_report = std::time::Instant::now();
+            loop {
+                let read = response
+                    .body_mut()
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..read]);
+                if status.is_success()
+                    && last_report.elapsed() >= std::time::Duration::from_millis(50)
+                {
+                    last_report = std::time::Instant::now();
+                    if let Some(cb) = progress.as_mut() {
+                        cb(bytes.len() as i64, total);
+                    }
+                }
+            }
+            if status.is_success() {
+                if let Some(cb) = progress.as_mut() {
+                    cb(bytes.len() as i64, total);
+                }
+            }
+            Ok(HttpImageResponse {
+                status,
+                body: Arc::new(bytes),
+                total_bytes: total,
+            })
+        }
+        .await;
+
+        guard.finish(outcome.clone());
+        return outcome;
+    }
+}
+
+struct CoalescingImageHttpClient {
+    inner: Arc<dyn HttpClient>,
+}
+
+impl HttpClient for CoalescingImageHttpClient {
+    fn user_agent(&self) -> Option<&HeaderValue> {
+        self.inner.user_agent()
+    }
+
+    fn proxy(&self) -> Option<&Url> {
+        self.inner.proxy()
+    }
+
+    fn send(
+        &self,
+        request: http::Request<AsyncBody>,
+    ) -> futures::future::BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
+        let uri = request.uri().to_string();
+        let is_plain_http_get = request.method() == http::Method::GET
+            && request.headers().is_empty()
+            && (uri.starts_with("http://") || uri.starts_with("https://"));
+        if !is_plain_http_get {
+            return self.inner.send(request);
+        }
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            let fetched = fetch_http_image(&uri, inner, None)
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?;
+            let body: Vec<u8> = (*fetched.body).clone();
+            let mut builder = http::Response::builder().status(fetched.status);
+            if fetched.total_bytes >= 0 {
+                builder = builder.header(http::header::CONTENT_LENGTH, fetched.total_bytes);
+            } else {
+                builder = builder.header(http::header::CONTENT_LENGTH, body.len());
+            }
+            Ok(builder.body(AsyncBody::from_bytes(body.into()))?)
+        })
+    }
+}
+
+/// Wraps `inner` so GPUI `ImageAssetLoader` GETs share the same byte cache and
+/// in-flight coalescing map as Fabric's `ImageManager` (`image_loader`).
+pub(crate) fn shared_http_client(inner: Arc<dyn HttpClient>) -> Arc<dyn HttpClient> {
+    Arc::new(CoalescingImageHttpClient { inner })
 }
 
 enum ImageDispatch {
@@ -304,41 +550,11 @@ async fn load_bytes_reporting(
         std::fs::read(file_uri_path(uri).ok_or_else(|| "invalid file URI".to_owned())?)
             .map_err(|error| error.to_string())?
     } else if uri.starts_with("http://") || uri.starts_with("https://") {
-        use futures::AsyncReadExt;
-        let request_url = dev_server_asset_url(uri);
-        let mut response = client
-            .get(&request_url, ().into(), true)
-            .await
-            .map_err(|error| error.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!("image request failed with {}", response.status()));
+        let fetched = fetch_http_image(uri, client, Some(progress)).await?;
+        if !fetched.status.is_success() {
+            return Err(format!("image request failed with {}", fetched.status));
         }
-        let total = response
-            .headers()
-            .get(gpui::http_client::http::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(-1);
-        let mut bytes = Vec::new();
-        let mut chunk = vec![0u8; 16 * 1024];
-        let mut last_report = std::time::Instant::now();
-        loop {
-            let read = response
-                .body_mut()
-                .read(&mut chunk)
-                .await
-                .map_err(|error| error.to_string())?;
-            if read == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..read]);
-            if last_report.elapsed() >= std::time::Duration::from_millis(50) {
-                last_report = std::time::Instant::now();
-                progress(bytes.len() as i64, total);
-            }
-        }
-        progress(bytes.len() as i64, total);
-        bytes
+        return Ok((*fetched.body).clone());
     } else {
         std::fs::read(uri).map_err(|error| error.to_string())?
     };
@@ -517,5 +733,148 @@ mod tests {
                 ("file:///c.png".to_string(), 3),
             ]
         );
+    }
+
+    #[test]
+    fn concurrent_loads_of_same_url_issue_single_upstream_request() {
+        use gpui::http_client::{FakeHttpClient, HttpClient, Response};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let png = vec![0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4];
+        let upstream_calls = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let (started_tx, started_rx) = futures::channel::oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+
+        let client: Arc<dyn HttpClient> = FakeHttpClient::create({
+            let png = png.clone();
+            let upstream_calls = upstream_calls.clone();
+            let release_rx = release_rx.clone();
+            let started_tx = started_tx.clone();
+            move |_| {
+                upstream_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = release_rx.lock().unwrap().take();
+                let body = png.clone();
+                async move {
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    Ok(Response::builder().status(200).body(body.into()).unwrap())
+                }
+            }
+        });
+
+        let url = "https://coalesce.test/concurrent-duplicate.png";
+        let results = futures::executor::block_on(async {
+            let futs = (0..10).map(|_| super::load_bytes(url, client.clone()));
+            let releaser = async move {
+                let _ = started_rx.await;
+                let _ = release_tx.send(());
+            };
+            let (results, ()) =
+                futures::future::join(futures::future::join_all(futs), releaser).await;
+            results
+        });
+
+        assert_eq!(
+            upstream_calls.load(Ordering::SeqCst),
+            1,
+            "10 concurrent loads of the same URL must issue only 1 upstream HTTP request"
+        );
+        for result in results {
+            assert_eq!(result.expect("load should succeed"), png);
+        }
+    }
+
+    #[test]
+    fn failed_image_fetch_is_not_cached_and_retries_upstream() {
+        use gpui::http_client::{FakeHttpClient, HttpClient, Response};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let png = vec![0x89, 0x50, 0x4e, 0x47, 9, 8, 7, 6];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client: Arc<dyn HttpClient> = FakeHttpClient::create({
+            let png = png.clone();
+            let calls = calls.clone();
+            move |_| {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = png.clone();
+                async move {
+                    if attempt == 1 {
+                        Ok(Response::builder()
+                            .status(503)
+                            .body("unavailable".into())
+                            .unwrap())
+                    } else {
+                        Ok(Response::builder().status(200).body(body.into()).unwrap())
+                    }
+                }
+            }
+        });
+
+        let url = "https://coalesce.test/retry-after-503.png";
+        let first = futures::executor::block_on(super::load_bytes(url, client.clone()));
+        assert!(first.is_err(), "503 response must return an error");
+        assert!(
+            super::cached_bytes(url).is_none(),
+            "failed response must not populate image byte cache"
+        );
+
+        let second = futures::executor::block_on(super::load_bytes(url, client));
+        assert_eq!(second.expect("second attempt should succeed"), png);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn dropping_in_flight_leader_hands_off_to_waiting_follower() {
+        use futures::future::FutureExt;
+        use gpui::http_client::{FakeHttpClient, HttpClient, Response};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let png = vec![0x89, 0x50, 0x4e, 0x47, 4, 3, 2, 1];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client: Arc<dyn HttpClient> = FakeHttpClient::create({
+            let png = png.clone();
+            let calls = calls.clone();
+            move |_| {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = png.clone();
+                async move {
+                    if attempt == 1 {
+                        // Never completes; the leader will be dropped.
+                        futures::future::pending::<()>().await;
+                    }
+                    Ok(Response::builder().status(200).body(body.into()).unwrap())
+                }
+            }
+        });
+
+        let url = "https://coalesce.test/leader-drop-handoff.png";
+        let follower_result = futures::executor::block_on(async {
+            let mut leader = Box::pin(super::load_bytes(url, client.clone()));
+            let mut follower = Box::pin(super::load_bytes(url, client.clone()));
+
+            // Poll leader once so it registers as in-flight, then poll follower so it queues behind leader.
+            assert!(leader.as_mut().now_or_never().is_none());
+            assert!(follower.as_mut().now_or_never().is_none());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // Drop the leader; follower must wake, retry as leader, and succeed.
+            drop(leader);
+            follower.await
+        });
+
+        assert_eq!(
+            follower_result.expect("follower must succeed after leader drop"),
+            png
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

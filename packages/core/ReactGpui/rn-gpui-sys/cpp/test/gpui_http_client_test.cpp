@@ -23,6 +23,11 @@
 #include <unordered_map>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <sys/resource.h>
+#endif
+
 extern "C" uint64_t rn_gpui_http_requests_in_flight() noexcept;
 
 // Minimal stubs for symbols GpuiHttpClient / GpuiHttpBridge call outside the
@@ -496,6 +501,297 @@ void checkHttpBridgeCancelAbortsCurl() {
   serverThread.join();
 }
 
+#if !defined(_WIN32)
+size_t countOpenFds() {
+#if defined(__APPLE__)
+  const char* dirPath = "/dev/fd";
+#else
+  const char* dirPath = "/proc/self/fd";
+#endif
+  DIR* dir = opendir(dirPath);
+  if (dir == nullptr) {
+    return 0;
+  }
+  size_t count = 0;
+  while (struct dirent* entry = readdir(dir)) {
+    if (entry->d_name[0] != '.') {
+      ++count;
+    }
+  }
+  closedir(dir);
+  return count > 0 ? count - 1 : 0;
+}
+#endif
+
+// 5. Burst 100 concurrent HTTP requests under RLIMIT_NOFILE=256 (Unix):
+//    100/100 must succeed, connections must be pooled/reused, and peak FDs
+//    must stay tightly bounded.
+void checkBurst100ConcurrentRequestsUnderLowFdLimit() {
+#if !defined(_WIN32)
+  struct rlimit prevLimit {};
+  bool loweredLimit = false;
+  if (getrlimit(RLIMIT_NOFILE, &prevLimit) == 0) {
+    const rlim_t target = prevLimit.rlim_max < 256 ? prevLimit.rlim_max : 256;
+    if (target < prevLimit.rlim_cur) {
+      struct rlimit lowLimit {
+        target, prevLimit.rlim_max
+      };
+      if (setrlimit(RLIMIT_NOFILE, &lowLimit) == 0) {
+        loweredLimit = true;
+      }
+    }
+  }
+#endif
+
+  constexpr int kBurstCount = 100;
+  boost::asio::io_context io;
+  tcp::acceptor acceptor(
+      io, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+  const uint16_t port = acceptor.local_endpoint().port();
+
+  std::atomic<bool> stopping{false};
+  std::atomic<int> acceptedConnections{0};
+  std::atomic<int> servedRequests{0};
+  std::mutex socketsMutex;
+  std::vector<std::shared_ptr<tcp::socket>> acceptedSockets;
+  std::vector<std::thread> workers;
+
+  std::thread acceptThread([&] {
+    while (!stopping.load()) {
+      boost::system::error_code ec;
+      auto sock = std::make_shared<tcp::socket>(io);
+      acceptor.accept(*sock, ec);
+      if (ec || stopping.load()) {
+        break;
+      }
+      acceptedConnections.fetch_add(1);
+      {
+        std::lock_guard<std::mutex> lock(socketsMutex);
+        acceptedSockets.push_back(sock);
+      }
+      workers.emplace_back([sock, &servedRequests] {
+        try {
+          boost::asio::streambuf buf;
+          for (;;) {
+            boost::system::error_code readEc;
+            boost::asio::read_until(*sock, buf, "\r\n\r\n", readEc);
+            if (readEc) {
+              break;
+            }
+            const auto headerEnd = std::string(
+                                       boost::asio::buffers_begin(buf.data()),
+                                       boost::asio::buffers_end(buf.data()))
+                                       .find("\r\n\r\n");
+            buf.consume(headerEnd + 4);
+            servedRequests.fetch_add(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const std::string reply =
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\npong";
+            boost::asio::write(*sock, boost::asio::buffer(reply), readEc);
+            if (readEc) {
+              break;
+            }
+          }
+        } catch (...) {
+        }
+      });
+    }
+  });
+
+#if !defined(_WIN32)
+  const size_t baselineFds = countOpenFds();
+  std::atomic<size_t> peakFds{baselineFds};
+  std::atomic<bool> stopSampler{false};
+  std::thread sampler([&] {
+    while (!stopSampler.load()) {
+      const size_t open = countOpenFds();
+      size_t prev = peakFds.load();
+      while (open > prev && !peakFds.compare_exchange_weak(prev, open)) {
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
+#endif
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  int completed = 0;
+  int succeeded = 0;
+
+  auto client = rngpui::gpui_http_client_factory()();
+  std::vector<std::unique_ptr<facebook::react::http::IRequestToken>> tokens;
+  tokens.reserve(kBurstCount);
+
+  for (int i = 0; i < kBurstCount; ++i) {
+    auto status = std::make_shared<uint16_t>(0);
+    auto bodyText = std::make_shared<std::string>();
+    facebook::react::http::NetworkCallbacks callbacks;
+    callbacks.onResponse =
+        [status](uint16_t code, facebook::react::http::Headers, std::string) {
+          *status = code;
+        };
+    callbacks.onBody = [bodyText](std::unique_ptr<folly::IOBuf> buf) {
+      if (buf) {
+        *bodyText = buf->moveToFbString().toStdString();
+      }
+    };
+    callbacks.onResponseComplete = [&, status, bodyText](
+                                       std::string err, bool) {
+      std::lock_guard<std::mutex> lock(mutex);
+      ++completed;
+      if (err.empty() && *status == 200 && *bodyText == "pong") {
+        ++succeeded;
+      }
+      if (completed == kBurstCount) {
+        cv.notify_all();
+      }
+    };
+    tokens.push_back(client->sendRequest(
+        std::move(callbacks),
+        "GET",
+        "http://127.0.0.1:" + std::to_string(port) + "/img/" +
+            std::to_string(i),
+        {},
+        {},
+        10000));
+  }
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool allDone = cv.wait_for(lock, std::chrono::seconds(15), [&] {
+      return completed == kBurstCount;
+    });
+    check(
+        allDone,
+        "http-burst: all 100 concurrent requests completed (completed=" +
+            std::to_string(completed) + ")");
+  }
+
+#if !defined(_WIN32)
+  stopSampler.store(true);
+  sampler.join();
+#endif
+
+  stopping.store(true);
+  {
+    boost::system::error_code ec;
+    tcp::socket wake(io);
+    wake.connect(
+        tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), port), ec);
+  }
+  acceptThread.join();
+  {
+    std::lock_guard<std::mutex> lock(socketsMutex);
+    for (auto& sock : acceptedSockets) {
+      boost::system::error_code ec;
+      sock->shutdown(tcp::socket::shutdown_both, ec);
+      sock->close(ec);
+    }
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+
+#if !defined(_WIN32)
+  if (loweredLimit) {
+    setrlimit(RLIMIT_NOFILE, &prevLimit);
+  }
+  const size_t peakDelta =
+      peakFds.load() > baselineFds ? peakFds.load() - baselineFds : 0;
+  std::printf(
+      "http-burst: %d/%d ok, connections=%d, baseline_fds=%zu, peak_fds=%zu, delta=%zu\n",
+      succeeded,
+      kBurstCount,
+      acceptedConnections.load(),
+      baselineFds,
+      peakFds.load(),
+      peakDelta);
+  check(
+      peakDelta <= 96,
+      "http-burst: peak FD delta stays bounded <= 96 (delta=" +
+          std::to_string(peakDelta) + ")");
+#endif
+
+  check(
+      succeeded == kBurstCount,
+      "http-burst: 100/100 requests succeeded (got " +
+          std::to_string(succeeded) + ")");
+  check(
+      acceptedConnections.load() <= 24,
+      "http-burst: connections reused via CURLM pool (accepted=" +
+          std::to_string(acceptedConnections.load()) + ")");
+}
+
+// 6. Incremental streaming callbacks still deliver chunks in order and
+//    complete cleanly through the CURLM pool.
+void checkIncrementalStreamingDeliversChunks() {
+  boost::asio::io_context io;
+  tcp::acceptor acceptor(
+      io, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+  const uint16_t port = acceptor.local_endpoint().port();
+
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(io);
+      acceptor.accept(sock);
+      boost::asio::streambuf buf;
+      boost::asio::read_until(sock, buf, "\r\n\r\n");
+      const std::string hdr =
+          "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
+      boost::asio::write(sock, boost::asio::buffer(hdr));
+      boost::asio::write(sock, boost::asio::buffer("hello", 5));
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      boost::asio::write(sock, boost::asio::buffer("world", 5));
+    } catch (...) {
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool done = false;
+  std::string streamed;
+  int chunks = 0;
+  std::string errorText;
+
+  auto client = rngpui::gpui_http_client_factory()();
+  facebook::react::http::NetworkCallbacks callbacks;
+  callbacks.sendIncrementalUpdates = true;
+  callbacks.onBodyIncremental =
+      [&](int64_t, int64_t, std::unique_ptr<folly::IOBuf> chunk) -> int64_t {
+    const std::string piece = chunk->moveToFbString().toStdString();
+    streamed += piece;
+    ++chunks;
+    return static_cast<int64_t>(piece.size());
+  };
+  callbacks.onResponseComplete = [&](std::string err, bool) {
+    std::lock_guard<std::mutex> lock(mutex);
+    errorText = std::move(err);
+    done = true;
+    cv.notify_all();
+  };
+
+  auto token = client->sendRequest(
+      std::move(callbacks),
+      "GET",
+      "http://127.0.0.1:" + std::to_string(port) + "/stream",
+      {},
+      {},
+      5000);
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool ok =
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; });
+    check(ok, "http-stream: incremental request completed");
+  }
+  serverThread.join();
+
+  check(
+      errorText.empty() && streamed == "helloworld" && chunks >= 1,
+      "http-stream: received full incremental body (streamed=" + streamed +
+          ", chunks=" + std::to_string(chunks) + ", err=" + errorText + ")");
+}
+
 } // namespace
 
 int main() {
@@ -503,6 +799,8 @@ int main() {
   checkBase64PostBodyArrivesIntact();
   checkBlobPostBodyEagerReadArrivesIntact();
   checkHttpBridgeCancelAbortsCurl();
+  checkBurst100ConcurrentRequestsUnderLowFdLimit();
+  checkIncrementalStreamingDeliversChunks();
 
   if (failures != 0) {
     std::fprintf(
