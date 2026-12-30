@@ -159,6 +159,9 @@ export type {
 export type {
   DesktopContextMenuEvent,
   DesktopContextMenuEventData,
+  DesktopFocusEvent,
+  DesktopFocusEventData,
+  DesktopPressableState,
   DesktopWheelEvent,
   DesktopWheelEventData,
 } from './types';

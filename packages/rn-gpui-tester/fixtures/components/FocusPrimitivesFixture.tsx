@@ -9,14 +9,20 @@ import {
 } from 'react-native';
 import {
   useDesktopWindow,
+  type DesktopFocusEventData,
+  type DesktopPressableState,
   type SavedFocus,
   type Subscription,
 } from '@react-native-gpui/core/desktop';
 
+function focusVisibleOf(event: { nativeEvent: unknown }): boolean | undefined {
+  return (event.nativeEvent as DesktopFocusEventData).focusVisible;
+}
+
 export default function FocusPrimitivesFixture() {
   const desktopWindow = useDesktopWindow();
-  const negViewRef = useRef<View>(null);
-  const negInputRef = useRef<TextInput>(null);
+  const negViewRef = useRef<React.ComponentRef<typeof View>>(null);
+  const negInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const savedFocusRef = useRef<SavedFocus | null>(null);
   const keySuppressionRef = useRef<Subscription | null>(null);
 
@@ -44,9 +50,7 @@ export default function FocusPrimitivesFixture() {
           testID="tab-zero"
           tabIndex={0}
           style={styles.box}
-          onFocus={e =>
-            setFocusLog(`tab-zero:${String(e.nativeEvent.focusVisible)}`)
-          }
+          onFocus={e => setFocusLog(`tab-zero:${String(focusVisibleOf(e))}`)}
         >
           <Text style={styles.label}>tab0</Text>
         </View>
@@ -55,9 +59,7 @@ export default function FocusPrimitivesFixture() {
           testID="tab-neg"
           tabIndex={negTabIndex}
           style={styles.box}
-          onFocus={e =>
-            setFocusLog(`tab-neg:${String(e.nativeEvent.focusVisible)}`)
-          }
+          onFocus={e => setFocusLog(`tab-neg:${String(focusVisibleOf(e))}`)}
         >
           <Text style={styles.label}>tab={negTabIndex}</Text>
         </View>
@@ -72,9 +74,7 @@ export default function FocusPrimitivesFixture() {
               setModalOpen(true);
             }
           }}
-          onFocus={e =>
-            setFocusLog(`input-neg:${String(e.nativeEvent.focusVisible)}`)
-          }
+          onFocus={e => setFocusLog(`input-neg:${String(focusVisibleOf(e))}`)}
           onBlur={() => setInputBlurCount(c => c + 1)}
           style={styles.input}
         />
@@ -82,9 +82,7 @@ export default function FocusPrimitivesFixture() {
           testID="tab-after"
           tabIndex={0}
           style={styles.box}
-          onFocus={e =>
-            setFocusLog(`tab-after:${String(e.nativeEvent.focusVisible)}`)
-          }
+          onFocus={e => setFocusLog(`tab-after:${String(focusVisibleOf(e))}`)}
         >
           <Text style={styles.label}>after</Text>
         </View>
@@ -95,12 +93,10 @@ export default function FocusPrimitivesFixture() {
         <Pressable
           testID="pressable-main"
           tabIndex={0}
-          onFocus={e =>
-            setFocusLog(`pressable:${String(e.nativeEvent.focusVisible)}`)
-          }
+          onFocus={e => setFocusLog(`pressable:${String(focusVisibleOf(e))}`)}
           style={styles.pressable}
         >
-          {({ focused, hovered }) => (
+          {({ focused, hovered }: DesktopPressableState) => (
             <Text testID="pressable-main-state" style={styles.label}>
               {`focused=${String(focused)} hovered=${String(hovered)}`}
             </Text>
@@ -112,7 +108,7 @@ export default function FocusPrimitivesFixture() {
           tabIndex={0}
           style={styles.parentPressable}
         >
-          {({ focused }) => (
+          {({ focused }: DesktopPressableState) => (
             <View style={styles.row}>
               <Text testID="pressable-parent-state" style={styles.label}>
                 {`parent=${String(focused)}`}
@@ -122,7 +118,7 @@ export default function FocusPrimitivesFixture() {
                 tabIndex={0}
                 style={styles.childPressable}
               >
-                {({ focused: childFocused }) => (
+                {({ focused: childFocused }: DesktopPressableState) => (
                   <Text testID="pressable-child-state" style={styles.label}>
                     {`child=${String(childFocused)}`}
                   </Text>
