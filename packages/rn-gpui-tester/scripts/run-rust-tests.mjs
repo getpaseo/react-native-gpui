@@ -322,7 +322,7 @@ const coreTestArgs = [
   cargoManifest,
   '--workspace',
   '--features',
-  'react-native-gpui/test-driver,react-native-gpui/local-inspector',
+  'react-native-gpui/test-driver,react-native-gpui/local-inspector,react-native-gpui/perf-timing',
   // A test name or filter, as `cargo test` takes it: `npm run test:rust -- tray`.
   // It narrows the core run only; the module crates' tests below always run whole.
   ...process.argv.slice(2),

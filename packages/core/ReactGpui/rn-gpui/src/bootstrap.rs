@@ -1829,6 +1829,7 @@ pub fn run_with(mut config: DesktopAppConfig) {
         crate::desktop::app_menu::install(cx, &menu_app_name, dev_menu);
         crate::desktop::local_inspector::maybe_start_from_env(cx);
         cx.on_app_quit(|_| async {
+            crate::desktop::perf_trace::shutdown();
             crate::desktop::local_inspector::shutdown();
         })
         .detach();
@@ -2878,6 +2879,14 @@ pub fn run_with(mut config: DesktopAppConfig) {
                             let started = std::time::Instant::now();
                             cx.update(|cx| crate::store::apply_mount_batch(&store, batch, cx));
                             let elapsed = started.elapsed().as_secs_f32() * 1000.0;
+                            if crate::desktop::perf_trace::is_capturing_mounts() {
+                                crate::desktop::perf_trace::record_mount(
+                                    started,
+                                    surface_id,
+                                    ops,
+                                    f64::from(elapsed),
+                                );
+                            }
                             cx.update(|cx| crate::desktop::perf_monitor::record_mount(cx, elapsed));
                             if surface_id == APP_SURFACE_ID && mount_trace_enabled() {
                                 mount_batches_traced += 1;
@@ -2909,6 +2918,7 @@ pub fn run_with(mut config: DesktopAppConfig) {
                     }
                     MainEvent::SurfaceStopped(surface_id) => {
                         if surface_id == rn_gpui_sys::ALL_SURFACES {
+                            crate::desktop::perf_trace::note_reload();
                             rn_gpui_sys::ffi::rn_gpui_rust_module_clear_pending();
                         }
                         store.update(cx, |store, cx| store.surface_stopped(surface_id, cx));
@@ -3162,6 +3172,7 @@ pub fn run_with(mut config: DesktopAppConfig) {
         #[cfg(not(feature = "test-driver"))]
         None => unreachable!("headless runs need the test-driver feature"),
     }
+    crate::desktop::perf_trace::shutdown();
     crate::desktop::local_inspector::shutdown();
 }
 

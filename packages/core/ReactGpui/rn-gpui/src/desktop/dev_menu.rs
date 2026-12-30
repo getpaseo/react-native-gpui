@@ -10,6 +10,8 @@ pub const RELOAD: &str = "dev:reload";
 pub const OPEN_DEVTOOLS: &str = "dev:openDevTools";
 pub const ELEMENT_INSPECTOR: &str = "dev:elementInspector";
 pub const PERF_MONITOR: &str = "dev:perfMonitor";
+pub const CAPTURE_TRACE: &str = "dev:captureTrace";
+pub const OPEN_TRACES_FOLDER: &str = "dev:openTracesFolder";
 pub const FAST_REFRESH: &str = "dev:fastRefresh";
 pub const TOGGLE_INSPECTOR: &str = "dev:toggleInspector";
 pub const COPY_INSPECTOR_URL: &str = "dev:copyInspectorUrl";
@@ -486,6 +488,8 @@ pub fn is_command(id: &str) -> bool {
             | OPEN_DEVTOOLS
             | ELEMENT_INSPECTOR
             | PERF_MONITOR
+            | CAPTURE_TRACE
+            | OPEN_TRACES_FOLDER
             | FAST_REFRESH
             | TOGGLE_INSPECTOR
             | COPY_INSPECTOR_URL
@@ -519,6 +523,14 @@ pub fn perform(cx: &mut App, id: &str) {
         PERF_MONITOR => {
             let enabled = !perf_monitor::is_enabled(cx);
             perf_monitor::set_enabled(cx, enabled);
+        }
+        CAPTURE_TRACE => {
+            crate::desktop::perf_trace::capture_from_menu(cx);
+        }
+        OPEN_TRACES_FOLDER => {
+            if let Err(error) = crate::desktop::perf_trace::open_traces_folder(cx) {
+                log::error!("[desktop][perf-trace] failed to open traces folder: {error}");
+            }
         }
         FAST_REFRESH => {
             let enabled = toggle(cx, "hotLoading");
@@ -655,6 +667,8 @@ mod tests {
             OPEN_DEVTOOLS,
             ELEMENT_INSPECTOR,
             PERF_MONITOR,
+            CAPTURE_TRACE,
+            OPEN_TRACES_FOLDER,
             FAST_REFRESH,
             TOGGLE_INSPECTOR,
             COPY_INSPECTOR_URL,

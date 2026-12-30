@@ -23,6 +23,7 @@ pub mod menu_model;
 pub mod module;
 pub mod os_version;
 pub mod perf_monitor;
+pub mod perf_trace;
 pub mod platform_window;
 pub mod popover_placement;
 #[cfg(target_os = "linux")]
