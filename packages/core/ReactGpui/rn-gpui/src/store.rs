@@ -1801,8 +1801,12 @@ fn refresh_inherited_subtree(
         let Some(node) = tree.nodes.get(&tag) else {
             continue;
         };
+        let is_portal = tree.portal_tags.contains(&tag);
         let own = node.inherit_input(tree_view);
-        let inherited = inherit(parent.as_ref().map(|(p, i)| (p, i)), &own);
+        let mut inherited = inherit(parent.as_ref().map(|(p, i)| (p, i)), &own);
+        if is_portal {
+            inherited.window_control_area = None;
+        }
         let children = node.children.clone();
         let modal_count = children
             .iter()

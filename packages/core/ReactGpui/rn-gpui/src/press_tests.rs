@@ -382,3 +382,186 @@ fn a_context_menu_position_is_local_to_a_nested_component_after_scrolling(cx: &m
 
     assert_eq!(*asked.lock().unwrap(), vec![(5.0, 5.0)]);
 }
+
+struct DynamicPortal {
+    is_portal: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ComponentRenderer for DynamicPortal {
+    fn render(
+        &self,
+        _node: &ComponentNode,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::App,
+    ) -> Option<gpui::AnyElement> {
+        None
+    }
+
+    fn portal(&self, _props: &serde_json::Value) -> Option<crate::extensions::Portal> {
+        if self.is_portal.load(std::sync::atomic::Ordering::Relaxed) {
+            Some(crate::extensions::Portal {
+                visible: true,
+                close_request_event: None,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+fn node_cursor(
+    cx: &mut TestAppContext,
+    store: &gpui::Entity<ViewStore>,
+    tag: i32,
+) -> Option<gpui::CursorStyle> {
+    cx.update(|app| store.read(app).tree.borrow().nodes[&tag].cursor_style())
+}
+
+#[gpui::test]
+fn editable_inputs_and_selectable_text_default_to_ibeam_cursor(cx: &mut TestAppContext) {
+    let selectable_text = |op: &mut MountOp, selectable: bool, cursor: u8| {
+        op.view.cursor = cursor;
+        op.has_paragraph = true;
+        op.paragraph.selectable = selectable;
+        op.paragraph.fragments.push(TextFragmentFlat {
+            text: "hello".into(),
+            font_size: 14.0,
+            color: 0xffff_ffff,
+            ..Default::default()
+        });
+    };
+    let store = mount(
+        cx,
+        vec![
+            node(1, -1, 0, "View", [0.0, 0.0, 400.0, 300.0], |_| {}),
+            node(2, 1, 0, "TextInput", [0.0, 0.0, 120.0, 32.0], |op| {
+                op.extension_props_json = r#"{"text":"abc","editable":true}"#.into();
+            }),
+            node(3, 1, 1, "TextInput", [0.0, 40.0, 120.0, 32.0], |op| {
+                op.view.cursor = 24; // Pointer
+                op.extension_props_json = r#"{"text":"abc","editable":true}"#.into();
+            }),
+            node(4, 1, 2, "TextInput", [0.0, 80.0, 120.0, 32.0], |op| {
+                op.view.cursor = 8; // Default (Arrow)
+                op.extension_props_json = r#"{"text":"abc","editable":true}"#.into();
+            }),
+            node(5, 1, 3, "TextInput", [0.0, 120.0, 120.0, 32.0], |op| {
+                op.extension_props_json = r#"{"text":"abc","editable":false}"#.into();
+            }),
+            node(6, 1, 4, "Text", [0.0, 160.0, 120.0, 20.0], |op| {
+                selectable_text(op, true, 0);
+            }),
+            node(7, 1, 5, "Text", [0.0, 185.0, 120.0, 20.0], |op| {
+                selectable_text(op, true, 24);
+            }),
+            node(8, 1, 6, "Text", [0.0, 210.0, 120.0, 20.0], |op| {
+                selectable_text(op, true, 8);
+            }),
+            node(9, 1, 7, "Text", [0.0, 235.0, 120.0, 20.0], |op| {
+                selectable_text(op, false, 0);
+            }),
+            node(10, 1, 8, "View", [0.0, 260.0, 120.0, 30.0], |op| {
+                op.view.focusable = true;
+            }),
+            node(11, 1, 9, "Text", [140.0, 160.0, 120.0, 20.0], |op| {
+                selectable_text(op, true, 0);
+                op.view.pointer_events = POINTER_EVENTS_NONE;
+            }),
+            node(12, 1, 10, "TextInput", [140.0, 0.0, 120.0, 32.0], |op| {
+                op.extension_props_json = r#"{"text":"abc","editable":true}"#.into();
+                op.view.pointer_events = POINTER_EVENTS_NONE;
+            }),
+        ],
+    );
+
+    assert_eq!(node_cursor(cx, &store, 2), Some(gpui::CursorStyle::IBeam));
+    assert_eq!(
+        node_cursor(cx, &store, 3),
+        Some(gpui::CursorStyle::PointingHand)
+    );
+    assert_eq!(node_cursor(cx, &store, 4), Some(gpui::CursorStyle::Arrow));
+    assert_eq!(node_cursor(cx, &store, 5), None);
+    assert_eq!(node_cursor(cx, &store, 6), Some(gpui::CursorStyle::IBeam));
+    assert_eq!(
+        node_cursor(cx, &store, 7),
+        Some(gpui::CursorStyle::PointingHand)
+    );
+    assert_eq!(node_cursor(cx, &store, 8), Some(gpui::CursorStyle::Arrow));
+    assert_eq!(node_cursor(cx, &store, 9), None);
+    assert_eq!(node_cursor(cx, &store, 10), None);
+    assert_eq!(node_cursor(cx, &store, 11), None);
+    assert_eq!(node_cursor(cx, &store, 12), None);
+}
+
+#[gpui::test]
+fn portal_inside_a_drag_region_clears_inherited_window_control_area(cx: &mut TestAppContext) {
+    crate::builtins::modal::register();
+    let is_portal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::extensions::register_component_renderer(
+        "PressTestDynamicPortal",
+        Arc::new(DynamicPortal {
+            is_portal: is_portal.clone(),
+        }),
+    );
+
+    let store = mount(
+        cx,
+        vec![
+            node(1, -1, 0, "View", [0.0, 0.0, 300.0, 200.0], |op| {
+                op.view.desktop_drag_region = true
+            }),
+            node(2, 1, 0, "ModalHostView", [10.0, 10.0, 200.0, 120.0], |op| {
+                op.extension_props_json = r#"{"visible":true}"#.into();
+            }),
+            node(3, 2, 0, "View", [0.0, 0.0, 200.0, 120.0], |_| {}),
+            node(
+                4,
+                1,
+                1,
+                "PressTestDynamicPortal",
+                [10.0, 10.0, 200.0, 120.0],
+                |_| {},
+            ),
+            node(5, 4, 0, "View", [0.0, 0.0, 200.0, 120.0], |_| {}),
+            node(6, 5, 0, "View", [0.0, 0.0, 100.0, 30.0], |op| {
+                op.view.desktop_drag_region = true
+            }),
+            node(7, 6, 0, "View", [0.0, 0.0, 100.0, 30.0], |_| {}),
+        ],
+    );
+
+    // Standard ModalHostView is detached on insert and never inherits Drag.
+    assert_eq!(area(cx, &store, 1), Some(gpui::WindowControlArea::Drag));
+    assert_eq!(area(cx, &store, 2), None);
+    assert_eq!(area(cx, &store, 3), None);
+
+    // Before becoming a portal, node 4 is attached under the drag region and inherits Drag.
+    assert_eq!(area(cx, &store, 4), Some(gpui::WindowControlArea::Drag));
+    assert_eq!(area(cx, &store, 5), Some(gpui::WindowControlArea::Drag));
+
+    // Once node 4 enters portal_tags while still in node 1's children, inheritance resets.
+    is_portal.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut update = op(MountKind::Update, 4, 1, "PressTestDynamicPortal");
+    update.frame = RectF {
+        x: 10.0,
+        y: 10.0,
+        w: 200.0,
+        h: 120.0,
+    };
+    apply_ops(cx, &store, vec![update]);
+
+    assert_eq!(area(cx, &store, 1), Some(gpui::WindowControlArea::Drag));
+    assert_eq!(area(cx, &store, 4), None);
+    assert_eq!(area(cx, &store, 5), None);
+    assert_eq!(area(cx, &store, 6), Some(gpui::WindowControlArea::Drag));
+    assert_eq!(area(cx, &store, 7), Some(gpui::WindowControlArea::Drag));
+
+    let mouse = Mouse::new(cx, &store);
+    click(cx, &mouse, 150.0, 80.0);
+    let inherited = cx.update(|app| {
+        store.read(app).tree.borrow().nodes[&5]
+            .inherited
+            .window_control_area
+    });
+    assert_eq!(inherited, None);
+}
