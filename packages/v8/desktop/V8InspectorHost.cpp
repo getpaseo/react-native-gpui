@@ -70,72 +70,88 @@ void appendJsonString(std::string& out, std::string_view value) {
   out.push_back('"');
 }
 
-// Extracts the top-level `"method"` string from a CDP JSON command without
-// requiring a JSON parser dependency. Returns empty view when absent.
-std::string_view extractCdpMethod(std::string_view json) {
-  size_t pos = 0;
-  while ((pos = json.find("\"method\"", pos)) != std::string_view::npos) {
-    pos += 8;
-    while (pos < json.size() &&
-           (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' ||
-            json[pos] == '\n')) {
-      ++pos;
-    }
-    if (pos >= json.size() || json[pos] != ':') {
-      continue;
-    }
+void skipJsonWhitespace(std::string_view json, size_t& pos) {
+  while (pos < json.size() &&
+         (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' ||
+          json[pos] == '\n')) {
     ++pos;
-    while (pos < json.size() &&
-           (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' ||
-            json[pos] == '\n')) {
-      ++pos;
-    }
-    if (pos >= json.size() || json[pos] != '"') {
-      continue;
-    }
-    ++pos;
-    const size_t start = pos;
-    while (pos < json.size() && json[pos] != '"') {
-      if (json[pos] == '\\' && pos + 1 < json.size()) {
-        pos += 2;
-      } else {
-        ++pos;
-      }
-    }
-    if (pos < json.size()) {
-      return json.substr(start, pos - start);
-    }
+  }
+}
+
+// Advances past a JSON string literal starting at `json[pos] == '"'`.
+// Returns the unquoted slice (raw bytes between quotes) and sets `ok = true`.
+std::string_view
+consumeJsonString(std::string_view json, size_t& pos, bool& ok) {
+  ok = false;
+  if (pos >= json.size() || json[pos] != '"') {
     return {};
+  }
+  ++pos;
+  const size_t start = pos;
+  while (pos < json.size()) {
+    const char c = json[pos];
+    if (c == '\\') {
+      if (pos + 1 >= json.size()) {
+        return {};
+      }
+      pos += 2;
+      continue;
+    }
+    if (c == '"') {
+      const size_t end = pos;
+      ++pos;
+      ok = true;
+      return json.substr(start, end - start);
+    }
+    ++pos;
   }
   return {};
 }
 
-// True when dispatching this CDP command inside a `RequestInterrupt` callback
-// cannot re-enter JS execution. Evaluation commands still execute immediately
-// once paused inside `runMessageLoopOnPause` or on `MessageQueueThread` when
-// idle.
-bool isInterruptSafeCdpMessage(std::string_view json) {
-  const std::string_view method = extractCdpMethod(json);
-  if (method.empty()) {
+// Skips one complete JSON value (object, array, string, number, bool, null).
+bool skipJsonValue(std::string_view json, size_t& pos) {
+  skipJsonWhitespace(json, pos);
+  if (pos >= json.size()) {
     return false;
   }
-  if (method == "Debugger.pause" || method == "Debugger.enable" ||
-      method == "Debugger.disable" ||
-      method == "Debugger.setBreakpointsActive" ||
-      method == "Debugger.setSkipAllPauses" ||
-      method == "Debugger.setPauseOnExceptions" ||
-      method == "Debugger.setBreakpoint" ||
-      method == "Debugger.setBreakpointByUrl" ||
-      method == "Debugger.removeBreakpoint" ||
-      method == "Debugger.getScriptSource" || method == "Runtime.enable" ||
-      method == "Runtime.disable" || method == "Runtime.terminateExecution" ||
-      method == "Runtime.discardConsoleEntries") {
-    return true;
+  const char c = json[pos];
+  if (c == '"') {
+    bool ok = false;
+    consumeJsonString(json, pos, ok);
+    return ok;
   }
-  if (method.starts_with("Profiler.") || method.starts_with("HeapProfiler.")) {
-    return true;
+  if (c == '{' || c == '[') {
+    int depth = 0;
+    while (pos < json.size()) {
+      const char ch = json[pos];
+      if (ch == '"') {
+        bool ok = false;
+        consumeJsonString(json, pos, ok);
+        if (!ok) {
+          return false;
+        }
+        continue;
+      }
+      if (ch == '{' || ch == '[') {
+        ++depth;
+      } else if (ch == '}' || ch == ']') {
+        --depth;
+        if (depth == 0) {
+          ++pos;
+          return true;
+        }
+      }
+      ++pos;
+    }
+    return false;
   }
-  return false;
+  // Primitive token (number, true, false, null).
+  while (pos < json.size() && json[pos] != ',' && json[pos] != '}' &&
+         json[pos] != ']' && json[pos] != ' ' && json[pos] != '\t' &&
+         json[pos] != '\r' && json[pos] != '\n') {
+    ++pos;
+  }
+  return true;
 }
 
 void collectProfileNodes(
@@ -152,6 +168,70 @@ void collectProfileNodes(
 }
 
 } // namespace
+
+std::string_view extractTopLevelCdpMethod(std::string_view json) {
+  size_t pos = 0;
+  skipJsonWhitespace(json, pos);
+  if (pos >= json.size() || json[pos] != '{') {
+    return {};
+  }
+  ++pos;
+  for (;;) {
+    skipJsonWhitespace(json, pos);
+    if (pos >= json.size() || json[pos] == '}') {
+      return {};
+    }
+    bool keyOk = false;
+    const std::string_view key = consumeJsonString(json, pos, keyOk);
+    if (!keyOk) {
+      return {};
+    }
+    skipJsonWhitespace(json, pos);
+    if (pos >= json.size() || json[pos] != ':') {
+      return {};
+    }
+    ++pos;
+    skipJsonWhitespace(json, pos);
+    if (key == "method") {
+      if (pos < json.size() && json[pos] == '"') {
+        bool valOk = false;
+        const std::string_view method = consumeJsonString(json, pos, valOk);
+        return valOk ? method : std::string_view{};
+      }
+      return {};
+    }
+    if (!skipJsonValue(json, pos)) {
+      return {};
+    }
+    skipJsonWhitespace(json, pos);
+    if (pos >= json.size()) {
+      return {};
+    }
+    if (json[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    if (json[pos] == '}') {
+      return {};
+    }
+    return {};
+  }
+}
+
+bool shouldPreemptCdpMessageInInterrupt(std::string_view json) {
+  const std::string_view method = extractTopLevelCdpMethod(json);
+  if (method.empty()) {
+    return false;
+  }
+  // Only break-in / non-reentrant control commands preempt inside
+  // RequestInterrupt. Regular commands (Runtime.evaluate, Runtime.disable,
+  // Debugger.removeBreakpoint, etc.) preserve strict per-session FIFO order
+  // on MessageQueueThread and inside runMessageLoopOnPause.
+  return method == "Debugger.pause" || method == "Debugger.enable" ||
+      method == "Runtime.terminateExecution" || method == "Profiler.enable" ||
+      method == "Profiler.start" || method == "Profiler.stop" ||
+      method == "Profiler.setSamplingInterval";
+}
 
 v8_inspector::StringView toInspectorStringView(
     std::string_view utf8,
@@ -374,7 +454,9 @@ std::string serializeCpuProfileToJson(const v8::CpuProfile* profile) {
     }
     const int64_t ts = profile->GetSampleTimestamp(i);
     const int64_t delta = ts >= prevTs ? (ts - prevTs) : 0;
-    prevTs = ts;
+    if (ts > prevTs) {
+      prevTs = ts;
+    }
     out += std::to_string(delta);
   }
   out += "]}";
@@ -483,6 +565,7 @@ V8InspectorHost::V8InspectorHost(
     DispatchFn dispatch,
     std::function<void()> onTeardown)
     : runtime_(runtime),
+      interruptHandle_(getV8InterruptHandle(runtime)),
       defaultDispatch_(std::move(dispatch)),
       onTeardown_(std::move(onTeardown)),
       lastDispatch_(defaultDispatch_) {}
@@ -523,6 +606,10 @@ v8_inspector::V8Inspector* V8InspectorHost::acquireInspectorUserLocked(
     v8::Isolate* isolate,
     v8::Local<v8::Context> ctx) {
   ++inspectorUserCount_;
+  {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    pendingInspectorTeardown_ = false;
+  }
   if (!inspector_) {
     client_ = std::make_unique<ClientImpl>(*this, isolate);
     inspector_ = v8_inspector::V8Inspector::create(isolate, client_.get());
@@ -540,23 +627,75 @@ v8_inspector::V8Inspector* V8InspectorHost::acquireInspectorUserLocked(
   return inspector_.get();
 }
 
+void V8InspectorHost::destroyInspectorNowLocked(v8::Local<v8::Context> ctx) {
+  setForegroundTaskHook(runtime_, nullptr);
+  if (inspector_) {
+    inspector_->contextDestroyed(ctx);
+    inspector_.reset();
+  }
+  client_.reset();
+  inspectorActive_.store(false, std::memory_order_release);
+}
+
+void V8InspectorHost::maybeCompleteDeferredInspectorTeardownLocked(
+    v8::Local<v8::Context> ctx) {
+  bool shouldDestroy = false;
+  {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    if (pendingInspectorTeardown_ && pauseQuitFlags_.empty() &&
+        inspectorUserCount_ == 0 && !shuttingDown_) {
+      pendingInspectorTeardown_ = false;
+      shouldDestroy = true;
+    }
+  }
+  if (shouldDestroy) {
+    destroyInspectorNowLocked(ctx);
+  }
+}
+
 void V8InspectorHost::releaseInspectorUserLocked(v8::Local<v8::Context> ctx) {
   if (inspectorUserCount_ > 0) {
     --inspectorUserCount_;
   }
-  if (inspectorUserCount_ == 0 && inspector_) {
-    quitMessageLoopOnPause();
-    setForegroundTaskHook(runtime_, nullptr);
-    inspector_->contextDestroyed(ctx);
-    inspector_.reset();
-    client_.reset();
-    inspectorActive_.store(false, std::memory_order_release);
+  if (inspectorUserCount_ > 0 || !inspector_) {
+    return;
   }
+  bool inPauseLoop = false;
+  {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    inPauseLoop = !pauseQuitFlags_.empty();
+    if (inPauseLoop) {
+      // Never free `inspector_` or `client_` while
+      // `V8Debugger::handleProgramBreak` and
+      // `ClientImpl::runMessageLoopOnPause` are active on the call stack. Exit
+      // all pause loops first; teardown runs once the outermost pause frame has
+      // unwound.
+      pendingInspectorTeardown_ = true;
+      quitAllPauseLoopsLocked();
+    }
+  }
+  if (inPauseLoop) {
+    return;
+  }
+  destroyInspectorNowLocked(ctx);
+}
+
+void V8InspectorHost::requestInterruptDrain() {
+  if (!interruptHandle_) {
+    return;
+  }
+  interruptHandle_->request(
+      [weakSelf = std::weak_ptr(shared_from_this())](
+          v8::Isolate* isolate, v8::Local<v8::Context> ctx) {
+        if (auto self = weakSelf.lock()) {
+          self->drainTasksFromInterrupt(isolate, ctx);
+        }
+      });
 }
 
 bool V8InspectorHost::enqueueTask(
     TaskFn task,
-    bool interruptSafe,
+    bool preemptInInterrupt,
     DispatchFn fallbackDispatch) {
   bool needQueueDrain = false;
   bool needInterrupt = false;
@@ -569,17 +708,19 @@ bool V8InspectorHost::enqueueTask(
     if (fallbackDispatch) {
       lastDispatch_ = fallbackDispatch;
     }
-    tasks_.push_back(QueuedTask{std::move(task), interruptSafe});
+    tasks_.push_back(QueuedTask{std::move(task), preemptInInterrupt});
     if (!pauseQuitFlags_.empty()) {
       pauseCv_.notify_one();
       return true;
     }
     if (!drainScheduled_) {
-      drainScheduled_ = true;
-      needQueueDrain = true;
       dispatch = defaultDispatch_ ? defaultDispatch_ : lastDispatch_;
+      if (dispatch) {
+        drainScheduled_ = true;
+        needQueueDrain = true;
+      }
     }
-    if (interruptSafe) {
+    if (preemptInInterrupt) {
       needInterrupt = true;
     }
   }
@@ -591,14 +732,7 @@ bool V8InspectorHost::enqueueTask(
     });
   }
   if (needInterrupt) {
-    requestV8Interrupt(
-        runtime_,
-        [weakSelf = std::weak_ptr(shared_from_this())](
-            v8::Isolate* isolate, v8::Local<v8::Context> ctx) {
-          if (auto self = weakSelf.lock()) {
-            self->drainTasksFromInterrupt(isolate, ctx);
-          }
-        });
+    requestInterruptDrain();
   }
   return true;
 }
@@ -636,18 +770,46 @@ void V8InspectorHost::onForegroundTaskPosted() {
 void V8InspectorHost::drainTasks() {
   for (;;) {
     TaskFn task;
+    bool runDeferredTeardown = false;
+    bool clearInterrupt = false;
     {
       std::lock_guard<std::mutex> lock(queueMutex_);
-      if (shuttingDown_ || tasks_.empty()) {
+      if (shuttingDown_) {
         drainScheduled_ = false;
         return;
       }
-      task = std::move(tasks_.front().fn);
-      tasks_.pop_front();
+      if (tasks_.empty()) {
+        if (pendingInspectorTeardown_ && pauseQuitFlags_.empty()) {
+          runDeferredTeardown = true;
+        } else {
+          drainScheduled_ = false;
+          clearInterrupt = true;
+        }
+      } else {
+        task = std::move(tasks_.front().fn);
+        tasks_.pop_front();
+        clearInterrupt = !pendingInspectorTeardown_ &&
+            std::none_of(tasks_.begin(), tasks_.end(), [](const QueuedTask& q) {
+              return q.preemptInInterrupt;
+            });
+      }
+    }
+    if (clearInterrupt && interruptHandle_) {
+      interruptHandle_->clearPending();
+    }
+    if (!task && !runDeferredTeardown) {
+      return;
     }
     withV8Scope(
-        runtime_, [&task](v8::Isolate* isolate, v8::Local<v8::Context> ctx) {
-          task(isolate, ctx, /*inInterrupt=*/false);
+        runtime_,
+        [this, &task, runDeferredTeardown](
+            v8::Isolate* isolate, v8::Local<v8::Context> ctx) {
+          if (task) {
+            task(isolate, ctx, /*inInterrupt=*/false);
+          }
+          if (runDeferredTeardown) {
+            maybeCompleteDeferredInspectorTeardownLocked(ctx);
+          }
         });
   }
 }
@@ -657,6 +819,7 @@ void V8InspectorHost::drainTasksFromInterrupt(
     v8::Local<v8::Context> ctx) {
   for (;;) {
     TaskFn task;
+    bool runDeferredTeardown = false;
     {
       std::lock_guard<std::mutex> lock(queueMutex_);
       if (shuttingDown_) {
@@ -664,15 +827,23 @@ void V8InspectorHost::drainTasksFromInterrupt(
       }
       auto it =
           std::find_if(tasks_.begin(), tasks_.end(), [](const QueuedTask& q) {
-            return q.interruptSafe;
+            return q.preemptInInterrupt;
           });
-      if (it == tasks_.end()) {
+      if (it != tasks_.end()) {
+        task = std::move(it->fn);
+        tasks_.erase(it);
+      } else if (pendingInspectorTeardown_ && pauseQuitFlags_.empty()) {
+        runDeferredTeardown = true;
+      } else {
         return;
       }
-      task = std::move(it->fn);
-      tasks_.erase(it);
     }
-    task(isolate, ctx, /*inInterrupt=*/true);
+    if (task) {
+      task(isolate, ctx, /*inInterrupt=*/true);
+    }
+    if (runDeferredTeardown) {
+      maybeCompleteDeferredInspectorTeardownLocked(ctx);
+    }
   }
 }
 
@@ -703,12 +874,56 @@ void V8InspectorHost::runMessageLoopOnPause() {
   if (it != pauseQuitFlags_.end()) {
     pauseQuitFlags_.erase(it);
   }
+
+  // Once the outermost pause loop unwinds, schedule any deferred inspector
+  // teardown or remaining tasks onto MessageQueueThread (and RequestInterrupt
+  // in case JS resumed into a tight loop).
+  DispatchFn dispatch;
+  bool needQueueDrain = false;
+  bool needInterrupt = false;
+  if (pauseQuitFlags_.empty() && !shuttingDown_ &&
+      (pendingInspectorTeardown_ || !tasks_.empty())) {
+    if (!drainScheduled_) {
+      dispatch = defaultDispatch_ ? defaultDispatch_ : lastDispatch_;
+      if (dispatch) {
+        drainScheduled_ = true;
+        needQueueDrain = true;
+      }
+    }
+    if (pendingInspectorTeardown_ ||
+        std::any_of(tasks_.begin(), tasks_.end(), [](const QueuedTask& q) {
+          return q.preemptInInterrupt;
+        })) {
+      needInterrupt = true;
+    }
+  }
+  lock.unlock();
+
+  if (needQueueDrain && dispatch) {
+    dispatch([weakSelf = std::weak_ptr(shared_from_this())] {
+      if (auto self = weakSelf.lock()) {
+        self->drainTasks();
+      }
+    });
+  }
+  if (needInterrupt) {
+    requestInterruptDrain();
+  }
 }
 
 void V8InspectorHost::quitMessageLoopOnPause() {
   std::lock_guard<std::mutex> lock(queueMutex_);
   if (!pauseQuitFlags_.empty()) {
     *pauseQuitFlags_.back() = true;
+    pauseCv_.notify_all();
+  }
+}
+
+void V8InspectorHost::quitAllPauseLoopsLocked() {
+  for (bool* flag : pauseQuitFlags_) {
+    *flag = true;
+  }
+  if (!pauseQuitFlags_.empty()) {
     pauseCv_.notify_all();
   }
 }
@@ -720,24 +935,39 @@ bool V8InspectorHost::startSamplingProfileLocked(
   if (isolate == nullptr || title.empty()) {
     return false;
   }
-  if (cpuProfiler_ == nullptr) {
+  v8::Local<v8::String> v8Title;
+  if (!v8::String::NewFromUtf8(
+           isolate,
+           title.data(),
+           v8::NewStringType::kNormal,
+           static_cast<int>(title.size()))
+           .ToLocal(&v8Title)) {
+    return false;
+  }
+  const bool createdNow = (cpuProfiler_ == nullptr);
+  if (createdNow) {
     cpuProfiler_ = v8::CpuProfiler::New(isolate);
+    if (cpuProfiler_ == nullptr) {
+      return false;
+    }
     cpuProfilerActive_.store(true, std::memory_order_release);
   }
   if (activeProfiles_.empty()) {
     cpuProfiler_->SetSamplingInterval(
         samplingIntervalUs > 0 ? samplingIntervalUs : 100);
   }
-  v8::Local<v8::String> v8Title = v8::String::NewFromUtf8(
-                                      isolate,
-                                      title.data(),
-                                      v8::NewStringType::kNormal,
-                                      static_cast<int>(title.size()))
-                                      .ToLocalChecked();
-  cpuProfiler_->StartProfiling(
+  const v8::CpuProfilingStatus status = cpuProfiler_->StartProfiling(
       v8Title,
       v8::CpuProfilingMode::kCallerLineNumbers,
       /*record_samples=*/true);
+  if (status != v8::CpuProfilingStatus::kStarted) {
+    if (activeProfiles_.empty() && cpuProfiler_ != nullptr) {
+      cpuProfiler_->Dispose();
+      cpuProfiler_ = nullptr;
+      cpuProfilerActive_.store(false, std::memory_order_release);
+    }
+    return false;
+  }
   activeProfiles_.insert(title);
   return true;
 }
@@ -753,13 +983,16 @@ void V8InspectorHost::stopSamplingProfileLocked(
     }
     return;
   }
-  v8::Local<v8::String> v8Title = v8::String::NewFromUtf8(
-                                      isolate,
-                                      title.data(),
-                                      v8::NewStringType::kNormal,
-                                      static_cast<int>(title.size()))
-                                      .ToLocalChecked();
-  v8::CpuProfile* raw = cpuProfiler_->StopProfiling(v8Title);
+  v8::Local<v8::String> v8Title;
+  v8::CpuProfile* raw = nullptr;
+  if (v8::String::NewFromUtf8(
+          isolate,
+          title.data(),
+          v8::NewStringType::kNormal,
+          static_cast<int>(title.size()))
+          .ToLocal(&v8Title)) {
+    raw = cpuProfiler_->StopProfiling(v8Title);
+  }
   if (consumer) {
     consumer(raw);
   }
@@ -779,14 +1012,16 @@ void V8InspectorHost::disposeCpuProfilerLocked(v8::Isolate* isolate) {
   }
   if (isolate != nullptr) {
     for (const auto& title : activeProfiles_) {
-      v8::Local<v8::String> v8Title = v8::String::NewFromUtf8(
-                                          isolate,
-                                          title.data(),
-                                          v8::NewStringType::kNormal,
-                                          static_cast<int>(title.size()))
-                                          .ToLocalChecked();
-      if (v8::CpuProfile* raw = cpuProfiler_->StopProfiling(v8Title)) {
-        raw->Delete();
+      v8::Local<v8::String> v8Title;
+      if (v8::String::NewFromUtf8(
+              isolate,
+              title.data(),
+              v8::NewStringType::kNormal,
+              static_cast<int>(title.size()))
+              .ToLocal(&v8Title)) {
+        if (v8::CpuProfile* raw = cpuProfiler_->StopProfiling(v8Title)) {
+          raw->Delete();
+        }
       }
     }
   }
@@ -834,7 +1069,7 @@ uint64_t V8InspectorHost::connectDirectSession(
             v8_inspector::V8Inspector::kFullyTrusted,
             v8_inspector::V8Inspector::kNotWaitingForDebugger);
       },
-      /*interruptSafe=*/true);
+      /*preemptInInterrupt=*/true);
 
   if (!queued) {
     std::lock_guard<std::mutex> lock(queueMutex_);
@@ -860,7 +1095,7 @@ void V8InspectorHost::sendDirectMessage(
     session = it->second;
   }
 
-  const bool interruptSafe = isInterruptSafeCdpMessage(utf8Json);
+  const bool preempt = shouldPreemptCdpMessageInInterrupt(utf8Json);
   enqueueTask(
       [self = shared_from_this(), session, json = std::move(utf8Json)](
           v8::Isolate*, v8::Local<v8::Context>, bool inInterrupt) {
@@ -880,7 +1115,7 @@ void V8InspectorHost::sendDirectMessage(
           self->runtime_.drainMicrotasks();
         }
       },
-      interruptSafe);
+      preempt);
 }
 
 void V8InspectorHost::disconnectDirectSession(uint64_t sessionId) {
@@ -913,7 +1148,59 @@ void V8InspectorHost::disconnectDirectSession(uint64_t sessionId) {
           self->releaseInspectorUserLocked(ctx);
         }
       },
-      /*interruptSafe=*/true);
+      /*preemptInInterrupt=*/true);
+}
+
+void V8InspectorHost::detachAllDirectSessions() {
+  std::vector<std::shared_ptr<DirectSession>> sessions;
+  {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    if (shuttingDown_) {
+      return;
+    }
+    for (auto& [_, session] : directSessions_) {
+      sessions.push_back(std::move(session));
+    }
+    directSessions_.clear();
+  }
+
+  std::vector<OnDetachedFn> detachCallbacks;
+  detachCallbacks.reserve(sessions.size());
+  for (auto& session : sessions) {
+    std::lock_guard<std::mutex> lock(session->channelMutex);
+    session->disconnected = true;
+    session->onMessage = nullptr;
+    if (session->onDetached) {
+      detachCallbacks.push_back(std::move(session->onDetached));
+    }
+  }
+
+  // Enqueue session teardown + pause-loop exit on the JS thread so any active
+  // `runMessageLoopOnPause` unwinds cleanly before `quitSynchronous()`.
+  enqueueTask(
+      [self = shared_from_this(), sessions = std::move(sessions)](
+          v8::Isolate*, v8::Local<v8::Context> ctx, bool) {
+        for (const auto& session : sessions) {
+          if (session->v8Session) {
+            session->v8Session->stop();
+            session->v8Session.reset();
+          }
+          session->channel.reset();
+          if (session->inspectorAcquired) {
+            session->inspectorAcquired = false;
+            self->releaseInspectorUserLocked(ctx);
+          }
+        }
+        std::lock_guard<std::mutex> lock(self->queueMutex_);
+        self->quitAllPauseLoopsLocked();
+      },
+      /*preemptInInterrupt=*/true);
+
+  for (auto& cb : detachCallbacks) {
+    if (cb) {
+      cb();
+    }
+  }
 }
 
 bool V8InspectorHost::startCpuProfile(
@@ -930,7 +1217,7 @@ bool V8InspectorHost::startCpuProfile(
         }
         self->startSamplingProfileLocked(isolate, title, samplingIntervalUs);
       },
-      /*interruptSafe=*/true);
+      /*preemptInInterrupt=*/true);
 }
 
 void V8InspectorHost::stopCpuProfile(
@@ -971,7 +1258,7 @@ void V8InspectorHost::stopCpuProfile(
             });
         guard->complete(std::move(json));
       },
-      /*interruptSafe=*/true);
+      /*preemptInInterrupt=*/true);
   if (!queued) {
     guard->complete({});
   }
@@ -991,10 +1278,8 @@ void V8InspectorHost::teardownLocked(
       return;
     }
     shuttingDown_ = true;
-    for (bool* quit : pauseQuitFlags_) {
-      *quit = true;
-    }
-    pauseCv_.notify_all();
+    pendingInspectorTeardown_ = false;
+    quitAllPauseLoopsLocked();
     droppedTasks.swap(tasks_);
     lastDispatch_ = nullptr;
     for (auto& [_, session] : directSessions_) {
@@ -1003,6 +1288,10 @@ void V8InspectorHost::teardownLocked(
     directSessions_.clear();
     observers.swap(beforeInspectorDestroyObservers_);
     onTeardown = std::move(onTeardown_);
+  }
+
+  if (interruptHandle_) {
+    interruptHandle_->clearPending();
   }
 
   std::vector<OnDetachedFn> detachCallbacks;
@@ -1032,14 +1321,8 @@ void V8InspectorHost::teardownLocked(
 
   disposeCpuProfilerLocked(isolate);
 
-  setForegroundTaskHook(runtime_, nullptr);
   inspectorUserCount_ = 0;
-  if (inspector_) {
-    inspector_->contextDestroyed(ctx);
-    inspector_.reset();
-  }
-  client_.reset();
-  inspectorActive_.store(false, std::memory_order_release);
+  destroyInspectorNowLocked(ctx);
 
   // Drop queued tasks outside lock so any DoneGuard destructors fire cleanly.
   droppedTasks.clear();
@@ -1055,6 +1338,7 @@ void V8InspectorHost::teardownLocked(
 }
 
 void V8InspectorHost::teardown() {
+  std::lock_guard<std::mutex> teardownLock(teardownMutex_);
   if (isShuttingDown()) {
     return;
   }

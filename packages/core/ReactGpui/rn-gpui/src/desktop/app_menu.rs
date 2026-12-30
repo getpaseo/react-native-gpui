@@ -338,6 +338,7 @@ fn apply_local_inspector_state_to_nodes(
 /// Updates any `dev:toggleInspector` and `dev:copyInspectorUrl` items in the
 /// active application menu (and rebuilds the default Developer submenu when
 /// present) to match the live local inspector state.
+#[cfg(feature = "local-inspector")]
 pub fn sync_local_inspector_items(cx: &mut App, running_port: Option<u16>, supported: bool) {
     if cx.try_global::<AppMenuGlobal>().is_none() {
         return;
@@ -727,6 +728,7 @@ fn apply(cx: &mut App, mut model: MenuModel, user_set: bool) -> Result<(), Deskt
     state.bindings = bindings;
     state.accelerators = accelerators;
     state.rebuild_scheduled = false;
+    cx.refresh_windows();
     Ok(())
 }
 
@@ -885,6 +887,7 @@ fn schedule_rebuild(cx: &mut App) {
                 rebuild_now(cx);
             }
         });
+        window.refresh();
     });
 }
 

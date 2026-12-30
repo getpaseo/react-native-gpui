@@ -23,6 +23,7 @@ import {
   scaffoldDesktop,
   signCollectedNodeAddons,
   stageBundle,
+  stageReleaseBinary,
   stripReleaseBinary,
 } from './commands.js';
 
@@ -937,4 +938,59 @@ test('package-desktop CLI command exposes --keep-symbols option', async () => {
   const pkgCmd = config.commands.find(cmd => cmd.name === 'package-desktop');
   expect(pkgCmd).toBeDefined();
   expect(pkgCmd.options.some(opt => opt.name === '--keep-symbols')).toBe(true);
+});
+
+test('stageReleaseBinary strips only the staged copy so incremental --keep-symbols keeps Cargo binary unstripped', () => {
+  const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), 'rn-gpui-stage-bin-'));
+  temporaryRoots.push(root);
+  const crateDir = nodePath.join(root, 'desktop');
+  const release = nodePath.join(crateDir, 'target/release');
+  fs.mkdirSync(release, { recursive: true });
+  const cargoBinary = nodePath.join(release, 'my-app');
+  fs.writeFileSync(cargoBinary, 'unstripped-macho-with-symbols');
+
+  const stagingDir = nodePath.join(crateDir, 'build/package/bin');
+  const stagedBinary = nodePath.join(stagingDir, 'my-app');
+  const calls = [];
+  const exec = (command, args) => {
+    calls.push([command, ...args]);
+    // Simulate strip mutating the target binary in place.
+    fs.writeFileSync(args[1], 'stripped-macho');
+  };
+
+  // First run: default packaging strips ONLY the staged copy.
+  const out1 = stageReleaseBinary({
+    crateDir,
+    binaryName: 'my-app',
+    stagingDir,
+    keepSymbols: false,
+    env: {},
+    platform: 'darwin',
+    exec,
+  });
+  expect(out1).toBe(stagingDir);
+  expect(calls).toEqual([['strip', '-x', stagedBinary]]);
+  expect(fs.readFileSync(stagedBinary, 'utf8')).toBe('stripped-macho');
+  // Cargo's target/release binary must remain completely untouched.
+  expect(fs.readFileSync(cargoBinary, 'utf8')).toBe(
+    'unstripped-macho-with-symbols',
+  );
+
+  // Second incremental run with --keep-symbols copies the untouched Cargo
+  // binary and skips stripping.
+  calls.length = 0;
+  const out2 = stageReleaseBinary({
+    crateDir,
+    binaryName: 'my-app',
+    stagingDir,
+    keepSymbols: true,
+    env: {},
+    platform: 'darwin',
+    exec,
+  });
+  expect(out2).toBe(stagingDir);
+  expect(calls).toEqual([]);
+  expect(fs.readFileSync(stagedBinary, 'utf8')).toBe(
+    'unstripped-macho-with-symbols',
+  );
 });

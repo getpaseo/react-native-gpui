@@ -13,20 +13,23 @@ mod imp {
     use std::collections::HashMap;
     use std::fs::{self, OpenOptions};
     use std::io::{self, Cursor, Read, Write};
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tungstenite::protocol::frame::coding::CloseCode;
     use tungstenite::protocol::CloseFrame;
     use tungstenite::{accept, Error as WsError, Message};
 
     const DEFAULT_PORT: u16 = 9229;
+    const MAX_CONCURRENT_CONNECTIONS: usize = 32;
     const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
-    const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+    const HEADER_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+    const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
     const WS_READ_TIMEOUT: Duration = Duration::from_millis(5);
+    const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
     const WS_FAST_REPLY_WAIT: Duration = Duration::from_millis(2);
 
     /// Snapshot of the local inspector's runtime state.
@@ -135,14 +138,48 @@ mod imp {
 
     struct ClientHub {
         clients: Mutex<HashMap<u64, mpsc::Sender<OutboundMsg>>>,
+        active_streams: Mutex<HashMap<u64, TcpStream>>,
         next_client_id: AtomicU64,
+        next_stream_id: AtomicU64,
     }
 
     impl ClientHub {
         fn new() -> Self {
             Self {
                 clients: Mutex::new(HashMap::new()),
+                active_streams: Mutex::new(HashMap::new()),
                 next_client_id: AtomicU64::new(1),
+                next_stream_id: AtomicU64::new(1),
+            }
+        }
+
+        fn register_stream(&self, stream: &TcpStream) -> Option<u64> {
+            let cloned = stream.try_clone().ok()?;
+            let id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+            self.active_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id, cloned);
+            Some(id)
+        }
+
+        fn unregister_stream(&self, stream_id: u64) {
+            self.active_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&stream_id);
+        }
+
+        fn shutdown_all_streams(&self) {
+            let streams: Vec<TcpStream> = {
+                let mut map = self
+                    .active_streams
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                map.drain().map(|(_, s)| s).collect()
+            };
+            for stream in streams {
+                let _ = stream.shutdown(Shutdown::Both);
             }
         }
 
@@ -209,6 +246,7 @@ mod imp {
 
     /// Running loopback HTTP + WebSocket CDP server instance.
     pub(crate) struct LocalInspectorServer {
+        pid: u32,
         port: u16,
         #[cfg_attr(not(test), allow(dead_code))]
         uuid: String,
@@ -231,6 +269,7 @@ mod imp {
             let addr = listener
                 .local_addr()
                 .map_err(|err| format!("local inspector failed to read bound addr: {err}"))?;
+            let pid = std::process::id();
             let port = addr.port();
             let uuid = generate_uuid_v4()?;
             let ws_url = format!("ws://127.0.0.1:{port}/ws/{uuid}");
@@ -239,12 +278,13 @@ mod imp {
             let json_url = format!("http://127.0.0.1:{port}/json/list");
 
             if let Some(ref path) = config.discovery_path {
-                write_discovery_file(path, port, &ws_url, &devtools_url, &json_url)?;
+                write_discovery_file(path, pid, port, &ws_url, &devtools_url, &json_url)?;
             }
 
             let stop_flag = Arc::new(AtomicBool::new(false));
             let hub = Arc::new(ClientHub::new());
             let client_threads = Arc::new(Mutex::new(Vec::new()));
+            let active_connections = Arc::new(AtomicUsize::new(0));
 
             let server_ctx = Arc::new(ServerContext {
                 port,
@@ -256,6 +296,7 @@ mod imp {
                 stop_flag: Arc::clone(&stop_flag),
                 hub: Arc::clone(&hub),
                 backend,
+                active_connections,
                 client_threads: Arc::clone(&client_threads),
             });
 
@@ -265,6 +306,7 @@ mod imp {
                 .map_err(|err| format!("failed to spawn local inspector thread: {err}"))?;
 
             Ok(Self {
+                pid,
                 port,
                 uuid,
                 ws_url,
@@ -311,16 +353,28 @@ mod imp {
             self.hub.detach_client(client_id, "runtime reloaded");
         }
 
-        pub(crate) fn stop(mut self) {
-            self.shutdown_inner();
-        }
-
-        fn shutdown_inner(&mut self) {
+        /// Non-blocking shutdown trigger: closes listener wakeup, notifies all
+        /// WS clients, shuts down all active client sockets so blocked reads or
+        /// writes unblock immediately, and deletes `inspector.json` if owned by
+        /// this server.
+        pub(crate) fn initiate_shutdown(&mut self) {
             if !self.stop_flag.swap(true, Ordering::AcqRel) {
                 self.hub.close_all("inspector stopped");
+                self.hub.shutdown_all_streams();
                 // Wake the blocking `TcpListener::accept()` immediately.
-                let _ = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], self.port)));
+                let _ = TcpStream::connect_timeout(
+                    &SocketAddr::from(([127, 0, 0, 1], self.port)),
+                    Duration::from_millis(100),
+                );
             }
+            if let Some(ref path) = self.discovery_path {
+                remove_discovery_file_if_owned(path, self.pid, self.port);
+            }
+        }
+
+        /// Joins the accept thread and all active client threads after
+        /// `initiate_shutdown()`.
+        pub(crate) fn join_threads(&mut self) {
             if let Some(handle) = self.accept_thread.take() {
                 let _ = handle.join();
             }
@@ -334,15 +388,18 @@ mod imp {
             for handle in handles {
                 let _ = handle.join();
             }
-            if let Some(ref path) = self.discovery_path {
-                let _ = fs::remove_file(path);
-            }
+        }
+
+        pub(crate) fn stop(mut self) {
+            self.initiate_shutdown();
+            self.join_threads();
         }
     }
 
     impl Drop for LocalInspectorServer {
         fn drop(&mut self) {
-            self.shutdown_inner();
+            self.initiate_shutdown();
+            self.join_threads();
         }
     }
 
@@ -356,7 +413,23 @@ mod imp {
         stop_flag: Arc<AtomicBool>,
         hub: Arc<ClientHub>,
         backend: Arc<dyn InspectorBackend>,
+        active_connections: Arc<AtomicUsize>,
         client_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    }
+
+    struct ConnectionGuard {
+        active_connections: Arc<AtomicUsize>,
+        hub: Arc<ClientHub>,
+        stream_id: Option<u64>,
+    }
+
+    impl Drop for ConnectionGuard {
+        fn drop(&mut self) {
+            if let Some(id) = self.stream_id.take() {
+                self.hub.unregister_stream(id);
+            }
+            self.active_connections.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     fn bind_loopback(
@@ -381,24 +454,54 @@ mod imp {
             if ctx.stop_flag.load(Ordering::Acquire) {
                 break;
             }
-            let Ok(stream) = incoming else {
+            let Ok(mut stream) = incoming else {
                 if ctx.stop_flag.load(Ordering::Acquire) {
                     break;
                 }
                 continue;
             };
             let _ = stream.set_nodelay(true);
+
+            // Enforce bounded concurrent connections before spawning a thread.
+            let prev = ctx.active_connections.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_CONCURRENT_CONNECTIONS {
+                ctx.active_connections.fetch_sub(1, Ordering::AcqRel);
+                write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    "Too many concurrent connections\n",
+                );
+                continue;
+            }
+
+            let stream_id = ctx.hub.register_stream(&stream);
             let conn_ctx = Arc::clone(&ctx);
             let handle = thread::Builder::new()
                 .name("rn-gpui-inspector-client".to_string())
-                .spawn(move || handle_connection(stream, conn_ctx));
-            if let Ok(handle) = handle {
-                let mut threads = ctx
-                    .client_threads
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                threads.retain(|h| !h.is_finished());
-                threads.push(handle);
+                .spawn(move || {
+                    let _guard = ConnectionGuard {
+                        active_connections: Arc::clone(&conn_ctx.active_connections),
+                        hub: Arc::clone(&conn_ctx.hub),
+                        stream_id,
+                    };
+                    handle_connection(stream, conn_ctx);
+                });
+            match handle {
+                Ok(handle) => {
+                    let mut threads = ctx
+                        .client_threads
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    threads.retain(|h| !h.is_finished());
+                    threads.push(handle);
+                }
+                Err(_) => {
+                    if let Some(id) = stream_id {
+                        ctx.hub.unregister_stream(id);
+                    }
+                    ctx.active_connections.fetch_sub(1, Ordering::AcqRel);
+                }
             }
         }
     }
@@ -417,10 +520,25 @@ mod imp {
                 .find(|(k, _)| k.eq_ignore_ascii_case(name))
                 .map(|(_, v)| v.as_str())
         }
+
+        /// Returns `Ok(None)` if absent, `Ok(Some(v))` if present once, or
+        /// `Err(())` if duplicated (RFC 9110 §7.2 / header-smuggling defense).
+        fn single_header(&self, name: &str) -> Result<Option<&str>, ()> {
+            let mut found: Option<&str> = None;
+            for (k, v) in &self.headers {
+                if k.eq_ignore_ascii_case(name) {
+                    if found.is_some() {
+                        return Err(());
+                    }
+                    found = Some(v.as_str());
+                }
+            }
+            Ok(found)
+        }
     }
 
     fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<ParsedRequest>> {
-        let _ = stream.set_read_timeout(Some(HEADER_READ_TIMEOUT));
+        let deadline = Instant::now() + HEADER_TOTAL_TIMEOUT;
         let mut raw = Vec::with_capacity(1024);
         let mut buf = [0u8; 1024];
         let header_end = loop {
@@ -433,6 +551,14 @@ mod imp {
                     "HTTP headers exceed maximum size",
                 ));
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HTTP header read deadline exceeded",
+                ));
+            }
+            let _ = stream.set_read_timeout(Some(remaining));
             let n = stream.read(&mut buf)?;
             if n == 0 {
                 return Ok(None);
@@ -499,19 +625,19 @@ mod imp {
 
     /// Single security gate for CSWSH defense on WebSocket upgrades:
     /// - Absent `Origin` is allowed (CLI agents, Node, curl, Playwright).
-    /// - `devtools://`, `chrome://`, and `chrome-extension://` are allowed.
-    /// - `http:`, `https:`, `null`, `file:`, and any other origin are rejected.
+    /// - `devtools://` and `chrome://` are allowed.
+    /// - `http:`, `https:`, `chrome-extension:`, `null`, `file:`, and any other
+    ///   origin are rejected.
     fn is_allowed_ws_origin(origin: Option<&str>) -> bool {
         let Some(origin) = origin else {
             return true;
         };
         let lower = origin.trim().to_ascii_lowercase();
-        lower.starts_with("devtools://")
-            || lower.starts_with("chrome://")
-            || lower.starts_with("chrome-extension://")
+        lower.starts_with("devtools://") || lower.starts_with("chrome://")
     }
 
     fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+        let _ = stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
         let response = format!(
             "HTTP/1.1 {status}\r\n\
              Content-Type: {content_type}\r\n\
@@ -559,18 +685,33 @@ mod imp {
             Ok(Some(req)) => req,
             Ok(None) => return,
             Err(_) => {
-                write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "text/plain; charset=utf-8",
-                    "Bad Request\n",
-                );
+                if !ctx.stop_flag.load(Ordering::Acquire) {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain; charset=utf-8",
+                        "Bad Request\n",
+                    );
+                }
                 return;
             }
         };
 
-        // Single-boundary DNS rebinding gate applied to EVERY HTTP & WS request.
-        if !is_allowed_host(req.header("Host"), ctx.port) {
+        // Single-boundary DNS rebinding & duplicate-Host gate applied to EVERY
+        // HTTP & WS request.
+        let host = match req.single_header("Host") {
+            Ok(host) => host,
+            Err(()) => {
+                write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    "Duplicate Host header\n",
+                );
+                return;
+            }
+        };
+        if !is_allowed_host(host, ctx.port) {
             write_http_response(
                 &mut stream,
                 "403 Forbidden",
@@ -636,7 +777,19 @@ mod imp {
                 );
             }
             path if path == format!("/ws/{}", ctx.uuid) => {
-                if !is_allowed_ws_origin(req.header("Origin")) {
+                let origin = match req.single_header("Origin") {
+                    Ok(origin) => origin,
+                    Err(()) => {
+                        write_http_response(
+                            &mut stream,
+                            "403 Forbidden",
+                            "text/plain; charset=utf-8",
+                            "Duplicate Origin header\n",
+                        );
+                        return;
+                    }
+                };
+                if !is_allowed_ws_origin(origin) {
                     write_http_response(
                         &mut stream,
                         "403 Forbidden",
@@ -671,6 +824,7 @@ mod imp {
     }
 
     fn serve_ws_client(stream: TcpStream, raw_request: Vec<u8>, ctx: Arc<ServerContext>) {
+        let _ = stream.set_write_timeout(Some(WS_WRITE_TIMEOUT));
         let prefixed = PrefixedStream {
             prefix: Cursor::new(raw_request),
             stream,
@@ -683,6 +837,10 @@ mod imp {
             }
         };
         let _ = ws.get_ref().stream.set_read_timeout(Some(WS_READ_TIMEOUT));
+        let _ = ws
+            .get_ref()
+            .stream
+            .set_write_timeout(Some(WS_WRITE_TIMEOUT));
 
         // Register the outbound channel BEFORE connecting to C++ so early
         // messages or concurrent reload detachments can never be missed.
@@ -739,8 +897,10 @@ mod imp {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break 'session,
                     }
                 }
-                Ok(Message::Ping(payload)) => {
-                    if ws.send(Message::Pong(payload)).is_err() {
+                Ok(Message::Ping(_)) => {
+                    // `tungstenite::WebSocket::read()` already auto-queues the
+                    // matching Pong frame; flush without sending a duplicate.
+                    if ws.flush().is_err() {
                         break 'session;
                     }
                 }
@@ -781,17 +941,20 @@ mod imp {
 
     fn write_discovery_file(
         path: &Path,
+        pid: u32,
         port: u16,
         ws_url: &str,
         devtools_url: &str,
         json_url: &str,
     ) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
-        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("discovery path has no parent: {}", path.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+
         let payload = json!({
-            "pid": std::process::id(),
+            "pid": pid,
             "port": port,
             "wsUrl": ws_url,
             "devtoolsUrl": devtools_url,
@@ -803,26 +966,67 @@ mod imp {
             serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
         );
 
+        let nonce = generate_uuid_v4()?;
+        let tmp_path = parent.join(format!(".inspector.json.{pid}.{nonce}.tmp"));
+
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts
-            .open(path)
-            .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+
+        let write_result = (|| -> Result<(), String> {
+            let mut file = opts
+                .open(&tmp_path)
+                .map_err(|err| format!("failed to create {}: {err}", tmp_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+                    .map_err(|err| format!("failed to chmod {}: {err}", tmp_path.display()))?;
+            }
+            file.write_all(content.as_bytes())
+                .map_err(|err| format!("failed to write {}: {err}", tmp_path.display()))?;
+            file.flush()
+                .map_err(|err| format!("failed to flush {}: {err}", tmp_path.display()))?;
+            let _ = file.sync_data();
+            drop(file);
+
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => Ok(()),
+                #[cfg(windows)]
+                Err(_) => {
+                    let _ = fs::remove_file(path);
+                    fs::rename(&tmp_path, path)
+                        .map_err(|err| format!("failed to rename {}: {err}", path.display()))
+                }
+                #[cfg(not(windows))]
+                Err(err) => Err(format!("failed to rename {}: {err}", path.display())),
+            }
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
         }
-        file.write_all(content.as_bytes())
-            .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
-        file.flush()
-            .map_err(|err| format!("failed to flush {}: {err}", path.display()))?;
-        Ok(())
+        write_result
+    }
+
+    fn remove_discovery_file_if_owned(path: &Path, expected_pid: u32, expected_port: u16) {
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        let pid_matches =
+            parsed.get("pid").and_then(Value::as_u64) == Some(u64::from(expected_pid));
+        let port_matches =
+            parsed.get("port").and_then(Value::as_u64) == Some(u64::from(expected_port));
+        if pid_matches && port_matches {
+            let _ = fs::remove_file(path);
+        }
     }
 
     fn generate_uuid_v4() -> Result<String, String> {
@@ -998,7 +1202,19 @@ mod imp {
     }
 
     pub fn stop(cx: &mut App) -> LocalInspectorStatus {
-        shutdown();
+        let server = SERVER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut server) = server {
+            // Immediately close sockets and remove `inspector.json`, then join
+            // worker threads off the GPUI main thread so interactive stop never
+            // blocks UI responsiveness.
+            server.initiate_shutdown();
+            let _ = thread::Builder::new()
+                .name("rn-gpui-inspector-stop".to_string())
+                .spawn(move || server.join_threads());
+        }
         let current = status();
         app_menu::sync_local_inspector_items(cx, current.port, current.supported);
         current
@@ -1163,7 +1379,7 @@ mod imp {
         }
 
         #[test]
-        fn rejects_dns_rebinding_hosts_and_omits_cors_headers() {
+        fn rejects_dns_rebinding_duplicate_hosts_and_omits_cors_headers() {
             let backend = FakeBackend::new();
             let (server, discovery) = start_test_server("dns-rebind", backend);
             let port = server.port();
@@ -1185,6 +1401,15 @@ mod imp {
                 missing_host.starts_with("HTTP/1.1 403 "),
                 "got: {missing_host}"
             );
+
+            // Duplicate Host headers -> 400
+            let dup_host = raw_http(
+                port,
+                &format!(
+                    "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example:{port}\r\n\r\n"
+                ),
+            );
+            assert!(dup_host.starts_with("HTTP/1.1 400 "), "got: {dup_host}");
 
             // Valid Host: 127.0.0.1:<port> and localhost:<port> -> 200 without CORS wildcard
             for host in [format!("127.0.0.1:{port}"), format!("localhost:{port}")] {
@@ -1247,17 +1472,18 @@ mod imp {
         }
 
         #[test]
-        fn enforces_cswsh_origin_policy_on_websocket_upgrade() {
+        fn enforces_cswsh_origin_policy_and_rejects_duplicate_origin_on_ws_upgrade() {
             let backend = FakeBackend::new();
             let (server, discovery) = start_test_server("cswsh", backend);
             let port = server.port();
             let ws_path = format!("/ws/{}", server.uuid());
 
-            // Disallowed origins: http:, https:, null, file: -> 403
+            // Disallowed origins: http:, https:, chrome-extension:, null, file: -> 403
             for bad_origin in [
                 "http://evil.com",
                 "https://evil.com",
                 "HTTP://localhost:3000",
+                "chrome-extension://abcdefghijklmnop",
                 "null",
                 "file:///etc/passwd",
             ] {
@@ -1279,13 +1505,27 @@ mod imp {
                 );
             }
 
-            // Allowed origins: absent, devtools://, chrome://, chrome-extension://
-            for good_origin in [
-                None,
-                Some("devtools://devtools"),
-                Some("chrome://inspect"),
-                Some("chrome-extension://abcdefghijklmnop"),
-            ] {
+            // Duplicate Origin headers -> 403
+            let dup_origin = raw_http(
+                port,
+                &format!(
+                    "GET {ws_path} HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\n\
+                     Origin: devtools://devtools\r\n\
+                     Origin: https://evil.com\r\n\
+                     Upgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     Sec-WebSocket-Version: 13\r\n\r\n"
+                ),
+            );
+            assert!(
+                dup_origin.starts_with("HTTP/1.1 403 "),
+                "duplicate origin must be rejected, got: {dup_origin}"
+            );
+
+            // Allowed origins: absent, devtools://, chrome://
+            for good_origin in [None, Some("devtools://devtools"), Some("chrome://inspect")] {
                 let mut req = server.ws_url().into_client_request().unwrap();
                 if let Some(origin) = good_origin {
                     req.headers_mut()
@@ -1381,6 +1621,59 @@ mod imp {
         }
 
         #[test]
+        fn stop_unblocks_slowloris_client_promptly_and_preserves_newer_discovery_file() {
+            let discovery = temp_discovery_path("slowloris-ownership");
+            let cfg1 = LocalInspectorConfig {
+                explicit_port: Some(0),
+                preferred_port: 0,
+                app_id: "sh.paseo.gpui.slow".to_string(),
+                app_name: "Slow1".to_string(),
+                discovery_path: Some(discovery.clone()),
+            };
+            let server1 = LocalInspectorServer::start(cfg1, FakeBackend::new()).unwrap();
+
+            // Open a stalled slowloris TCP client sending an incomplete header.
+            let mut stalled =
+                TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], server1.port()))).unwrap();
+            stalled.write_all(b"GET /json/list HTTP/1.1\r\n").unwrap();
+            stalled.flush().unwrap();
+
+            // Start a second server sharing the same discovery path (overwriting
+            // inspector.json with server2's port).
+            let cfg2 = LocalInspectorConfig {
+                explicit_port: Some(0),
+                preferred_port: 0,
+                app_id: "sh.paseo.gpui.slow".to_string(),
+                app_name: "Slow2".to_string(),
+                discovery_path: Some(discovery.clone()),
+            };
+            let server2 = LocalInspectorServer::start(cfg2, FakeBackend::new()).unwrap();
+            let server2_port = server2.port();
+
+            // Stopping server1 must return quickly (<1s, NOT waiting 5s header
+            // timeout) AND must NOT delete server2's inspector.json!
+            let start = Instant::now();
+            server1.stop();
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "server.stop() blocked on slowloris client for {:?}",
+                start.elapsed()
+            );
+            drop(stalled);
+            assert!(
+                discovery.exists(),
+                "stopping server1 must not remove server2's active inspector.json"
+            );
+            let disc: Value =
+                serde_json::from_str(&fs::read_to_string(&discovery).unwrap()).unwrap();
+            assert_eq!(disc["port"], server2_port);
+
+            server2.stop();
+            assert!(!discovery.exists());
+            let _ = fs::remove_dir_all(discovery.parent().unwrap());
+        }
+
+        #[test]
         fn falls_back_to_ephemeral_port_when_preferred_port_is_occupied() {
             let occupied = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
             let occupied_port = occupied.local_addr().unwrap().port();
@@ -1403,6 +1696,17 @@ mod imp {
 
         #[gpui::test]
         fn menu_actions_toggle_inspector_update_items_and_copy_url(cx: &mut gpui::TestAppContext) {
+            struct EmptyRoot;
+            impl gpui::Render for EmptyRoot {
+                fn render(
+                    &mut self,
+                    _window: &mut gpui::Window,
+                    _cx: &mut gpui::Context<Self>,
+                ) -> impl gpui::IntoElement {
+                    gpui::div()
+                }
+            }
+
             let temp_root = std::env::temp_dir().join(format!(
                 "rn-gpui-inspector-menu-test-{}",
                 SystemTime::now()
@@ -1413,6 +1717,10 @@ mod imp {
             // Keep test discovery files isolated and use an ephemeral port.
             std::env::set_var("RN_GPUI_APP_DATA_DIR", &temp_root);
             std::env::set_var("RN_GPUI_INSPECTOR_PORT", "0");
+
+            // Open a real window so `schedule_rebuild` exercises the windowed
+            // `window.refresh()` + `on_next_frame` rebuild path (P2-6).
+            let _window = cx.add_window(|_window, _cx| EmptyRoot);
 
             cx.update(|cx| {
                 crate::desktop::dev_menu::install(cx, true);
@@ -1437,8 +1745,11 @@ mod imp {
 
                 assert!(running_port().is_none());
                 crate::desktop::dev_menu::perform(cx, crate::desktop::dev_menu::TOGGLE_INSPECTOR);
-                let port = running_port().expect("inspector should start");
+            });
+            cx.run_until_parked();
 
+            let port = running_port().expect("inspector should start");
+            cx.update(|cx| {
                 let model = app_menu::current_model(cx);
                 let toggle_item = model
                     .find(crate::desktop::dev_menu::TOGGLE_INSPECTOR)
@@ -1455,11 +1766,44 @@ mod imp {
                     .expect("copy item");
                 assert!(copy_item.enabled);
 
-                // Copy URL writes devtools:// URL to clipboard.
-                crate::desktop::dev_menu::perform(
-                    cx,
-                    crate::desktop::dev_menu::COPY_INSPECTOR_URL,
+                // GPUI menu bar entries (used on Linux) also reflect the live
+                // state without needing any JS repaint.
+                let entries = crate::desktop::gpui_menu::menu_bar_entries(cx);
+                let help_items = entries
+                    .iter()
+                    .find(|(label, _)| label == "Help")
+                    .map(|(_, items)| items)
+                    .expect("Help menu bar entry");
+                let dev_items = help_items
+                    .iter()
+                    .find_map(|node| match node {
+                        crate::desktop::menu_model::MenuNode::Submenu(sub)
+                            if sub.label == "Developer" =>
+                        {
+                            Some(&sub.items)
+                        }
+                        _ => None,
+                    })
+                    .expect("Developer submenu");
+                let gpui_toggle = dev_items
+                    .iter()
+                    .find_map(|node| match node {
+                        crate::desktop::menu_model::MenuNode::Item(item)
+                            if item.id == crate::desktop::dev_menu::TOGGLE_INSPECTOR =>
+                        {
+                            Some(item)
+                        }
+                        _ => None,
+                    })
+                    .expect("gpui toggle item");
+                assert_eq!(
+                    gpui_toggle.label,
+                    format!("Stop JS Inspector (127.0.0.1:{port})")
                 );
+                assert!(gpui_toggle.checked);
+
+                // Copy URL writes devtools:// URL to clipboard.
+                crate::desktop::dev_menu::perform(cx, crate::desktop::dev_menu::COPY_INSPECTOR_URL);
                 let clip = cx
                     .read_from_clipboard()
                     .and_then(|item| item.text())
@@ -1473,6 +1817,10 @@ mod imp {
 
                 // Toggle off restores label, unchecks, and disables copy item.
                 crate::desktop::dev_menu::perform(cx, crate::desktop::dev_menu::TOGGLE_INSPECTOR);
+            });
+            cx.run_until_parked();
+
+            cx.update(|cx| {
                 assert!(running_port().is_none());
                 let model = app_menu::current_model(cx);
                 let toggle_item = model

@@ -463,6 +463,143 @@ int main() {
     host->disconnectDirectSession(freshSid);
     jsThread.runSync([] {});
     EXPECT(!host->isInspectorActive());
+
+    // 6. P1-1: Top-level JSON method extraction ignores nested/embedded
+    //    `"method":"Debugger.pause"` inside params strings, and pipelined
+    //    non-preempting CDP commands execute in strict FIFO order.
+    {
+      const std::string_view embedded =
+          R"({"id":1,"params":{"expression":"const x = {\"method\":\"Debugger.pause\"}; x"},"method":"Runtime.evaluate"})";
+      EXPECT(
+          rngpui::v8engine::extractTopLevelCdpMethod(embedded) ==
+          "Runtime.evaluate");
+      EXPECT(!rngpui::v8engine::shouldPreemptCdpMessageInInterrupt(embedded));
+      EXPECT(rngpui::v8engine::shouldPreemptCdpMessageInInterrupt(
+          R"({"id":2,"method":"Debugger.pause"})"));
+      EXPECT(!rngpui::v8engine::shouldPreemptCdpMessageInInterrupt(
+          R"({"id":3,"method":"Runtime.disable"})"));
+
+      DirectRecorder fifoRec;
+      uint64_t fifoSid = host->connectDirectSession(
+          [&fifoRec](std::string_view msg) { fifoRec.push(msg); }, []() {});
+      host->sendDirectMessage(
+          fifoSid, R"({"id":50,"method":"Runtime.enable"})");
+      EXPECT(!fifoRec.waitForSubstring(R"("id":50)").empty());
+      // Pipeline Runtime.evaluate followed immediately by Runtime.disable.
+      host->sendDirectMessage(
+          fifoSid,
+          R"({"id":51,"method":"Runtime.evaluate","params":{"expression":"console.log('fifo-order-check'); 99"}})");
+      host->sendDirectMessage(
+          fifoSid, R"({"id":52,"method":"Runtime.disable"})");
+      std::string r51 = fifoRec.waitForSubstring(R"("id":51)");
+      EXPECT(r51.find(R"("value":99)") != std::string::npos);
+      EXPECT(!fifoRec.waitForSubstring(R"("id":52)").empty());
+      // Console notification from id:51 arrived before Runtime.disable (id:52).
+      EXPECT(!fifoRec.waitForSubstring("fifo-order-check").empty());
+      host->disconnectDirectSession(fifoSid);
+      jsThread.runSync([] {});
+      EXPECT(!host->isInspectorActive());
+    }
+
+    // 7. P0-1 regression: disconnect last session while paused inside an
+    //    infinite loop WITHOUT sending Debugger.resume (must not UAF
+    //    V8Inspector/ClientImpl while handleProgramBreak is on the stack).
+    {
+      std::atomic<bool> p01Entered{false};
+      std::atomic<bool> p01Stop{false};
+      jsThread.runSync([&] {
+        runtime->global().setProperty(
+            *runtime,
+            "__p01Tick",
+            jsi::Function::createFromHostFunction(
+                *runtime,
+                jsi::PropNameID::forAscii(*runtime, "__p01Tick"),
+                0,
+                [&p01Entered, &p01Stop](
+                    jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t)
+                    -> jsi::Value {
+                  p01Entered.store(true, std::memory_order_release);
+                  return jsi::Value(!p01Stop.load(std::memory_order_acquire));
+                }));
+      });
+      std::promise<void> p01Done;
+      auto p01DoneFuture = p01Done.get_future();
+      jsThread.post([&] {
+        runtime->evaluateJavaScript(
+            std::make_shared<jsi::StringBuffer>(R"(
+              (function p01Loop() {
+                while (__p01Tick()) {}
+              })();
+            )"),
+            "p01_disconnect_paused.js");
+        p01Done.set_value();
+      });
+      while (!p01Entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      DirectRecorder p01Rec;
+      uint64_t p01Sid = host->connectDirectSession(
+          [&p01Rec](std::string_view msg) { p01Rec.push(msg); }, []() {});
+      host->sendDirectMessage(
+          p01Sid, R"({"id":60,"method":"Debugger.enable"})");
+      EXPECT(!p01Rec.waitForSubstring(R"("id":60)").empty());
+      host->sendDirectMessage(p01Sid, R"({"id":61,"method":"Debugger.pause"})");
+      EXPECT(!p01Rec.waitForSubstring(R"("Debugger.paused")").empty());
+
+      // Disconnect directly while paused without calling Debugger.resume!
+      host->disconnectDirectSession(p01Sid);
+      // Let the loop exit so MessageQueueThread drains deferred teardown too.
+      p01Stop.store(true, std::memory_order_release);
+      EXPECT(
+          p01DoneFuture.wait_for(std::chrono::seconds(5)) ==
+          std::future_status::ready);
+      jsThread.runSync([] {});
+      EXPECT(!host->isInspectorActive());
+    }
+
+    // 8. P0-2 regression: detachAllDirectSessions() while paused on a
+    //    breakpoint (simulating Reload's beforeInstanceDestroy before
+    //    MessageQueueThread::quitSynchronous) unblocks the JS thread cleanly
+    //    with zero deadlock.
+    {
+      DirectRecorder p02Rec;
+      std::promise<void> p02Detached;
+      auto p02DetachedFuture = p02Detached.get_future();
+      uint64_t p02Sid = host->connectDirectSession(
+          [&p02Rec](std::string_view msg) { p02Rec.push(msg); },
+          [&p02Detached]() { p02Detached.set_value(); });
+      host->sendDirectMessage(
+          p02Sid, R"({"id":70,"method":"Debugger.enable"})");
+      EXPECT(!p02Rec.waitForSubstring(R"("id":70)").empty());
+
+      std::promise<double> bpResult;
+      auto bpFuture = bpResult.get_future();
+      jsThread.post([&] {
+        auto val = runtime->evaluateJavaScript(
+            std::make_shared<jsi::StringBuffer>(R"(
+              (function reloadWhilePausedFn() {
+                debugger;
+                return 77;
+              })();
+            )"),
+            "p02_reload_paused.js");
+        bpResult.set_value(val.getNumber());
+      });
+      EXPECT(!p02Rec.waitForSubstring(R"("Debugger.paused")").empty());
+
+      // Simulate GpuiHost's beforeInstanceDestroy calling detachAll().
+      host->detachAllDirectSessions();
+      EXPECT(
+          p02DetachedFuture.wait_for(std::chrono::seconds(5)) ==
+          std::future_status::ready);
+      EXPECT(
+          bpFuture.wait_for(std::chrono::seconds(5)) ==
+          std::future_status::ready);
+      EXPECT(bpFuture.get() == 77.0);
+      jsThread.runSync([] {});
+      EXPECT(!host->isInspectorActive());
+    }
+
     jsThread.stop();
     host.reset();
     runtime.reset();

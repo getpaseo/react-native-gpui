@@ -20,11 +20,22 @@
 
 namespace rngpui::v8engine {
 
+class V8InterruptHandle;
+
 v8_inspector::StringView toInspectorStringView(
     std::string_view utf8,
     std::u16string& utf16Storage);
 
 std::string inspectorStringViewToUtf8(const v8_inspector::StringView& view);
+
+// Extracts the top-level `"method"` string value from a CDP JSON command
+// object, ignoring nested objects/arrays and string contents. Returns empty
+// view when malformed or absent.
+std::string_view extractTopLevelCdpMethod(std::string_view json);
+
+// True only for break-in / non-reentrant CDP commands that may preempt inside
+// `v8::Isolate::RequestInterrupt` while JS is executing a tight loop.
+bool shouldPreemptCdpMessageInInterrupt(std::string_view json);
 
 // Serializes a `v8::CpuProfile` into standard Chrome DevTools `.cpuprofile`
 // JSON (`nodes`, `startTime`, `endTime`, `samples`, `timeDeltas`).
@@ -38,7 +49,8 @@ std::string serializeCpuProfileToJson(const v8::CpuProfile* profile);
 // nor `CpuProfiler` is created until a direct CDP session connects, a
 // `V8RuntimeTargetDelegate` session attaches, or a CPU profile starts. All
 // inspector/profiler state is torn down as soon as the last consumer detaches
-// or stops.
+// or stops (deferred until after `runMessageLoopOnPause` unwinds if detached
+// while paused).
 class V8InspectorHost final
     : public std::enable_shared_from_this<V8InspectorHost> {
  public:
@@ -66,12 +78,12 @@ class V8InspectorHost final
     return runtime_;
   }
 
-  // Schedules `task` on the JS thread. When `interruptSafe` is true, also
-  // requests a V8 interrupt so the task runs even if JS is stuck in a tight
-  // loop (without re-entering JS execution).
+  // Schedules `task` on the JS thread. When `preemptInInterrupt` is true, also
+  // requests a coalesced V8 interrupt so break-in / lifecycle tasks run even if
+  // JS is stuck in a tight loop (without re-entering JS execution).
   bool enqueueTask(
       TaskFn task,
-      bool interruptSafe = false,
+      bool preemptInInterrupt = false,
       DispatchFn fallbackDispatch = nullptr);
 
   // Must be called on the JS thread inside a V8 scope.
@@ -105,6 +117,10 @@ class V8InspectorHost final
   void sendDirectMessage(uint64_t sessionId, std::string utf8Json);
   void disconnectDirectSession(uint64_t sessionId);
 
+  // Detaches all active direct sessions and exits any active pause loop so
+  // `MessageQueueThread::quitSynchronous()` can complete cleanly on reload.
+  void detachAllDirectSessions();
+
   // --- Standalone .cpuprofile API (GpuiJsEngine::CpuProfiler) ---
 
   bool startCpuProfile(std::string title, int samplingIntervalUs);
@@ -137,7 +153,7 @@ class V8InspectorHost final
  private:
   struct QueuedTask {
     TaskFn fn;
-    bool interruptSafe{false};
+    bool preemptInInterrupt{false};
   };
 
   struct DirectSession;
@@ -155,13 +171,19 @@ class V8InspectorHost final
   void drainTasksFromInterrupt(
       v8::Isolate* isolate,
       v8::Local<v8::Context> ctx);
+  void destroyInspectorNowLocked(v8::Local<v8::Context> ctx);
+  void maybeCompleteDeferredInspectorTeardownLocked(v8::Local<v8::Context> ctx);
+  void quitAllPauseLoopsLocked();
+  void requestInterruptDrain();
   void disposeCpuProfilerLocked(v8::Isolate* isolate);
 
   facebook::jsi::Runtime& runtime_;
+  std::shared_ptr<V8InterruptHandle> interruptHandle_;
   DispatchFn defaultDispatch_;
   std::function<void()> onTeardown_;
 
   mutable std::mutex queueMutex_;
+  std::mutex teardownMutex_;
   std::condition_variable pauseCv_;
   std::deque<QueuedTask> tasks_;
   std::vector<bool*> pauseQuitFlags_;
@@ -169,6 +191,7 @@ class V8InspectorHost final
   bool drainScheduled_{false};
   bool foregroundDrainScheduled_{false};
   bool shuttingDown_{false};
+  bool pendingInspectorTeardown_{false};
 
   std::atomic<uint64_t> nextDirectSessionId_{1};
   std::unordered_map<uint64_t, std::shared_ptr<DirectSession>> directSessions_;

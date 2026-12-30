@@ -640,6 +640,7 @@ export function toPackagerConfig(config, build) {
   const {
     crateDir,
     binaryName,
+    binariesDir,
     bundleDir,
     assetsDir,
     extraResources = [],
@@ -706,7 +707,7 @@ export function toPackagerConfig(config, build) {
     // `binariesDir` is where the executables are; `outDir` is where the
     // packages go. Without the first, cargo-packager looks for the binary
     // inside the output directory.
-    binariesDir: targetProfileDir(crateDir, 'release'),
+    binariesDir: binariesDir ?? targetProfileDir(crateDir, 'release'),
     binaries: [{ path: binaryName, main: true }],
     outDir: outDir ?? path.join(crateDir, 'build', 'dist'),
     resources,

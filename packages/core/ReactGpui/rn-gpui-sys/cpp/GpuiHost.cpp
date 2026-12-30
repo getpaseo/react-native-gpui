@@ -624,6 +624,16 @@ GpuiHost::GpuiHost(
         });
   };
   config.beforeInstanceDestroy = [this] {
+    // Detach any active direct CDP sessions and exit debugger pause loops
+    // before ReactHost calls messageQueueThread->quitSynchronous(), so reload
+    // while paused at a breakpoint never deadlocks.
+    try {
+      const auto& engine = rngpui::activeJsEngine();
+      if (engine.cdpInspector.has_value() && engine.cdpInspector->detachAll) {
+        engine.cdpInspector->detachAll();
+      }
+    } catch (...) {
+    }
     // Wait for a frame already executing on GPUI, then prevent callbacks into
     // the old graph while ReactHost tears down its runtime and UIManager.
     std::lock_guard<std::recursive_mutex> lock(animatedFrameMutex_);

@@ -136,6 +136,9 @@ struct GpuiJsEngine {
     // Closes a session; tears down underlying inspector state when the last
     // session closes.
     std::function<void(SessionId sessionId)> disconnect;
+    // Optional. Detaches all active sessions and exits any debugger pause loop
+    // before ReactHost tears down the JS thread (e.g. on Reload while paused).
+    std::function<void()> detachAll;
   };
   std::optional<CdpInspector> cdpInspector;
 

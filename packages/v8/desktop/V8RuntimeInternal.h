@@ -67,12 +67,30 @@ void setForegroundTaskHook(
 // Returns true when the calling thread currently holds the V8 isolate lock.
 bool isV8LockedByCurrentThread(facebook::jsi::Runtime& runtime);
 
-// Requests V8 to invoke `callback` on the JS thread at the next interrupt
-// check, without acquiring `v8::Locker`. Safe to call from any thread while JS
-// is running; no-op once runtime teardown begins.
-void requestV8Interrupt(
-    facebook::jsi::Runtime& runtime,
-    std::function<void(v8::Isolate*, v8::Local<v8::Context>)> callback);
+// Lifetime-safe handle for requesting a coalesced V8 interrupt from any thread
+// without touching `V8Runtime` after `~V8Runtime()` begins teardown.
+class V8InterruptHandle {
+ public:
+  using Callback = std::function<void(v8::Isolate*, v8::Local<v8::Context>)>;
+  struct State;
+
+  explicit V8InterruptHandle(std::shared_ptr<State> state);
+  ~V8InterruptHandle();
+
+  // Coalesces and requests V8 to invoke `callback` at the next interrupt check
+  // without acquiring `v8::Locker`. Safe no-op once runtime teardown starts.
+  void request(Callback callback) const;
+
+  // Clears any pending coalesced callback once normal queue draining finishes.
+  void clearPending() const;
+
+ private:
+  std::shared_ptr<State> state_;
+};
+
+// Returns the lifetime-safe interrupt handle for `runtime`.
+std::shared_ptr<V8InterruptHandle> getV8InterruptHandle(
+    facebook::jsi::Runtime& runtime);
 
 // Hints V8 to compact and reclaim slack heap pages. Must be called safely on
 // the JS thread (acquires the V8 isolate lock internally).

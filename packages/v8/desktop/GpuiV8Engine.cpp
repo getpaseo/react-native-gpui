@@ -141,16 +141,20 @@ extern "C" void rn_gpui_register_js_engine_v8() {
         }
         const uint64_t outerId =
             hostRegistry->nextSessionId.fetch_add(1, std::memory_order_relaxed);
-        auto wrappedOnDetached =
-            [hostRegistry, outerId, cb = std::move(onDetached)]() mutable {
-              {
-                std::lock_guard<std::mutex> lock(hostRegistry->mutex);
-                hostRegistry->directSessions.erase(outerId);
-              }
-              if (cb) {
-                cb();
-              }
-            };
+        auto detached = std::make_shared<bool>(false);
+        auto wrappedOnDetached = [hostRegistry,
+                                  outerId,
+                                  detached,
+                                  cb = std::move(onDetached)]() mutable {
+          {
+            std::lock_guard<std::mutex> lock(hostRegistry->mutex);
+            *detached = true;
+            hostRegistry->directSessions.erase(outerId);
+          }
+          if (cb) {
+            cb();
+          }
+        };
         const uint64_t innerId = host->connectDirectSession(
             std::move(onMessage), std::move(wrappedOnDetached));
         if (innerId == 0) {
@@ -158,6 +162,9 @@ extern "C" void rn_gpui_register_js_engine_v8() {
         }
         {
           std::lock_guard<std::mutex> lock(hostRegistry->mutex);
+          if (*detached) {
+            return 0;
+          }
           hostRegistry->directSessions[outerId] = {host, innerId};
         }
         return outerId;
@@ -198,6 +205,17 @@ extern "C" void rn_gpui_register_js_engine_v8() {
             }
             if (host) {
               host->disconnectDirectSession(innerId);
+            }
+          },
+      .detachAll =
+          [hostRegistry]() {
+            std::shared_ptr<rngpui::v8engine::V8InspectorHost> host;
+            {
+              std::lock_guard<std::mutex> lock(hostRegistry->mutex);
+              host = hostRegistry->activeHost.lock();
+            }
+            if (host) {
+              host->detachAllDirectSessions();
             }
           },
   };
