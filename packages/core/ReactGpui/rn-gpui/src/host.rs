@@ -91,6 +91,7 @@ impl Host {
         }
         #[cfg(not(test))]
         {
+            crate::desktop::perf_trace::shutdown();
             crate::desktop::local_inspector::shutdown();
             {
                 let mut live = LIVE_HOST
@@ -332,6 +333,7 @@ impl Host {
     }
 
     pub fn request_reload(&self) {
+        crate::desktop::perf_trace::note_reload();
         #[cfg(test)]
         let _ = self;
         #[cfg(not(test))]

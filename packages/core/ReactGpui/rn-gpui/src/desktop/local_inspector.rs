@@ -4,8 +4,21 @@
 //! or `V8Inspector` instances exist until the user starts the inspector via
 //! `dev:toggleInspector` or launches with `RN_GPUI_INSPECTOR=1`.
 
+/// Snapshot of the local inspector's runtime state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalInspectorStatus {
+    pub running: bool,
+    pub supported: bool,
+    pub port: Option<u16>,
+    pub ws_url: Option<String>,
+    pub devtools_url: Option<String>,
+    pub json_url: Option<String>,
+    pub client_count: usize,
+}
+
 #[cfg(feature = "local-inspector")]
 mod imp {
+    use super::LocalInspectorStatus;
     use crate::desktop::app_dir;
     use crate::desktop::app_menu;
     use gpui::App;
@@ -32,18 +45,6 @@ mod imp {
     const WS_READ_TIMEOUT: Duration = Duration::from_millis(5);
     const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
     const WS_FAST_REPLY_WAIT: Duration = Duration::from_millis(2);
-
-    /// Snapshot of the local inspector's runtime state.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct LocalInspectorStatus {
-        pub running: bool,
-        pub supported: bool,
-        pub port: Option<u16>,
-        pub ws_url: Option<String>,
-        pub devtools_url: Option<String>,
-        pub json_url: Option<String>,
-        pub client_count: usize,
-    }
 
     /// Outbound message sent to one connected WebSocket client.
     enum OutboundMsg {
@@ -1865,6 +1866,7 @@ mod imp {
 
 #[cfg(not(feature = "local-inspector"))]
 mod imp {
+    use super::LocalInspectorStatus;
     use gpui::App;
 
     pub fn is_supported() -> bool {
@@ -1873,6 +1875,29 @@ mod imp {
 
     pub fn running_port() -> Option<u16> {
         None
+    }
+
+    pub fn status() -> LocalInspectorStatus {
+        LocalInspectorStatus {
+            running: false,
+            supported: false,
+            port: None,
+            ws_url: None,
+            devtools_url: None,
+            json_url: None,
+            client_count: 0,
+        }
+    }
+
+    pub fn start(
+        _cx: &mut App,
+        _explicit_port: Option<u16>,
+    ) -> Result<LocalInspectorStatus, String> {
+        Err("local-inspector feature is not enabled in this build".to_string())
+    }
+
+    pub fn stop(_cx: &mut App) -> LocalInspectorStatus {
+        status()
     }
 
     pub fn toggle(_cx: &mut App) {

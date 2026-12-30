@@ -1116,9 +1116,9 @@ mod tests {
             MenuNode::Submenu(submenu) => {
                 assert_eq!(submenu.label, "Developer");
                 #[cfg(feature = "local-inspector")]
-                assert_eq!(submenu.items.len(), 8);
+                assert_eq!(submenu.items.len(), 10);
                 #[cfg(not(feature = "local-inspector"))]
-                assert_eq!(submenu.items.len(), 5);
+                assert_eq!(submenu.items.len(), 7);
             }
             other => panic!("expected a submenu, got {other:?}"),
         }

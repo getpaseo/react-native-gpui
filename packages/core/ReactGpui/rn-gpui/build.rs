@@ -29,6 +29,7 @@ fn main() {
         "../../src-gpui/src/private/specs/NativeGpuiAppMenu.ts",
         "../../src-gpui/src/private/specs/NativeGpuiContextMenu.ts",
         "../../src-gpui/src/private/specs/NativeGpuiDevMenu.ts",
+        "../../src-gpui/src/private/specs/NativeGpuiDevTools.ts",
         "../../src-gpui/src/private/specs/NativeGpuiShortcuts.ts",
         "../../src-gpui/src/private/specs/NativeVibration.ts",
         "../../src-gpui/src/private/specs/NativeSettingsManager.ts",

@@ -77,6 +77,7 @@ export {
 } from './src-gpui/src/private/desktop/contextMenu';
 
 export { PerfMonitor } from './src-gpui/src/private/desktop/perfMonitor';
+export { DevTools } from './src-gpui/src/private/desktop/devTools';
 export { Network } from './src-gpui/src/private/desktop/network';
 
 export {
@@ -151,6 +152,12 @@ export type {
 } from './src-gpui/src/private/desktop/tray';
 
 export type { PerfMetrics } from './src-gpui/src/private/desktop/perfMonitor';
+export type {
+  CapturePerfTraceOptions,
+  LocalInspectorStatus,
+  PerfTraceResult,
+  StartInspectorOptions,
+} from './src-gpui/src/private/desktop/devTools';
 export type {
   NetworkSettings,
   ProxyConfig,

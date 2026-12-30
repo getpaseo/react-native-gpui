@@ -9,6 +9,7 @@ pub mod context_menu;
 pub mod context_menu_view;
 pub mod desktop_scroll_bar;
 pub mod dev_menu;
+pub mod dev_tools;
 pub mod i18n;
 pub mod image;
 pub mod linking;
@@ -42,6 +43,7 @@ pub fn register() {
     context_menu::register();
     context_menu_view::register();
     dev_menu::register();
+    dev_tools::register();
     i18n::register();
     image::register();
     linking::register();

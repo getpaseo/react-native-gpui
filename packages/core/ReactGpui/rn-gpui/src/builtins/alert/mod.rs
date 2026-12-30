@@ -107,14 +107,6 @@ impl NativeGpuiAlertManagerSpec for AlertManagerModule {
             buttons,
         };
         crate::desktop::post_to_main(Box::new(move |cx: &mut App| {
-            let store = match cx.try_global::<crate::store::StoreGlobal>() {
-                Some(store) => store.0.clone(),
-                None => {
-                    callback(-1.0, String::new());
-                    return;
-                }
-            };
-            let window = store.read(cx).window;
             let keys: Vec<String> = request.buttons.iter().map(|(key, _)| key.clone()).collect();
             let answer = move |outcome: Outcome| match outcome {
                 Outcome::Button { position, text } => {
@@ -126,34 +118,47 @@ impl NativeGpuiAlertManagerSpec for AlertManagerModule {
                 }
                 Outcome::Dismissed => callback(-1.0, String::new()),
             };
-            #[cfg(target_os = "macos")]
-            if std::env::var_os("RN_GPUI_ALERT_DIALOG").is_some() {
-                dialog::present(cx, request, Box::new(answer));
-            } else {
-                // Present the AppKit sheet outside `AppCell` and `Window` borrows
-                // so synchronous delegate callbacks (`windowDidResignKey:`, etc.)
-                // cannot re-entrantly borrow GPUI.
-                cx.spawn(async move |cx| {
-                    let parent = window
-                        .update(cx, |_root, window, _cx| {
-                            crate::desktop::platform_window::RetainedNsWindow::from_window(window)
-                                .ok()
-                        })
-                        .ok()
-                        .flatten();
-                    match parent {
-                        Some(parent) => mac::present(parent, request, Box::new(answer)),
-                        None => answer(Outcome::Dismissed),
-                    }
-                })
-                .detach();
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = window;
-                dialog::present(cx, request, Box::new(answer));
-            }
+            present_native(cx, request, Box::new(answer));
         }));
+    }
+}
+
+/// Presents a native sheet on macOS (`NSAlert`) or GPUI dialog window on Linux
+/// and Windows. Safe to call directly from the GPUI main thread without JS.
+pub(crate) fn present_native(cx: &mut App, request: Request, done: Box<dyn FnOnce(Outcome)>) {
+    let store = match cx.try_global::<crate::store::StoreGlobal>() {
+        Some(store) => store.0.clone(),
+        None => {
+            done(Outcome::Dismissed);
+            return;
+        }
+    };
+    let window = store.read(cx).window;
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("RN_GPUI_ALERT_DIALOG").is_some() {
+        dialog::present(cx, request, done);
+    } else {
+        // Present the AppKit sheet outside `AppCell` and `Window` borrows
+        // so synchronous delegate callbacks (`windowDidResignKey:`, etc.)
+        // cannot re-entrantly borrow GPUI.
+        cx.spawn(async move |cx| {
+            let parent = window
+                .update(cx, |_root, window, _cx| {
+                    crate::desktop::platform_window::RetainedNsWindow::from_window(window).ok()
+                })
+                .ok()
+                .flatten();
+            match parent {
+                Some(parent) => mac::present(parent, request, done),
+                None => done(Outcome::Dismissed),
+            }
+        })
+        .detach();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        dialog::present(cx, request, done);
     }
 }
 
