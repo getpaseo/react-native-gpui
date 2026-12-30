@@ -198,6 +198,27 @@ export interface DesktopPasteEventData {
 
 export type DesktopPasteEvent = NativeSyntheticEvent<DesktopPasteEventData>;
 
+/** The native payload of a desktop `onFocus` event. */
+export interface DesktopFocusEventData {
+  target: number;
+  /**
+   * `true` when focus arrived through keyboard focus navigation and `false`
+   * after pointer presses, shortcuts, or non-navigation keys.
+   */
+  focusVisible?: boolean;
+}
+
+export type DesktopFocusEvent = NativeSyntheticEvent<DesktopFocusEventData>;
+
+/** Render-prop state passed to desktop `Pressable` `style` and `children` functions. */
+export interface DesktopPressableState {
+  readonly pressed: boolean;
+  /** Whether the pointer is currently over the pressable on desktop. */
+  readonly hovered?: boolean;
+  /** Whether the pressable currently holds keyboard focus on desktop. */
+  readonly focused?: boolean;
+}
+
 /** Kept for the name existing code uses. */
 export type ContextMenuEvent = DesktopContextMenuEvent;
 

@@ -213,6 +213,7 @@ pub struct RNNode {
     pub(crate) inherited: Inherited,
     pub(crate) focus_handle: Option<FocusHandle>,
     pub(crate) focus_handle_is_external: bool,
+    pub(crate) focus_instance_id: u64,
     pub(crate) focus_subscriptions: Vec<Subscription>,
     pub(crate) interactive: Option<std::rc::Rc<dyn crate::extensions::InteractiveComponent>>,
 }
@@ -1117,11 +1118,16 @@ impl RNNode {
         self.focus_handle.clone()
     }
 
+    pub(crate) fn allows_tab_stop(&self) -> bool {
+        !self.view.has_tab_index || self.view.tab_index >= 0
+    }
+
     pub(crate) fn set_accessibility_tab_stop_allowed(&mut self, allowed: bool) {
         if let Some(handle) = self.focus_handle.take() {
             self.focus_handle = Some(handle.tab_stop(
                 allowed
                     && (self.focusable || self.view.accessibility_has_escape_listener)
+                    && self.allows_tab_stop()
                     && !self.view.accessibility_disabled
                     && self.view.accessibility_responds_to_interaction
                     && !self.view.accessibility_hidden
@@ -1577,7 +1583,7 @@ impl RNNode {
             scroll: scroll.map(Box::new),
             virtual_view_mode: Cell::new(None),
             scroll_parts,
-            focusable: op.view.focusable || op.component == "TextInput",
+            focusable: Self::focusable_from_op(&op.component, &op.view, false),
             pending_text_input_focus: None,
             children: Vec::new(),
             parent: None,
@@ -1586,6 +1592,7 @@ impl RNNode {
             inherited: Inherited::default(),
             focus_handle: None,
             focus_handle_is_external: false,
+            focus_instance_id: 0,
             focus_subscriptions: Vec::new(),
             interactive: None,
             extension_props: shared_extension_props(extension_props),
@@ -1756,6 +1763,19 @@ impl RNNode {
         }
     }
 
+    fn focusable_from_op(
+        component: &str,
+        view: &rn_gpui_sys::ffi::ViewPropsFlat,
+        has_interactive: bool,
+    ) -> bool {
+        view.focusable
+            || view.has_tab_index
+            || component == "TextInput"
+            || crate::extensions::component_renderer(component)
+                .is_some_and(|renderer| renderer.focusable_by_default())
+            || has_interactive
+    }
+
     pub(crate) fn update_from_op_without_host(
         &mut self,
         op: &MountOp,
@@ -1773,15 +1793,21 @@ impl RNNode {
                 op.frame
             };
         if op.props_changed {
+            let was_focusable = self.focusable;
             self.view = ViewProps::from(&op.view);
-            self.focusable = op.view.focusable
-                || self.component == "TextInput"
-                || crate::extensions::component_renderer(&self.component)
-                    .is_some_and(|renderer| renderer.focusable_by_default())
-                || self.interactive.is_some();
-            if !self.focusable {
+            self.focusable =
+                Self::focusable_from_op(&self.component, &op.view, self.interactive.is_some());
+            let is_modal_container = self.view.accessibility_modal
+                || crate::extensions::component_portal(&self.component, &extension_props)
+                    .is_some_and(|portal| portal.visible);
+            if was_focusable
+                && !self.focusable
+                && !self.view.accessibility_has_escape_listener
+                && !is_modal_container
+            {
                 self.focus_handle = None;
                 self.focus_handle_is_external = false;
+                self.focus_instance_id = 0;
                 self.focus_subscriptions.clear();
             }
             self.state_styles = style::StateStyles::from_flat(&self.view);

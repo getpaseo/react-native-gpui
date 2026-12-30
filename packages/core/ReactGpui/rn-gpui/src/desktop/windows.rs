@@ -82,6 +82,13 @@ impl DesktopWindows {
             .and_then(|key| self.by_key.get(key))
     }
 
+    pub fn key_for_window_id(&self, window_id: gpui::WindowId) -> Option<u32> {
+        self.by_key
+            .values()
+            .find(|entry| entry.handle.window_id() == window_id)
+            .map(|entry| entry.key)
+    }
+
     pub fn keys(&self) -> Vec<u32> {
         self.by_key.keys().copied().collect()
     }
@@ -546,6 +553,7 @@ pub fn open_window(cx: &mut App, mut options: OpenWindowOptions) -> Result<u32, 
         subscriptions,
     };
     cx.global_mut::<DesktopWindowsGlobal>().0.insert(entry);
+    crate::focus_restore::register_window(key, handle.window_id(), cx);
     if let Ok(state) = window_state(cx, key) {
         super::window_mirror::set(key, &state);
     }
@@ -597,6 +605,8 @@ fn finish_close(cx: &mut App, key: u32, entry: WindowEntry, remove_window: bool)
     super::zoom::forget(surface_id);
     let handle = entry.handle;
     crate::focus_modality::forget_window(handle.window_id(), cx);
+    crate::accessibility::forget_window(handle.window_id(), cx);
+    crate::focus_restore::unregister_window(key, handle.window_id(), cx);
     if let Some(store) = store_from(cx) {
         // Only the registry entry is dropped here. `stop_surface` goes through
         // Fabric's `SurfaceManager`, which can re-enter the JS thread while this
@@ -1012,18 +1022,81 @@ pub fn move_focus(cx: &mut App, key: u32, backwards: bool) -> DesktopResult {
     Ok(json!({"windowId": key}))
 }
 
-pub fn set_tab_navigation_suppressed(
+pub fn add_key_suppression(
     cx: &mut App,
     key: u32,
-    tab: bool,
-    shift_tab: bool,
+    token: u64,
+    suppression: crate::focus_modality::KeySuppression,
 ) -> DesktopResult {
     let Some(entry) = cx.global::<DesktopWindowsGlobal>().0.get(key) else {
         return Err(DesktopError::not_found(format!("window {key} is not open")));
     };
     let window_id = entry.handle.window_id();
-    crate::focus_modality::set_tab_navigation_suppressed(window_id, tab, shift_tab, cx);
+    crate::focus_modality::add_key_suppression(window_id, token, suppression, cx);
     Ok(json!({"windowId": key}))
+}
+
+pub fn remove_key_suppression(cx: &mut App, key: u32, token: u64) -> DesktopResult {
+    if let Some(entry) = cx.global::<DesktopWindowsGlobal>().0.get(key) {
+        crate::focus_modality::remove_key_suppression(entry.handle.window_id(), token, cx);
+    }
+    Ok(json!({"windowId": key}))
+}
+
+#[cfg(test)]
+pub fn restore_focus(
+    cx: &mut App,
+    key: u32,
+    snapshot: crate::focus_restore::SavedFocusSnapshot,
+) -> bool {
+    let Some(entry) = cx.global::<DesktopWindowsGlobal>().0.get(key) else {
+        return false;
+    };
+    entry
+        .handle
+        .update(cx, |_root, window, cx| {
+            crate::accessibility::sync_modal_focus(window, cx);
+            crate::focus_restore::restore_focus_in_window(window, snapshot, cx)
+        })
+        .unwrap_or(false)
+}
+
+pub fn restore_focus_with_claim(
+    cx: &mut App,
+    key: u32,
+    snapshot: crate::focus_restore::SavedFocusSnapshot,
+    claim_id: Option<u64>,
+    reply: futures::channel::oneshot::Sender<bool>,
+) {
+    let Some(entry) = cx.global::<DesktopWindowsGlobal>().0.get(key) else {
+        let _ = reply.send(false);
+        return;
+    };
+    let handle = entry.handle;
+    let mut reply = Some(reply);
+    let _ = handle.update(cx, |_root, window, cx| {
+        crate::accessibility::sync_modal_focus(window, cx);
+        if crate::focus_restore::restore_focus_in_window(window, snapshot, cx) {
+            if let Some(tx) = reply.take() {
+                let _ = tx.send(true);
+            }
+            return;
+        }
+        if let (Some(claim_id), Some(tx)) = (claim_id, reply.take()) {
+            if let Err(tx) = crate::accessibility::defer_claimed_modal_restore(
+                window.window_handle().window_id(),
+                claim_id,
+                snapshot,
+                tx,
+                cx,
+            ) {
+                let _ = tx.send(false);
+            }
+        }
+    });
+    if let Some(tx) = reply {
+        let _ = tx.send(false);
+    }
 }
 
 pub fn set_focus_ring_color(cx: &mut App, key: u32, color: Option<u32>) -> DesktopResult {

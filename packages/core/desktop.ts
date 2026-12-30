@@ -36,7 +36,10 @@ export {
 } from './src-gpui/src/private/desktop/windows';
 
 export type {
+  KeyActivationSuppression,
   OpenWindowOptions,
+  SavedFocus,
+  SaveFocusOptions,
   Subscription,
   TabNavigationSuppression,
   WindowBounds,
@@ -156,6 +159,9 @@ export type {
 export type {
   DesktopContextMenuEvent,
   DesktopContextMenuEventData,
+  DesktopFocusEvent,
+  DesktopFocusEventData,
+  DesktopPressableState,
   DesktopWheelEvent,
   DesktopWheelEventData,
 } from './types';

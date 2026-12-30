@@ -9,7 +9,7 @@ import React, {
 import NativePressable from './Pressable';
 
 // Keep RN's press, focus and accessibility handling. Desktop also exposes hover
-// state to style/children render props, as RN Web does.
+// and focus state to style/children render props, as RN Web does.
 //
 // Hover is tracked here, from the pointer events. React Native spreads
 // Pressability's handlers over the props, so the onPointerEnter/onPointerLeave
@@ -23,6 +23,8 @@ const Pressable = forwardRef(function DesktopPressable(
     disabled,
     delayHoverIn,
     delayHoverOut,
+    onFocus,
+    onBlur,
     onHoverIn,
     onHoverOut,
     onPointerEnter,
@@ -32,7 +34,9 @@ const Pressable = forwardRef(function DesktopPressable(
   ref,
 ) {
   const [pointerInside, setPointerInside] = useState(false);
+  const [isFocused, setIsFocused] = useState(false);
   const hovered = pointerInside && !disabled;
+  const focused = isFocused && !disabled;
   // Follows the pointer at once; pointerInside waits for the hover delays.
   const entered = useRef(false);
   // Read when a delay ends, so the latest render's callbacks are called.
@@ -73,19 +77,53 @@ const Pressable = forwardRef(function DesktopPressable(
     },
     [onPointerLeave, delayHoverOut, afterHoverDelay],
   );
+  const handleFocus = useCallback(
+    event => {
+      try {
+        onFocus?.(event);
+      } finally {
+        if (
+          event != null &&
+          event.target != null &&
+          event.target === event.currentTarget
+        ) {
+          setIsFocused(true);
+        }
+      }
+    },
+    [onFocus],
+  );
+  const handleBlur = useCallback(
+    event => {
+      try {
+        onBlur?.(event);
+      } finally {
+        if (
+          event != null &&
+          event.target != null &&
+          event.target === event.currentTarget
+        ) {
+          setIsFocused(false);
+        }
+      }
+    },
+    [onBlur],
+  );
   const renderStyle = useCallback(
-    state => style({ ...state, hovered }),
-    [style, hovered],
+    state => style({ ...state, hovered, focused }),
+    [style, hovered, focused],
   );
   const renderChildren = useCallback(
-    state => children({ ...state, hovered }),
-    [children, hovered],
+    state => children({ ...state, hovered, focused }),
+    [children, hovered, focused],
   );
   return (
     <NativePressable
       {...props}
       ref={ref}
       disabled={disabled}
+      onFocus={handleFocus}
+      onBlur={handleBlur}
       onPointerEnter={handlePointerEnter}
       onPointerLeave={handlePointerLeave}
       style={typeof style === 'function' ? renderStyle : style}

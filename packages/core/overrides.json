@@ -317,6 +317,13 @@
       "baseFile": "packages/react-native/Libraries/ReactNative/RendererProxy.js",
       "baseHash": "83c98fa706b08494398f4e47b06c83b6ae8c7f7e",
       "issue": 0
+    },
+    {
+      "type": "derived",
+      "file": "src-gpui/Libraries/Components/View/View.desktop.js",
+      "baseFile": "packages/react-native/Libraries/Components/View/View.js",
+      "baseHash": "fecece631c0627d61789c2ea25a8aabf2411383e",
+      "issue": 0
     }
   ]
 }

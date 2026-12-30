@@ -494,6 +494,8 @@ static ViewPropsFlat flattenView(const ShadowView& shadowView) {
   if (auto platformProps =
           std::dynamic_pointer_cast<const ViewProps>(shadowView.props)) {
     out.focusable = platformProps->focusable;
+    out.has_tab_index = platformProps->tabIndex.has_value();
+    out.tab_index = platformProps->tabIndex.value_or(0);
     out.desktop_drag_region = platformProps->desktopDragRegion;
     out.on_context_menu = platformProps->onContextMenu;
     out.on_wheel = platformProps->onWheel;

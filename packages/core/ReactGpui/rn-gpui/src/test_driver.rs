@@ -2749,6 +2749,10 @@ fn draw_frame(window: &mut gpui::Window, app: &mut App) {
     let needs_clear = window.draw(app);
     needs_clear.clear(app);
     crate::events::flush_hover_retarget(window, app);
+    if crate::accessibility::sync_modal_focus_if_needed(window, app) {
+        let needs_clear = window.draw(app);
+        needs_clear.clear(app);
+    }
     let Some(store) = app.try_global::<crate::store::StoreGlobal>() else {
         return;
     };

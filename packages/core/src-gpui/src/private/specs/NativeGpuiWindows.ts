@@ -40,6 +40,14 @@ export type WindowTrafficLights = {
   y: number;
 };
 
+export type SavedFocusSnapshot = {
+  hasTarget: boolean;
+  tag: CodegenTypes.Int32;
+  instanceId: number;
+  focusVisible: boolean;
+  claimId: number;
+};
+
 export type WindowOpenOptions = {
   component: string;
   props?: Object;
@@ -107,11 +115,33 @@ export interface Spec extends TurboModule {
     windowId: CodegenTypes.Int32,
     backwards: boolean,
   ): Promise<void>;
-  windowSetTabNavigationSuppressed(
+  windowAddKeySuppression(
     windowId: CodegenTypes.Int32,
+    token: number,
     tab: boolean,
     shiftTab: boolean,
+    enterActivation: boolean,
+    spaceActivation: boolean,
   ): Promise<void>;
+  windowRemoveKeySuppression(
+    windowId: CodegenTypes.Int32,
+    token: number,
+  ): Promise<void>;
+  windowSaveFocusSync(
+    windowId: CodegenTypes.Int32,
+    takeModalRestore: boolean,
+  ): SavedFocusSnapshot;
+  windowDiscardSavedFocusSync(
+    windowId: CodegenTypes.Int32,
+    claimId: number,
+  ): void;
+  windowRestoreFocus(
+    windowId: CodegenTypes.Int32,
+    tag: CodegenTypes.Int32,
+    instanceId: number,
+    focusVisible: boolean,
+    claimId: number,
+  ): Promise<boolean>;
   windowSetFocusRingColor(
     windowId: CodegenTypes.Int32,
     color: number | null,

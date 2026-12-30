@@ -565,3 +565,70 @@ fn portal_inside_a_drag_region_clears_inherited_window_control_area(cx: &mut Tes
     });
     assert_eq!(inherited, None);
 }
+
+#[gpui::test]
+fn moving_pointer_onto_bare_root_or_box_none_clears_hover(cx: &mut TestAppContext) {
+    // The headless test window is 200x100: tag 1 covers [0..150, 0..100] with
+    // `box-none`, tag 2 sits inside it at [10..70, 10..50], and [150..200, 0..100]
+    // is bare surface root outside all React views.
+    let store = mount(
+        cx,
+        vec![
+            node(1, -1, 0, "View", [0.0, 0.0, 150.0, 100.0], |op| {
+                op.view.pointer_events = POINTER_EVENTS_BOX_NONE;
+            }),
+            node(2, 1, 0, "View", [10.0, 10.0, 60.0, 40.0], |_| {}),
+        ],
+    );
+    let mouse = Mouse::new(cx, &store);
+    let _ = events(cx, &store);
+
+    // Move onto the control inside the box-none container.
+    mouse.hover_to(cx, 30.0, 30.0);
+    let entered = events(cx, &store);
+    assert!(
+        entered
+            .iter()
+            .any(|(tag, name)| *tag == 2 && name == "topPointerEnter"),
+        "expected pointer enter on tag 2, got {entered:?}"
+    );
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.hovered.borrow().clone()),
+        vec![2, 1]
+    );
+
+    // Move off the control onto the box-none container's empty region.
+    mouse.hover_to(cx, 120.0, 70.0);
+    let left_to_box_none = events(cx, &store);
+    assert!(
+        left_to_box_none
+            .iter()
+            .any(|(tag, name)| *tag == 2 && name == "topPointerLeave"),
+        "moving onto box-none must dispatch topPointerLeave on tag 2, got {left_to_box_none:?}"
+    );
+    assert!(
+        cx.read_entity(&store, |s, _| s.hovered.borrow().is_empty()),
+        "hover chain must be empty over box-none area"
+    );
+
+    // Re-enter the control, then move outside all React views onto bare root.
+    mouse.hover_to(cx, 30.0, 30.0);
+    let _ = events(cx, &store);
+    assert_eq!(
+        cx.read_entity(&store, |s, _| s.hovered.borrow().clone()),
+        vec![2, 1]
+    );
+
+    mouse.hover_to(cx, 180.0, 50.0);
+    let left_to_root = events(cx, &store);
+    assert!(
+        left_to_root
+            .iter()
+            .any(|(tag, name)| *tag == 2 && name == "topPointerLeave"),
+        "moving onto bare root must dispatch topPointerLeave on tag 2, got {left_to_root:?}"
+    );
+    assert!(
+        cx.read_entity(&store, |s, _| s.hovered.borrow().is_empty()),
+        "hover chain must be empty over bare root"
+    );
+}
