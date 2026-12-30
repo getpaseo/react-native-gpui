@@ -1023,10 +1023,8 @@ void GpuiHost::emit_device_event(rust::Str eventName) const {
       std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now().time_since_epoch())
           .count();
-  reactHost_->emitDeviceEvent(
-      folly::dynamic::array(
-          std::string(eventName),
-          folly::dynamic::object("timeStamp", timestamp)));
+  reactHost_->emitDeviceEvent(folly::dynamic::array(
+      std::string(eventName), folly::dynamic::object("timeStamp", timestamp)));
 }
 
 void GpuiHost::emit_device_event_bool(rust::Str eventName, bool value) const {
@@ -1065,9 +1063,8 @@ void GpuiHost::set_app_state(rust::Str state) {
   if (!scriptLoaded_) {
     return;
   }
-  reactHost_->emitDeviceEvent(
-      folly::dynamic::array(
-          "appStateDidChange", folly::dynamic::object("app_state", next)));
+  reactHost_->emitDeviceEvent(folly::dynamic::array(
+      "appStateDidChange", folly::dynamic::object("app_state", next)));
   if ((next == "active") != (previous == "active")) {
     reactHost_->emitDeviceEvent(
         folly::dynamic::array("appStateFocusChange", next == "active"));

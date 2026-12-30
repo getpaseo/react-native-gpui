@@ -75,21 +75,20 @@ jsinspector::tracing::RuntimeSamplingProfile convertSamplingProfile(
       const int col = node->GetColumnNumber();
       std::string_view fnName = pool->intern(node->GetFunctionNameStr());
       std::string_view url = pool->intern(node->GetScriptResourceNameStr());
-      callStack.push_back(
-          Frame{
-              .kind = kind,
-              .scriptId = scriptId,
-              .functionName = fnName,
-              .scriptURL = url.empty() ? std::nullopt : std::optional(url),
-              .lineNumber =
-                  line != v8::CpuProfileNode::kNoLineNumberInfo && line > 0
-                  ? std::optional<uint32_t>(static_cast<uint32_t>(line - 1))
-                  : std::nullopt,
-              .columnNumber =
-                  col != v8::CpuProfileNode::kNoColumnNumberInfo && col > 0
-                  ? std::optional<uint32_t>(static_cast<uint32_t>(col - 1))
-                  : std::nullopt,
-          });
+      callStack.push_back(Frame{
+          .kind = kind,
+          .scriptId = scriptId,
+          .functionName = fnName,
+          .scriptURL = url.empty() ? std::nullopt : std::optional(url),
+          .lineNumber =
+              line != v8::CpuProfileNode::kNoLineNumberInfo && line > 0
+              ? std::optional<uint32_t>(static_cast<uint32_t>(line - 1))
+              : std::nullopt,
+          .columnNumber =
+              col != v8::CpuProfileNode::kNoColumnNumberInfo && col > 0
+              ? std::optional<uint32_t>(static_cast<uint32_t>(col - 1))
+              : std::nullopt,
+      });
       node = node->GetParent();
     }
     samples.emplace_back(timestamp, threadId, std::move(callStack));
@@ -690,9 +689,8 @@ class V8RuntimeTargetDelegate::Impl final {
       if (enabled && channel) {
         folly::dynamic perSession = params;
         perSession["executionContextId"] = contextId;
-        channel(
-            jsinspector::cdp::jsonNotification(
-                "Runtime.consoleAPICalled", std::move(perSession)));
+        channel(jsinspector::cdp::jsonNotification(
+            "Runtime.consoleAPICalled", std::move(perSession)));
       }
     }
   }
@@ -725,15 +723,13 @@ class V8RuntimeTargetDelegate::Impl final {
           auto frames = trace->frames();
           for (size_t i = framesToSkip; i < frames.size(); ++i) {
             const auto& frame = frames[i];
-            captured.push_back(
-                V8StackFrameData{
-                    .functionName =
-                        inspectorStringViewToUtf8(frame.functionName),
-                    .sourceURL = inspectorStringViewToUtf8(frame.sourceURL),
-                    .scriptId = frame.scriptId,
-                    .lineNumber = frame.lineNumber,
-                    .columnNumber = frame.columnNumber,
-                });
+            captured.push_back(V8StackFrameData{
+                .functionName = inspectorStringViewToUtf8(frame.functionName),
+                .sourceURL = inspectorStringViewToUtf8(frame.sourceURL),
+                .scriptId = frame.scriptId,
+                .lineNumber = frame.lineNumber,
+                .columnNumber = frame.columnNumber,
+            });
           }
         });
     return std::make_unique<V8StackTraceWrapper>(std::move(captured));
@@ -793,17 +789,15 @@ class V8RuntimeTargetDelegate::Impl final {
 };
 
 V8RuntimeTargetDelegate::V8RuntimeTargetDelegate(jsi::Runtime& runtime)
-    : impl_(
-          std::make_shared<Impl>(
-              V8InspectorHost::create(runtime, nullptr),
-              /*ownsHostLifecycle=*/true)) {}
+    : impl_(std::make_shared<Impl>(
+          V8InspectorHost::create(runtime, nullptr),
+          /*ownsHostLifecycle=*/true)) {}
 
 V8RuntimeTargetDelegate::V8RuntimeTargetDelegate(
     std::shared_ptr<V8InspectorHost> host)
-    : impl_(
-          std::make_shared<Impl>(
-              std::move(host),
-              /*ownsHostLifecycle=*/false)) {}
+    : impl_(std::make_shared<Impl>(
+          std::move(host),
+          /*ownsHostLifecycle=*/false)) {}
 
 V8RuntimeTargetDelegate::~V8RuntimeTargetDelegate() = default;
 

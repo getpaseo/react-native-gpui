@@ -527,9 +527,8 @@ v8_inspector::V8Inspector* V8InspectorHost::acquireInspectorUserLocked(
     client_ = std::make_unique<ClientImpl>(*this, isolate);
     inspector_ = v8_inspector::V8Inspector::create(isolate, client_.get());
     std::u16string nameU16;
-    inspector_->contextCreated(
-        v8_inspector::V8ContextInfo(
-            ctx, kContextGroupId, toInspectorStringView("main", nameU16)));
+    inspector_->contextCreated(v8_inspector::V8ContextInfo(
+        ctx, kContextGroupId, toInspectorStringView("main", nameU16)));
     setForegroundTaskHook(
         runtime_, [weakSelf = std::weak_ptr(shared_from_this())] {
           if (auto self = weakSelf.lock()) {

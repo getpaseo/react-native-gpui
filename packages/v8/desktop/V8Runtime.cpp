@@ -524,16 +524,14 @@ class V8Runtime final : public jsi::Runtime {
     v8::Local<v8::ObjectTemplate> hostObjectTemplate =
         v8::ObjectTemplate::New(isolate_);
     hostObjectTemplate->SetInternalFieldCount(2);
-    hostObjectTemplate->SetHandler(
-        v8::NamedPropertyHandlerConfiguration(
-            &hostObjectGet,
-            &hostObjectSet,
-            &hostObjectQuery,
-            nullptr,
-            &hostObjectEnumerate));
-    hostObjectTemplate->SetHandler(
-        v8::IndexedPropertyHandlerConfiguration(
-            &hostObjectGetIndex, &hostObjectSetIndex, &hostObjectQueryIndex));
+    hostObjectTemplate->SetHandler(v8::NamedPropertyHandlerConfiguration(
+        &hostObjectGet,
+        &hostObjectSet,
+        &hostObjectQuery,
+        nullptr,
+        &hostObjectEnumerate));
+    hostObjectTemplate->SetHandler(v8::IndexedPropertyHandlerConfiguration(
+        &hostObjectGetIndex, &hostObjectSetIndex, &hostObjectQueryIndex));
     hostObjectTemplate_.Reset(isolate_, hostObjectTemplate);
     isolate_->AddGCEpilogueCallback(
         [](v8::Isolate*, v8::GCType, v8::GCCallbackFlags flags, void* data) {
@@ -901,14 +899,11 @@ class V8Runtime final : public jsi::Runtime {
     } catch (const std::exception& e) {
       std::string message =
           std::string("Exception in HostFunction: ") + e.what();
-      isolate_->ThrowException(
-          v8::Exception::Error(
-              v8::String::NewFromUtf8(isolate_, message.c_str())
-                  .ToLocalChecked()));
+      isolate_->ThrowException(v8::Exception::Error(
+          v8::String::NewFromUtf8(isolate_, message.c_str()).ToLocalChecked()));
     } catch (...) {
-      isolate_->ThrowException(
-          v8::Exception::Error(
-              literal("Exception in HostFunction: <unknown>")));
+      isolate_->ThrowException(v8::Exception::Error(
+          literal("Exception in HostFunction: <unknown>")));
     }
   }
 
@@ -1165,9 +1160,8 @@ class V8Runtime final : public jsi::Runtime {
           std::unique_ptr<v8::ScriptCompiler::CachedData> data;
           if (majorCollections_ - collectionsBeforeRun <
               kCollectionsUntilBytecodeIsDiscarded) {
-            data.reset(
-                v8::ScriptCompiler::CreateCodeCache(
-                    codeCacheScript_.Get(isolate_)));
+            data.reset(v8::ScriptCompiler::CreateCodeCache(
+                codeCacheScript_.Get(isolate_)));
           } else {
             std::fprintf(
                 stderr,
@@ -1288,36 +1282,36 @@ class V8Runtime final : public jsi::Runtime {
   jsi::PropNameID createPropNameIDFromAscii(const char* str, size_t length)
       override {
     Scope scope(*this);
-    return make<jsi::PropNameID>(pointer(
-        v8::String::NewFromOneByte(
-            isolate_,
-            reinterpret_cast<const uint8_t*>(str),
-            v8::NewStringType::kInternalized,
-            static_cast<int>(length))
-            .ToLocalChecked()));
+    return make<jsi::PropNameID>(
+        pointer(v8::String::NewFromOneByte(
+                    isolate_,
+                    reinterpret_cast<const uint8_t*>(str),
+                    v8::NewStringType::kInternalized,
+                    static_cast<int>(length))
+                    .ToLocalChecked()));
   }
   jsi::PropNameID createPropNameIDFromUtf8(const uint8_t* utf8, size_t length)
       override {
     Scope scope(*this);
-    return make<jsi::PropNameID>(pointer(
-        v8::String::NewFromUtf8(
-            isolate_,
-            reinterpret_cast<const char*>(utf8),
-            v8::NewStringType::kInternalized,
-            static_cast<int>(length))
-            .ToLocalChecked()));
+    return make<jsi::PropNameID>(
+        pointer(v8::String::NewFromUtf8(
+                    isolate_,
+                    reinterpret_cast<const char*>(utf8),
+                    v8::NewStringType::kInternalized,
+                    static_cast<int>(length))
+                    .ToLocalChecked()));
   }
   jsi::PropNameID createPropNameIDFromUtf16(
       const char16_t* utf16,
       size_t length) override {
     Scope scope(*this);
-    return make<jsi::PropNameID>(pointer(
-        v8::String::NewFromTwoByte(
-            isolate_,
-            reinterpret_cast<const uint16_t*>(utf16),
-            v8::NewStringType::kInternalized,
-            static_cast<int>(length))
-            .ToLocalChecked()));
+    return make<jsi::PropNameID>(
+        pointer(v8::String::NewFromTwoByte(
+                    isolate_,
+                    reinterpret_cast<const uint16_t*>(utf16),
+                    v8::NewStringType::kInternalized,
+                    static_cast<int>(length))
+                    .ToLocalChecked()));
   }
   jsi::PropNameID createPropNameIDFromString(const jsi::String& str) override {
     Scope scope(*this);
@@ -1391,35 +1385,33 @@ class V8Runtime final : public jsi::Runtime {
 
   jsi::String createStringFromAscii(const char* str, size_t length) override {
     Scope scope(*this);
-    return make<jsi::String>(pointer(
-        v8::String::NewFromOneByte(
-            isolate_,
-            reinterpret_cast<const uint8_t*>(str),
-            v8::NewStringType::kNormal,
-            static_cast<int>(length))
-            .ToLocalChecked()));
+    return make<jsi::String>(pointer(v8::String::NewFromOneByte(
+                                         isolate_,
+                                         reinterpret_cast<const uint8_t*>(str),
+                                         v8::NewStringType::kNormal,
+                                         static_cast<int>(length))
+                                         .ToLocalChecked()));
   }
   jsi::String createStringFromUtf8(const uint8_t* utf8, size_t length)
       override {
     Scope scope(*this);
-    return make<jsi::String>(pointer(
-        v8::String::NewFromUtf8(
-            isolate_,
-            reinterpret_cast<const char*>(utf8),
-            v8::NewStringType::kNormal,
-            static_cast<int>(length))
-            .ToLocalChecked()));
+    return make<jsi::String>(pointer(v8::String::NewFromUtf8(
+                                         isolate_,
+                                         reinterpret_cast<const char*>(utf8),
+                                         v8::NewStringType::kNormal,
+                                         static_cast<int>(length))
+                                         .ToLocalChecked()));
   }
   jsi::String createStringFromUtf16(const char16_t* utf16, size_t length)
       override {
     Scope scope(*this);
-    return make<jsi::String>(pointer(
-        v8::String::NewFromTwoByte(
-            isolate_,
-            reinterpret_cast<const uint16_t*>(utf16),
-            v8::NewStringType::kNormal,
-            static_cast<int>(length))
-            .ToLocalChecked()));
+    return make<jsi::String>(
+        pointer(v8::String::NewFromTwoByte(
+                    isolate_,
+                    reinterpret_cast<const uint16_t*>(utf16),
+                    v8::NewStringType::kNormal,
+                    static_cast<int>(length))
+                    .ToLocalChecked()));
   }
   std::string utf8(const jsi::String& str) override {
     Scope scope(*this);
