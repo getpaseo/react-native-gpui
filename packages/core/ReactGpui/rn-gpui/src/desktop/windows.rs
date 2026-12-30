@@ -1043,6 +1043,7 @@ pub fn remove_key_suppression(cx: &mut App, key: u32, token: u64) -> DesktopResu
     Ok(json!({"windowId": key}))
 }
 
+#[cfg(test)]
 pub fn restore_focus(
     cx: &mut App,
     key: u32,
@@ -1054,9 +1055,48 @@ pub fn restore_focus(
     entry
         .handle
         .update(cx, |_root, window, cx| {
+            crate::accessibility::sync_modal_focus(window, cx);
             crate::focus_restore::restore_focus_in_window(window, snapshot, cx)
         })
         .unwrap_or(false)
+}
+
+pub fn restore_focus_with_claim(
+    cx: &mut App,
+    key: u32,
+    snapshot: crate::focus_restore::SavedFocusSnapshot,
+    claim_id: Option<u64>,
+    reply: futures::channel::oneshot::Sender<bool>,
+) {
+    let Some(entry) = cx.global::<DesktopWindowsGlobal>().0.get(key) else {
+        let _ = reply.send(false);
+        return;
+    };
+    let handle = entry.handle;
+    let mut reply = Some(reply);
+    let _ = handle.update(cx, |_root, window, cx| {
+        crate::accessibility::sync_modal_focus(window, cx);
+        if crate::focus_restore::restore_focus_in_window(window, snapshot, cx) {
+            if let Some(tx) = reply.take() {
+                let _ = tx.send(true);
+            }
+            return;
+        }
+        if let (Some(claim_id), Some(tx)) = (claim_id, reply.take()) {
+            if let Err(tx) = crate::accessibility::defer_claimed_modal_restore(
+                window.window_handle().window_id(),
+                claim_id,
+                snapshot,
+                tx,
+                cx,
+            ) {
+                let _ = tx.send(false);
+            }
+        }
+    });
+    if let Some(tx) = reply {
+        let _ = tx.send(false);
+    }
 }
 
 pub fn set_focus_ring_color(cx: &mut App, key: u32, color: Option<u32>) -> DesktopResult {

@@ -1510,6 +1510,13 @@ impl ViewStore {
             hook.arm(window);
             window.on_next_frame(crate::accessibility::sync_modal_focus);
         });
+        if crate::accessibility::has_pending_js_restore(target.window_id(), cx) {
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |_root, window, cx| {
+                    crate::accessibility::sync_modal_focus(window, cx);
+                });
+            });
+        }
         self.schedule_hover_retarget(cx);
         crate::builtins::native_root::draw_settling_now(target, cx);
         #[cfg(test)]
@@ -6922,6 +6929,42 @@ mod test_app_context_tests {
         })
         .unwrap();
         draw(cx, window);
+        // A modal whose fallback handle was focused while a focusable child had not
+        // yet initialized must upgrade to that child on the next sync_modal_focus retry.
+        let mut portal3 = create(300, "ModalHostView");
+        portal3.extension_props_json = r#"{"visible":true}"#.into();
+        apply(cx, &store, vec![portal3, insert_at(300, -1, 1)]);
+        draw(cx, window);
+        // Add an uninitialized focusable child BEFORE syncing modal focus, so Frame 1
+        // focuses the portal fallback while scheduling a retry for the child.
+        apply(
+            cx,
+            &store,
+            vec![focusable_button(create(301, "View")), insert(301, 300)],
+        );
+        cx.update_window(window, |_, window, app| {
+            crate::accessibility::sync_modal_focus(window, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        // Now 301 has rendered its FocusHandle; retry must upgrade focus from 300 to 301.
+        cx.update_window(window, |_, window, app| {
+            crate::accessibility::sync_modal_focus(window, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(
+            focused_tag(cx, &store, window),
+            Some(301),
+            "modal fallback handle must yield to a newly initialized focusable modal child"
+        );
+        apply(cx, &store, vec![remove(300, -1), delete(301), delete(300)]);
+        draw(cx, window);
+        cx.update_window(window, |_, window, app| {
+            crate::accessibility::sync_modal_focus(window, app);
+        })
+        .unwrap();
+        draw(cx, window);
         assert_eq!(focused_tag(cx, &store, window), Some(1));
     }
 
@@ -7572,7 +7615,76 @@ mod test_app_context_tests {
         assert!(restored);
         assert_eq!(focused_tag(cx, &store, window), Some(1));
 
-        // 4. Discarding a claim before mounting a plain modal leaves plain modal auto-restore intact.
+        // 4. Same-commit JS modal-close restore: unmounting a JS-claimed modal and
+        //    calling desktop::windows::restore_focus BEFORE on_next_frame(sync_modal_focus)
+        //    must flush modal focus state and restore immediately rather than returning false.
+        let same_commit = cx.update(|app| {
+            crate::focus_restore::save_focus_for_key_in(
+                app,
+                crate::desktop::windows::MAIN_WINDOW_KEY,
+                true,
+            )
+        });
+        let saved_same_commit = same_commit.snapshot.expect("opener 1 captured");
+        open_modal(cx, 10, 11, 2);
+        assert_eq!(focused_tag(cx, &store, window), Some(11));
+        // Unmount modal WITHOUT calling sync_modal_focus first (simulates useLayoutEffect cleanup).
+        apply(cx, &store, vec![remove(10, -1), delete(11), delete(10)]);
+        let restored_same_commit = cx.update(|app| {
+            crate::desktop::windows::restore_focus(
+                app,
+                crate::desktop::windows::MAIN_WINDOW_KEY,
+                saved_same_commit,
+            )
+        });
+        draw(cx, window);
+        assert!(
+            restored_same_commit,
+            "desktop::windows::restore_focus on the same commit as modal unmount must flush modal focus state and succeed"
+        );
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+
+        // 4b. React useLayoutEffect cleanup ordering: windowRestoreFocus arrives on main
+        //     BEFORE Fabric's completeRoot sends the modal-unmount MountBatch.
+        //     restore_focus_with_claim parks on the claimed ModalEntry and resolves true
+        //     as soon as the unmount batch arrives.
+        let layout_capture = cx.update(|app| {
+            crate::focus_restore::save_focus_for_key_in(
+                app,
+                crate::desktop::windows::MAIN_WINDOW_KEY,
+                true,
+            )
+        });
+        let saved_layout = layout_capture.snapshot.expect("opener 1 captured");
+        let layout_claim = layout_capture.claim_id;
+        open_modal(cx, 10, 11, 2);
+        assert_eq!(focused_tag(cx, &store, window), Some(11));
+        let (tx, mut rx) = futures::channel::oneshot::channel();
+        cx.update(|app| {
+            crate::desktop::windows::restore_focus_with_claim(
+                app,
+                crate::desktop::windows::MAIN_WINDOW_KEY,
+                saved_layout,
+                layout_claim,
+                tx,
+            );
+        });
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            None,
+            "restore must wait while claimed modal is still mounted"
+        );
+        apply(cx, &store, vec![remove(10, -1), delete(11), delete(10)]);
+        cx.run_until_parked();
+        draw(cx, window);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Some(true),
+            "claimed modal unmount must resolve parked restore_focus_with_claim with true"
+        );
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+
+        // 5. Discarding a claim before mounting a plain modal leaves plain modal auto-restore intact.
         let discarded = cx.update(|app| {
             crate::focus_restore::save_focus_for_key_in(
                 app,

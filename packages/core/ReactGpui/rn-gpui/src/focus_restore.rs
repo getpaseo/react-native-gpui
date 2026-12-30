@@ -215,7 +215,11 @@ impl FocusMirror {
         }
     }
 
-    pub(crate) fn take_modal_restore_claim(&self, window_id: WindowId, key: Option<u32>) -> bool {
+    pub(crate) fn take_modal_restore_claim(
+        &self,
+        window_id: WindowId,
+        key: Option<u32>,
+    ) -> Option<u64> {
         let mut inner = self.0.lock().expect("focus mirror poisoned");
         if let Some(key) = key {
             inner.window_by_key.insert(key, window_id);
@@ -230,14 +234,14 @@ impl FocusMirror {
         }
         if let Some(claims) = inner.pending_modal_claims.get_mut(&window_id) {
             if !claims.is_empty() {
-                claims.remove(0);
+                let claim_id = claims.remove(0);
                 if claims.is_empty() {
                     inner.pending_modal_claims.remove(&window_id);
                 }
-                return true;
+                return Some(claim_id);
             }
         }
-        false
+        None
     }
 }
 
@@ -318,11 +322,9 @@ pub(crate) fn clear_all_focused(cx: &mut App) {
     }
 }
 
-pub(crate) fn take_js_modal_restore_claim(window_id: WindowId, cx: &mut App) -> bool {
+pub(crate) fn take_js_modal_restore_claim(window_id: WindowId, cx: &mut App) -> Option<u64> {
     let key = desktop_window_key(window_id, cx);
-    let Some(mirror) = cx.try_global::<FocusMirrorGlobal>().map(|g| g.0.clone()) else {
-        return false;
-    };
+    let mirror = cx.try_global::<FocusMirrorGlobal>().map(|g| g.0.clone())?;
     mirror.take_modal_restore_claim(window_id, key)
 }
 

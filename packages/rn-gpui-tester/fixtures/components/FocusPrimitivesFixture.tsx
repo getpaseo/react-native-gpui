@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -31,12 +31,28 @@ export default function FocusPrimitivesFixture() {
   const [inputText, setInputText] = useState('');
   const [inputBlurCount, setInputBlurCount] = useState(0);
   const [modalOpen, setModalOpen] = useState(false);
+  const [restoreInLayoutEffect, setRestoreInLayoutEffect] = useState(false);
   const [modalRequestCloseCount, setModalRequestCloseCount] = useState(0);
   const [saveRestoreStatus, setSaveRestoreStatus] = useState('idle');
   const [menuPressCount, setMenuPressCount] = useState(0);
   const [menuKeyCount, setMenuKeyCount] = useState(0);
   const [actionPressCount, setActionPressCount] = useState(0);
   const [actionKeyCount, setActionKeyCount] = useState(0);
+
+  useLayoutEffect(() => {
+    if (!modalOpen || !restoreInLayoutEffect) {
+      return;
+    }
+    return () => {
+      const saved = savedFocusRef.current;
+      savedFocusRef.current = null;
+      if (saved) {
+        saved.restore().then(ok => {
+          setSaveRestoreStatus(`layout-restored:${String(ok)}`);
+        });
+      }
+    };
+  }, [modalOpen, restoreInLayoutEffect]);
 
   return (
     <View
@@ -217,6 +233,7 @@ export default function FocusPrimitivesFixture() {
           role="none"
           style={styles.ctrl}
           onPress={() => {
+            setRestoreInLayoutEffect(false);
             savedFocusRef.current = desktopWindow.saveFocus({
               takeModalRestore: true,
             });
@@ -228,6 +245,27 @@ export default function FocusPrimitivesFixture() {
         >
           <Text pointerEvents="none" style={styles.label}>
             open js modal
+          </Text>
+        </Pressable>
+        <Pressable
+          testID="btn-open-modal-layout-restore"
+          focusable={false}
+          accessible={false}
+          role="none"
+          style={styles.ctrl}
+          onPress={() => {
+            setRestoreInLayoutEffect(true);
+            savedFocusRef.current = desktopWindow.saveFocus({
+              takeModalRestore: true,
+            });
+            setSaveRestoreStatus(
+              `layout-saved:${String(savedFocusRef.current.hasTarget)}`,
+            );
+            setModalOpen(true);
+          }}
+        >
+          <Text pointerEvents="none" style={styles.label}>
+            open layout modal
           </Text>
         </Pressable>
         <Pressable

@@ -378,7 +378,17 @@ impl NativeGpuiWindowsSpec for WindowsModule {
             instance_id,
             focus_visible,
         };
-        on_main(move |cx| windows::restore_focus(cx, key, snapshot)).await
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        crate::desktop::post_to_main(Box::new(move |cx| {
+            windows::restore_focus_with_claim(
+                cx,
+                key,
+                snapshot,
+                (claim_id > 0).then_some(claim_id),
+                sender,
+            );
+        }));
+        Ok(receiver.await.unwrap_or(false))
     }
 
     async fn window_set_focus_ring_color(

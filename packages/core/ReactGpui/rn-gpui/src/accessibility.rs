@@ -12,9 +12,16 @@ pub(crate) fn debug_a11y_tree_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("RN_GPUI_DEBUG_A11Y_TREE").is_some())
 }
 
+struct PendingJsRestore {
+    snapshot: SavedFocusSnapshot,
+    reply: futures::channel::oneshot::Sender<bool>,
+}
+
 struct ModalEntry {
     tag: i32,
+    claim_id: Option<u64>,
     restore: Option<SavedFocusSnapshot>,
+    pending_js_restore: Option<PendingJsRestore>,
     descendants: HashSet<i32>,
 }
 
@@ -45,6 +52,92 @@ pub(crate) fn forget_window(window_id: WindowId, cx: &mut App) {
     if cx.has_global::<ModalFocusState>() {
         cx.global_mut::<ModalFocusState>().0.remove(&window_id);
     }
+}
+
+pub(crate) fn has_pending_js_restore(window_id: WindowId, cx: &App) -> bool {
+    cx.try_global::<ModalFocusState>()
+        .and_then(|map| map.0.get(&window_id))
+        .is_some_and(|state| {
+            state
+                .stack
+                .iter()
+                .any(|entry| entry.pending_js_restore.is_some())
+        })
+}
+
+/// If `claim_id` belongs to an active modal in `window_id` that is closing in
+/// the same React commit (e.g. `useLayoutEffect` cleanup ran before Fabric's
+/// `completeRoot` delivered the unmount batch), parks the restore request on
+/// that modal entry so it resolves as soon as the modal closes. A short safety
+/// timer guarantees the caller never hangs if the modal stays open.
+pub(crate) fn defer_claimed_modal_restore(
+    window_id: WindowId,
+    claim_id: u64,
+    snapshot: SavedFocusSnapshot,
+    reply: futures::channel::oneshot::Sender<bool>,
+    cx: &mut App,
+) -> Result<(), futures::channel::oneshot::Sender<bool>> {
+    let attached = cx.try_global::<ModalFocusState>().is_some()
+        && cx
+            .global_mut::<ModalFocusState>()
+            .0
+            .get_mut(&window_id)
+            .is_some_and(|state| {
+                state
+                    .stack
+                    .iter_mut()
+                    .rev()
+                    .find(|entry| entry.claim_id == Some(claim_id))
+                    .is_some()
+            });
+    if !attached {
+        return Err(reply);
+    }
+    if let Some(entry) = cx
+        .global_mut::<ModalFocusState>()
+        .0
+        .get_mut(&window_id)
+        .and_then(|state| {
+            state
+                .stack
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.claim_id == Some(claim_id))
+        })
+    {
+        if let Some(prev) = entry
+            .pending_js_restore
+            .replace(PendingJsRestore { snapshot, reply })
+        {
+            let _ = prev.reply.send(false);
+        }
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(250))
+            .await;
+        let _ = cx.update(|cx| {
+            if let Some(state) = cx
+                .try_global::<ModalFocusState>()
+                .is_some()
+                .then(|| cx.global_mut::<ModalFocusState>().0.get_mut(&window_id))
+                .flatten()
+            {
+                if let Some(entry) = state
+                    .stack
+                    .iter_mut()
+                    .rev()
+                    .find(|entry| entry.claim_id == Some(claim_id))
+                {
+                    if let Some(pending) = entry.pending_js_restore.take() {
+                        let _ = pending.reply.send(false);
+                    }
+                }
+            }
+        });
+    })
+    .detach();
+    Ok(())
 }
 
 fn collect_modal(
@@ -222,9 +315,9 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
     };
 
     let visible_modal_set: HashSet<i32> = visible_modals.iter().copied().collect();
-    let focused_in_modal = focused
+    let focused_real_target_in_modal = focused
         .as_ref()
-        .is_some_and(|(tag, _)| descendants.contains(tag));
+        .is_some_and(|(tag, snapshot)| descendants.contains(tag) && snapshot.is_some());
 
     let prev_active = cx
         .try_global::<ModalFocusState>()
@@ -238,10 +331,10 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
             .and_then(|map| map.0.get(&window_id))
             .is_none_or(|state| !state.stack.iter().any(|entry| entry.tag == modal_tag))
     });
-    let js_claimed_restore = if entering_new_modal {
+    let js_claim_id = if entering_new_modal {
         crate::focus_restore::take_js_modal_restore_claim(window_id, cx)
     } else {
-        false
+        None
     };
 
     let state = cx
@@ -251,6 +344,7 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
         .or_default();
 
     let mut popped_restore: Option<SavedFocusSnapshot> = None;
+    let mut popped_js_restores: Vec<PendingJsRestore> = Vec::new();
     let mut prev_descendants: HashSet<i32> = HashSet::new();
     let mut remaining = Vec::with_capacity(state.stack.len());
     for entry in state.stack.drain(..) {
@@ -261,6 +355,9 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
             if popped_restore.is_none() {
                 popped_restore = entry.restore;
             }
+            if let Some(pending) = entry.pending_js_restore {
+                popped_js_restores.push(pending);
+            }
         }
     }
     state.stack = remaining;
@@ -269,7 +366,7 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
         if let Some(existing) = state.stack.iter_mut().find(|entry| entry.tag == modal_tag) {
             existing.descendants = descendants.clone();
         } else {
-            let restore = if js_claimed_restore {
+            let restore = if js_claim_id.is_some() {
                 None
             } else {
                 focused
@@ -279,7 +376,9 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
             };
             state.stack.push(ModalEntry {
                 tag: modal_tag,
+                claim_id: js_claim_id,
                 restore,
+                pending_js_restore: None,
                 descendants: descendants.clone(),
             });
         }
@@ -326,7 +425,20 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
         window.refresh();
     }
 
-    if changed || pending_focus {
+    if changed || pending_focus || !popped_js_restores.is_empty() {
+        let mut js_restored = false;
+        for pending in popped_js_restores {
+            let restored =
+                crate::focus_restore::restore_focus_in_window(window, pending.snapshot, cx);
+            let _ = pending.reply.send(restored);
+            js_restored |= restored;
+        }
+        if js_restored && active.is_some() {
+            if let Some(state) = cx.global_mut::<ModalFocusState>().0.get_mut(&window_id) {
+                state.pending_focus = false;
+            }
+            return true;
+        }
         if let Some(snapshot) = restore {
             let focus_stayed_in_modal_or_cleared = focused
                 .as_ref()
@@ -343,7 +455,7 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
             }
         }
         if active.is_some() {
-            if focused_in_modal {
+            if focused_real_target_in_modal {
                 if let Some(state) = cx.global_mut::<ModalFocusState>().0.get_mut(&window_id) {
                     state.pending_focus = false;
                 }
@@ -353,7 +465,9 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
                 // background inputs blur immediately without dropping Escape /
                 // topKeyDown delivery.
                 if let Some(fallback_handle) = fallback {
-                    fallback_handle.focus(window, cx);
+                    if !fallback_handle.is_focused(window) {
+                        fallback_handle.focus(window, cx);
+                    }
                 }
                 if let Some(state) = cx.global_mut::<ModalFocusState>().0.get_mut(&window_id) {
                     state.pending_focus = false;
@@ -365,7 +479,9 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
                 .cloned()
             {
                 let using_fallback_only = tab_targets.is_empty() && programmatic_targets.is_empty();
-                target.focus(window, cx);
+                if !target.is_focused(window) {
+                    target.focus(window, cx);
+                }
                 if using_fallback_only && has_uninitialized_target {
                     window.on_next_frame(sync_modal_focus);
                     window.refresh();

@@ -190,6 +190,23 @@ test('DesktopWindow.saveFocus({ takeModalRestore: true }) owns modal restoration
     'restored:true',
   );
   expect((await app.focusReadout())?.focusedTag).toBe(tabZeroTag);
+
+  // Same-commit useLayoutEffect cleanup restore when closing a JS-owned Modal
+  // must flush ModalFocusState and succeed immediately without returning false.
+  await app.getByTestId('btn-open-modal-layout-restore').click();
+  await desktopExpect(app.getByTestId('empty-modal-body')).toBeVisible();
+  expect(await waitForText('save-restore-status', 'layout-saved:true')).toBe(
+    'layout-saved:true',
+  );
+  await app.press('escape');
+  await app.waitForIdle();
+  expect(await waitForText('modal-status', 'open=false closes=3')).toBe(
+    'open=false closes=3',
+  );
+  expect(await waitForText('save-restore-status', 'layout-restored:true')).toBe(
+    'layout-restored:true',
+  );
+  expect((await app.focusReadout())?.focusedTag).toBe(tabZeroTag);
 });
 
 test('role="menuitem" does not synthesize click on Enter/Space, and suppressKeyActivation guards button Enter activation', async () => {
