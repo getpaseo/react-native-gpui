@@ -23,6 +23,7 @@ import {
   scaffoldDesktop,
   signCollectedNodeAddons,
   stageBundle,
+  stripReleaseBinary,
 } from './commands.js';
 
 // The repository root by lookup, not by counting parents: this file sits at a
@@ -864,4 +865,76 @@ test('packaging copies Cargo dSYM contents without retaining its build-tree syml
   expect(
     fs.readFileSync(nodePath.join(outDir, 'app.dSYM', dwarf), 'utf8'),
   ).toBe('debug symbols');
+});
+
+test('stripReleaseBinary strips by default and skips stripping with --keep-symbols or RN_GPUI_KEEP_SYMBOLS=1', () => {
+  const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), 'rn-gpui-strip-'));
+  temporaryRoots.push(root);
+  const crateDir = nodePath.join(root, 'desktop');
+  const release = nodePath.join(crateDir, 'target/release');
+  fs.mkdirSync(release, { recursive: true });
+  const binary = nodePath.join(release, 'my-app');
+  fs.writeFileSync(binary, 'macho-binary');
+
+  const calls = [];
+  const exec = (command, args) => calls.push([command, ...args]);
+
+  // Default behavior strips local symbols on macOS/Linux.
+  const strippedDefault = stripReleaseBinary({
+    crateDir,
+    binaryName: 'my-app',
+    env: {},
+    platform: 'darwin',
+    exec,
+  });
+  expect(strippedDefault).toBe(true);
+  expect(calls).toEqual([['strip', '-x', binary]]);
+
+  // --keep-symbols skips strip -x.
+  calls.length = 0;
+  const strippedFlag = stripReleaseBinary({
+    crateDir,
+    binaryName: 'my-app',
+    keepSymbols: true,
+    env: {},
+    platform: 'darwin',
+    exec,
+  });
+  expect(strippedFlag).toBe(false);
+  expect(calls).toEqual([]);
+
+  // RN_GPUI_KEEP_SYMBOLS=1 skips strip -x.
+  calls.length = 0;
+  const strippedEnv = stripReleaseBinary({
+    crateDir,
+    binaryName: 'my-app',
+    keepSymbols: false,
+    env: { RN_GPUI_KEEP_SYMBOLS: '1' },
+    platform: 'linux',
+    exec,
+  });
+  expect(strippedEnv).toBe(false);
+  expect(calls).toEqual([]);
+
+  // Unset or 0 still strips.
+  calls.length = 0;
+  const strippedZero = stripReleaseBinary({
+    crateDir,
+    binaryName: 'my-app',
+    keepSymbols: false,
+    env: { RN_GPUI_KEEP_SYMBOLS: '0' },
+    platform: 'linux',
+    exec,
+  });
+  expect(strippedZero).toBe(true);
+  expect(calls).toEqual([['strip', '-x', binary]]);
+});
+
+test('package-desktop CLI command exposes --keep-symbols option', async () => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const config = req('../react-native.config.cjs');
+  const pkgCmd = config.commands.find(cmd => cmd.name === 'package-desktop');
+  expect(pkgCmd).toBeDefined();
+  expect(pkgCmd.options.some(opt => opt.name === '--keep-symbols')).toBe(true);
 });

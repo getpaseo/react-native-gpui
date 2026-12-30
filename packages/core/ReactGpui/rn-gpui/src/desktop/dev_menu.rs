@@ -11,6 +11,8 @@ pub const OPEN_DEVTOOLS: &str = "dev:openDevTools";
 pub const ELEMENT_INSPECTOR: &str = "dev:elementInspector";
 pub const PERF_MONITOR: &str = "dev:perfMonitor";
 pub const FAST_REFRESH: &str = "dev:fastRefresh";
+pub const TOGGLE_INSPECTOR: &str = "dev:toggleInspector";
+pub const COPY_INSPECTOR_URL: &str = "dev:copyInspectorUrl";
 /// The id of the custom item at an index of `custom_items` is this and the index.
 const CUSTOM_PREFIX: &str = "dev:item:";
 pub const ACCELERATOR: &str = "secondary-d";
@@ -480,7 +482,13 @@ impl gpui::Render for DevMenuPanel {
 pub fn is_command(id: &str) -> bool {
     matches!(
         id,
-        RELOAD | OPEN_DEVTOOLS | ELEMENT_INSPECTOR | PERF_MONITOR | FAST_REFRESH
+        RELOAD
+            | OPEN_DEVTOOLS
+            | ELEMENT_INSPECTOR
+            | PERF_MONITOR
+            | FAST_REFRESH
+            | TOGGLE_INSPECTOR
+            | COPY_INSPECTOR_URL
     ) || id.starts_with(CUSTOM_PREFIX)
 }
 
@@ -515,6 +523,12 @@ pub fn perform(cx: &mut App, id: &str) {
         FAST_REFRESH => {
             let enabled = toggle(cx, "hotLoading");
             emit(cx, "gpuiDesktop:fastRefresh", json!({"enabled": enabled}));
+        }
+        TOGGLE_INSPECTOR => {
+            crate::desktop::local_inspector::toggle(cx);
+        }
+        COPY_INSPECTOR_URL => {
+            let _ = crate::desktop::local_inspector::copy_url_to_clipboard(cx);
         }
         custom => {
             let title = custom
@@ -642,6 +656,8 @@ mod tests {
             ELEMENT_INSPECTOR,
             PERF_MONITOR,
             FAST_REFRESH,
+            TOGGLE_INSPECTOR,
+            COPY_INSPECTOR_URL,
         ];
         let unique: std::collections::HashSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len());

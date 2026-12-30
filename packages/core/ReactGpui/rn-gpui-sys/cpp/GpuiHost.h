@@ -177,4 +177,15 @@ void register_gpui_event_listener(
 /// Runs the task a module posted with `rngpui::dispatchMain`. Called on the
 /// GPUI main thread.
 void rn_gpui_run_main_task(uint64_t id);
+
+/// Direct engine CDP inspector & standalone CPU profiler forwarding hooks.
+/// Safe to call from any thread without holding the host mutex; returns false
+/// / no-ops cleanly when no live engine or capability is registered.
+bool rn_gpui_cdp_inspector_supported();
+bool rn_gpui_cdp_inspector_connect(uint64_t clientId);
+void rn_gpui_cdp_inspector_send(uint64_t clientId, rust::Str utf8Json);
+void rn_gpui_cdp_inspector_disconnect(uint64_t clientId);
+bool rn_gpui_cpu_profiler_supported();
+bool rn_gpui_cpu_profiler_start(rust::Str title, int32_t samplingIntervalUs);
+void rn_gpui_cpu_profiler_stop(uint64_t requestId, rust::Str title);
 } // namespace rngpui

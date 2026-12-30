@@ -8,6 +8,7 @@ import {
   createLibrary,
   initDesktop,
   initProject,
+  packageDesktop,
   runDesktop,
 } from '../src/commands.js';
 import { autolink } from '../src/autolink.js';
@@ -73,14 +74,29 @@ if (command === 'init') {
 }
 
 if (
-  !['autolink', 'bundle', 'collect-node-addons', 'prebuilt', 'run'].includes(
-    command,
-  )
+  ![
+    'autolink',
+    'bundle',
+    'collect-node-addons',
+    'package-desktop',
+    'prebuilt',
+    'run',
+  ].includes(command)
 ) {
   console.error(
     'usage: react-native-gpui <init|init-desktop|doctor|create-library|autolink|bundle|collect-node-addons|package-desktop|prebuilt|run> [options]',
   );
   process.exit(2);
+}
+
+if (command === 'package-desktop') {
+  await packageDesktop({
+    projectRoot,
+    targets: option('--target'),
+    outDir: option('--out'),
+    keepSymbols: hasFlag('--keep-symbols'),
+  });
+  process.exit(0);
 }
 
 if (command === 'collect-node-addons') {

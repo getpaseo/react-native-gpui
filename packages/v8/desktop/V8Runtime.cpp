@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -523,14 +524,16 @@ class V8Runtime final : public jsi::Runtime {
     v8::Local<v8::ObjectTemplate> hostObjectTemplate =
         v8::ObjectTemplate::New(isolate_);
     hostObjectTemplate->SetInternalFieldCount(2);
-    hostObjectTemplate->SetHandler(v8::NamedPropertyHandlerConfiguration(
-        &hostObjectGet,
-        &hostObjectSet,
-        &hostObjectQuery,
-        nullptr,
-        &hostObjectEnumerate));
-    hostObjectTemplate->SetHandler(v8::IndexedPropertyHandlerConfiguration(
-        &hostObjectGetIndex, &hostObjectSetIndex, &hostObjectQueryIndex));
+    hostObjectTemplate->SetHandler(
+        v8::NamedPropertyHandlerConfiguration(
+            &hostObjectGet,
+            &hostObjectSet,
+            &hostObjectQuery,
+            nullptr,
+            &hostObjectEnumerate));
+    hostObjectTemplate->SetHandler(
+        v8::IndexedPropertyHandlerConfiguration(
+            &hostObjectGetIndex, &hostObjectSetIndex, &hostObjectQueryIndex));
     hostObjectTemplate_.Reset(isolate_, hostObjectTemplate);
     isolate_->AddGCEpilogueCallback(
         [](v8::Isolate*, v8::GCType, v8::GCCallbackFlags flags, void* data) {
@@ -544,6 +547,11 @@ class V8Runtime final : public jsi::Runtime {
   }
 
   ~V8Runtime() override {
+    {
+      std::lock_guard<std::mutex> lock(interruptMutex_);
+      disposing_ = true;
+      pendingInterrupts_.clear();
+    }
     stopIdleCompaction();
     codeCacheWriter_.reset();
     {
@@ -604,6 +612,42 @@ class V8Runtime final : public jsi::Runtime {
 
   bool isLockedByCurrentThread() const {
     return v8::Locker::IsLocked(isolate_);
+  }
+
+  void requestInterrupt(
+      std::function<void(v8::Isolate*, v8::Local<v8::Context>)> cb) {
+    if (!cb) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(interruptMutex_);
+    if (disposing_) {
+      return;
+    }
+    pendingInterrupts_.push_back(std::move(cb));
+    // Always re-arm V8's StackGuard: a previous RequestInterrupt issued while
+    // no v8::Locker was held may not have fired yet, so deduplicating the
+    // RequestInterrupt call itself could leave the currently-locked JS thread
+    // without an armed API_INTERRUPT bit.
+    isolate_->RequestInterrupt(&V8Runtime::onInterrupt, this);
+  }
+
+  static void onInterrupt(v8::Isolate* isolate, void* data) {
+    auto* self = static_cast<V8Runtime*>(data);
+    for (;;) {
+      std::function<void(v8::Isolate*, v8::Local<v8::Context>)> cb;
+      {
+        std::lock_guard<std::mutex> lock(self->interruptMutex_);
+        if (self->disposing_ || self->pendingInterrupts_.empty()) {
+          return;
+        }
+        cb = std::move(self->pendingInterrupts_.front());
+        self->pendingInterrupts_.pop_front();
+      }
+      v8::HandleScope scope(isolate);
+      v8::Local<v8::Context> ctx = self->context_.Get(isolate);
+      v8::Context::Scope contextScope(ctx);
+      cb(isolate, ctx);
+    }
   }
 
   void pumpForegroundTasks() {
@@ -857,11 +901,14 @@ class V8Runtime final : public jsi::Runtime {
     } catch (const std::exception& e) {
       std::string message =
           std::string("Exception in HostFunction: ") + e.what();
-      isolate_->ThrowException(v8::Exception::Error(
-          v8::String::NewFromUtf8(isolate_, message.c_str()).ToLocalChecked()));
+      isolate_->ThrowException(
+          v8::Exception::Error(
+              v8::String::NewFromUtf8(isolate_, message.c_str())
+                  .ToLocalChecked()));
     } catch (...) {
-      isolate_->ThrowException(v8::Exception::Error(
-          literal("Exception in HostFunction: <unknown>")));
+      isolate_->ThrowException(
+          v8::Exception::Error(
+              literal("Exception in HostFunction: <unknown>")));
     }
   }
 
@@ -1118,8 +1165,9 @@ class V8Runtime final : public jsi::Runtime {
           std::unique_ptr<v8::ScriptCompiler::CachedData> data;
           if (majorCollections_ - collectionsBeforeRun <
               kCollectionsUntilBytecodeIsDiscarded) {
-            data.reset(v8::ScriptCompiler::CreateCodeCache(
-                codeCacheScript_.Get(isolate_)));
+            data.reset(
+                v8::ScriptCompiler::CreateCodeCache(
+                    codeCacheScript_.Get(isolate_)));
           } else {
             std::fprintf(
                 stderr,
@@ -1240,36 +1288,36 @@ class V8Runtime final : public jsi::Runtime {
   jsi::PropNameID createPropNameIDFromAscii(const char* str, size_t length)
       override {
     Scope scope(*this);
-    return make<jsi::PropNameID>(
-        pointer(v8::String::NewFromOneByte(
-                    isolate_,
-                    reinterpret_cast<const uint8_t*>(str),
-                    v8::NewStringType::kInternalized,
-                    static_cast<int>(length))
-                    .ToLocalChecked()));
+    return make<jsi::PropNameID>(pointer(
+        v8::String::NewFromOneByte(
+            isolate_,
+            reinterpret_cast<const uint8_t*>(str),
+            v8::NewStringType::kInternalized,
+            static_cast<int>(length))
+            .ToLocalChecked()));
   }
   jsi::PropNameID createPropNameIDFromUtf8(const uint8_t* utf8, size_t length)
       override {
     Scope scope(*this);
-    return make<jsi::PropNameID>(
-        pointer(v8::String::NewFromUtf8(
-                    isolate_,
-                    reinterpret_cast<const char*>(utf8),
-                    v8::NewStringType::kInternalized,
-                    static_cast<int>(length))
-                    .ToLocalChecked()));
+    return make<jsi::PropNameID>(pointer(
+        v8::String::NewFromUtf8(
+            isolate_,
+            reinterpret_cast<const char*>(utf8),
+            v8::NewStringType::kInternalized,
+            static_cast<int>(length))
+            .ToLocalChecked()));
   }
   jsi::PropNameID createPropNameIDFromUtf16(
       const char16_t* utf16,
       size_t length) override {
     Scope scope(*this);
-    return make<jsi::PropNameID>(
-        pointer(v8::String::NewFromTwoByte(
-                    isolate_,
-                    reinterpret_cast<const uint16_t*>(utf16),
-                    v8::NewStringType::kInternalized,
-                    static_cast<int>(length))
-                    .ToLocalChecked()));
+    return make<jsi::PropNameID>(pointer(
+        v8::String::NewFromTwoByte(
+            isolate_,
+            reinterpret_cast<const uint16_t*>(utf16),
+            v8::NewStringType::kInternalized,
+            static_cast<int>(length))
+            .ToLocalChecked()));
   }
   jsi::PropNameID createPropNameIDFromString(const jsi::String& str) override {
     Scope scope(*this);
@@ -1343,33 +1391,35 @@ class V8Runtime final : public jsi::Runtime {
 
   jsi::String createStringFromAscii(const char* str, size_t length) override {
     Scope scope(*this);
-    return make<jsi::String>(pointer(v8::String::NewFromOneByte(
-                                         isolate_,
-                                         reinterpret_cast<const uint8_t*>(str),
-                                         v8::NewStringType::kNormal,
-                                         static_cast<int>(length))
-                                         .ToLocalChecked()));
+    return make<jsi::String>(pointer(
+        v8::String::NewFromOneByte(
+            isolate_,
+            reinterpret_cast<const uint8_t*>(str),
+            v8::NewStringType::kNormal,
+            static_cast<int>(length))
+            .ToLocalChecked()));
   }
   jsi::String createStringFromUtf8(const uint8_t* utf8, size_t length)
       override {
     Scope scope(*this);
-    return make<jsi::String>(pointer(v8::String::NewFromUtf8(
-                                         isolate_,
-                                         reinterpret_cast<const char*>(utf8),
-                                         v8::NewStringType::kNormal,
-                                         static_cast<int>(length))
-                                         .ToLocalChecked()));
+    return make<jsi::String>(pointer(
+        v8::String::NewFromUtf8(
+            isolate_,
+            reinterpret_cast<const char*>(utf8),
+            v8::NewStringType::kNormal,
+            static_cast<int>(length))
+            .ToLocalChecked()));
   }
   jsi::String createStringFromUtf16(const char16_t* utf16, size_t length)
       override {
     Scope scope(*this);
-    return make<jsi::String>(
-        pointer(v8::String::NewFromTwoByte(
-                    isolate_,
-                    reinterpret_cast<const uint16_t*>(utf16),
-                    v8::NewStringType::kNormal,
-                    static_cast<int>(length))
-                    .ToLocalChecked()));
+    return make<jsi::String>(pointer(
+        v8::String::NewFromTwoByte(
+            isolate_,
+            reinterpret_cast<const uint16_t*>(utf16),
+            v8::NewStringType::kNormal,
+            static_cast<int>(length))
+            .ToLocalChecked()));
   }
   std::string utf8(const jsi::String& str) override {
     Scope scope(*this);
@@ -1907,6 +1957,10 @@ class V8Runtime final : public jsi::Runtime {
   v8::Global<v8::ObjectTemplate> hostObjectTemplate_;
   FinalizedNode* finalizedHead_ = nullptr;
   std::function<void(v8::Isolate*, v8::Local<v8::Context>)> beforeDisposeHook_;
+  std::mutex interruptMutex_;
+  std::deque<std::function<void(v8::Isolate*, v8::Local<v8::Context>)>>
+      pendingInterrupts_;
+  bool disposing_ = false;
   ActivePressurePolicy activePressurePolicy_;
   std::shared_ptr<IdleCompactionState> idleState_;
   std::thread idleThread_;
@@ -1950,6 +2004,12 @@ void setForegroundTaskHook(jsi::Runtime& runtime, std::function<void()> hook) {
 
 bool isV8LockedByCurrentThread(jsi::Runtime& runtime) {
   return static_cast<V8Runtime&>(runtime).isLockedByCurrentThread();
+}
+
+void requestV8Interrupt(
+    jsi::Runtime& runtime,
+    std::function<void(v8::Isolate*, v8::Local<v8::Context>)> callback) {
+  static_cast<V8Runtime&>(runtime).requestInterrupt(std::move(callback));
 }
 
 void notifyMemoryPressure(jsi::Runtime& runtime, bool critical) {

@@ -417,6 +417,15 @@ pub mod ffi {
         /// can skip formatting a message nobody reads.
         fn rn_gpui_log_enabled(level: i32) -> bool;
         fn rn_gpui_on_surface_stopped(surface_id: i32);
+        /// A raw CDP JSON message emitted by the active JS engine for a direct
+        /// inspector session.
+        fn rn_gpui_cdp_on_message(client_id: u64, json: &str);
+        /// The active JS runtime detached a direct CDP session (reload or
+        /// shutdown).
+        fn rn_gpui_cdp_on_detached(client_id: u64);
+        /// A standalone JS CPU profile finished stopping (`json` is empty on
+        /// error or reload).
+        fn rn_gpui_cpu_profiler_on_done(request_id: u64, json: &str);
     }
 
     extern "Rust" {
@@ -728,6 +737,13 @@ pub mod ffi {
             timestamp: f64,
         );
         fn set_scroll_offset(self: &GpuiHost, tag: i32, x: f32, y: f32);
+        fn rn_gpui_cdp_inspector_supported() -> bool;
+        fn rn_gpui_cdp_inspector_connect(client_id: u64) -> bool;
+        fn rn_gpui_cdp_inspector_send(client_id: u64, utf8_json: &str);
+        fn rn_gpui_cdp_inspector_disconnect(client_id: u64);
+        fn rn_gpui_cpu_profiler_supported() -> bool;
+        fn rn_gpui_cpu_profiler_start(title: &str, sampling_interval_us: i32) -> bool;
+        fn rn_gpui_cpu_profiler_stop(request_id: u64, title: &str);
     }
 }
 
@@ -833,6 +849,30 @@ pub type FontLoadHandler = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
 pub type TextImageHandler = Box<dyn Fn(&str, &str, f64, u32) -> String + Send + Sync>;
 pub static FONT_LOAD_HANDLER: OnceLock<FontLoadHandler> = OnceLock::new();
 pub static TEXT_IMAGE_HANDLER: OnceLock<TextImageHandler> = OnceLock::new();
+pub type CdpMessageHandler = Box<dyn Fn(u64, String) + Send + Sync>;
+pub static CDP_MESSAGE_HANDLER: OnceLock<CdpMessageHandler> = OnceLock::new();
+pub type CdpDetachedHandler = Box<dyn Fn(u64) + Send + Sync>;
+pub static CDP_DETACHED_HANDLER: OnceLock<CdpDetachedHandler> = OnceLock::new();
+pub type CpuProfilerDoneHandler = Box<dyn Fn(u64, String) + Send + Sync>;
+pub static CPU_PROFILER_DONE_HANDLER: OnceLock<CpuProfilerDoneHandler> = OnceLock::new();
+
+fn rn_gpui_cdp_on_message(client_id: u64, json: &str) {
+    if let Some(handler) = CDP_MESSAGE_HANDLER.get() {
+        handler(client_id, json.to_string());
+    }
+}
+
+fn rn_gpui_cdp_on_detached(client_id: u64) {
+    if let Some(handler) = CDP_DETACHED_HANDLER.get() {
+        handler(client_id);
+    }
+}
+
+fn rn_gpui_cpu_profiler_on_done(request_id: u64, json: &str) {
+    if let Some(handler) = CPU_PROFILER_DONE_HANDLER.get() {
+        handler(request_id, json.to_string());
+    }
+}
 
 fn rn_gpui_load_font(family: &str, uri: &str) -> bool {
     FONT_LOAD_HANDLER

@@ -1106,6 +1106,9 @@ mod tests {
         match &with[0] {
             MenuNode::Submenu(submenu) => {
                 assert_eq!(submenu.label, "Developer");
+                #[cfg(feature = "local-inspector")]
+                assert_eq!(submenu.items.len(), 8);
+                #[cfg(not(feature = "local-inspector"))]
                 assert_eq!(submenu.items.len(), 5);
             }
             other => panic!("expected a submenu, got {other:?}"),

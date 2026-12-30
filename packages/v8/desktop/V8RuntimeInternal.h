@@ -67,6 +67,13 @@ void setForegroundTaskHook(
 // Returns true when the calling thread currently holds the V8 isolate lock.
 bool isV8LockedByCurrentThread(facebook::jsi::Runtime& runtime);
 
+// Requests V8 to invoke `callback` on the JS thread at the next interrupt
+// check, without acquiring `v8::Locker`. Safe to call from any thread while JS
+// is running; no-op once runtime teardown begins.
+void requestV8Interrupt(
+    facebook::jsi::Runtime& runtime,
+    std::function<void(v8::Isolate*, v8::Local<v8::Context>)> callback);
+
 // Hints V8 to compact and reclaim slack heap pages. Must be called safely on
 // the JS thread (acquires the V8 isolate lock internally).
 void notifyMemoryPressure(facebook::jsi::Runtime& runtime, bool critical);

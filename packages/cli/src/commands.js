@@ -1686,6 +1686,19 @@ export function signCollectedNodeAddons({
 }
 
 /**
+ * Whether `package-desktop` should skip stripping local symbols from the
+ * packaged release binary (`--keep-symbols` or `RN_GPUI_KEEP_SYMBOLS=1`).
+ */
+export function shouldKeepSymbols({
+  keepSymbols = false,
+  env = process.env,
+} = {}) {
+  if (keepSymbols === true) return true;
+  const value = env?.RN_GPUI_KEEP_SYMBOLS;
+  return value === '1' || value === 'true';
+}
+
+/**
  * Strip the symbol table from the release binary, once its debug info is safe.
  *
  * Cargo's own `strip = "symbols"` runs inside the linker, before `dsymutil`, so
@@ -1693,19 +1706,32 @@ export function signCollectedNodeAddons({
  * before the packager copies the binary — gets both: a 10 MB smaller binary and
  * a debug file that can symbolize a crash.
  */
-function stripReleaseBinary({ crateDir, binaryName }) {
+export function stripReleaseBinary({
+  crateDir,
+  binaryName,
+  keepSymbols = false,
+  env = process.env,
+  platform = process.platform,
+  exec = execFileSync,
+}) {
   const binary = path.join(targetProfileDir(crateDir, 'release'), binaryName);
-  if (!fs.existsSync(binary)) return;
+  if (!fs.existsSync(binary)) return false;
+  if (shouldKeepSymbols({ keepSymbols, env })) {
+    console.log(`keeping symbols in ${path.basename(binary)}`);
+    return false;
+  }
   try {
-    if (process.platform === 'win32') return; // The linker already omits it.
+    if (platform === 'win32') return false; // The linker already omits it.
     // `-x` removes every symbol that is not exported, which is the 10 MB the
     // symbol table costs. `-S` only removes debug info and leaves the table.
-    execFileSync('strip', ['-x', binary], { stdio: 'inherit' });
+    exec('strip', ['-x', binary], { stdio: 'inherit' });
     console.log(`stripped symbols from ${path.basename(binary)}`);
+    return true;
   } catch {
     console.log(
       `could not strip ${path.basename(binary)}; the package will be larger`,
     );
+    return false;
   }
 }
 
@@ -1818,6 +1844,7 @@ export async function packageDesktop({
   projectRoot = process.cwd(),
   targets,
   outDir,
+  keepSymbols = false,
 } = {}) {
   projectRoot = path.resolve(projectRoot);
   const config = loadDesktopConfig(projectRoot, process.platform);
@@ -1859,7 +1886,7 @@ export async function packageDesktop({
   // Cargo owns the packed debug output and its symlink in the profile directory.
   // Replacing that symlink with a directory makes the next Cargo build fail.
   // Keep its output intact and copy the symbols after packaging.
-  stripReleaseBinary({ crateDir, binaryName });
+  stripReleaseBinary({ crateDir, binaryName, keepSymbols });
 
   // 2. Icons, from the one PNG the config names.
   const icons = generateIcons(config, { crateDir, projectRoot });
