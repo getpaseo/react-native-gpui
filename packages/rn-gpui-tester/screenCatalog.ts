@@ -360,6 +360,12 @@ export const screens = [
     fixture: 'OutlineRadiusFixture',
   },
   {
+    id: 'focus-primitives',
+    title: 'Focus and hover primitives',
+    group: 'Input',
+    fixture: 'FocusPrimitivesFixture',
+  },
+  {
     id: 'masked-view',
     title: 'Masked view',
     group: 'Views',

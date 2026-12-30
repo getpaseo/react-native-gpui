@@ -307,12 +307,24 @@ describe('Pressable.desktop', () => {
     expect(onFocus).toHaveBeenCalledTimes(1);
     expect(states.at(-1).focused).toBe(false);
 
+    // Null or targetless synthetic events must not flip focused state.
+    lastNativePressableProps.onFocus(undefined);
+    expect(states.at(-1).focused).toBe(false);
+    lastNativePressableProps.onFocus({ nativeEvent: {} });
+    expect(states.at(-1).focused).toBe(false);
+
     // Direct focus sets focused, and disabled suppresses it.
     lastNativePressableProps.onFocus({
       target: parent,
       currentTarget: parent,
       nativeEvent: { target: 1, focusVisible: false },
     });
+    expect(states.at(-1).focused).toBe(true);
+
+    // Null or targetless blur events must not clear focused state.
+    lastNativePressableProps.onBlur(undefined);
+    expect(states.at(-1).focused).toBe(true);
+    lastNativePressableProps.onBlur({ nativeEvent: {} });
     expect(states.at(-1).focused).toBe(true);
 
     mounted.rerender({
@@ -330,7 +342,7 @@ describe('Pressable.desktop', () => {
 });
 
 describe('View.desktop tabIndex forwarding', () => {
-  test('preserves tabIndex={-1} and tabIndex={0} with focusable={true}', () => {
+  test('preserves tabIndex={-1} and tabIndex={0} without clobbering focusable', () => {
     const View = loadDesktopModule(
       'src-gpui/Libraries/Components/View/View.desktop.js',
       {
@@ -352,11 +364,11 @@ describe('View.desktop tabIndex forwarding', () => {
 
     mountComponent(View, { tabIndex: -1 });
     expect(lastNativeViewProps.tabIndex).toBe(-1);
-    expect(lastNativeViewProps.focusable).toBe(true);
+    expect(lastNativeViewProps.focusable).toBeUndefined();
 
     mountComponent(View, { tabIndex: 0 });
     expect(lastNativeViewProps.tabIndex).toBe(0);
-    expect(lastNativeViewProps.focusable).toBe(true);
+    expect(lastNativeViewProps.focusable).toBeUndefined();
 
     mountComponent(View, { focusable: false });
     expect(lastNativeViewProps.tabIndex).toBeUndefined();

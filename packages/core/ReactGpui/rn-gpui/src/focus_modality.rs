@@ -16,13 +16,18 @@ use std::collections::HashMap;
 
 pub(crate) const DEFAULT_FOCUS_RING_COLOR: u32 = 0xff60a5fa;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeySuppression {
+    pub tab: bool,
+    pub shift_tab: bool,
+    pub enter_activation: bool,
+    pub space_activation: bool,
+}
+
 #[derive(Default)]
 struct WindowFocusState {
     keyboard_navigation: bool,
-    suppress_tab: bool,
-    suppress_shift_tab: bool,
-    suppress_enter_activation: bool,
-    suppress_space_activation: bool,
+    suppressions: HashMap<u64, KeySuppression>,
     focus_ring_color: Option<u32>,
     pending_override: Option<(WeakFocusHandle, bool)>,
 }
@@ -174,36 +179,35 @@ pub(crate) fn resolve_on_focus(
     state.keyboard_navigation
 }
 
-pub(crate) fn set_tab_navigation_suppressed(
+pub(crate) fn add_key_suppression(
     window_id: WindowId,
-    tab: bool,
-    shift_tab: bool,
+    token: u64,
+    suppression: KeySuppression,
     cx: &mut App,
 ) {
     let state = state_for(cx, window_id);
-    state.suppress_tab = tab;
-    state.suppress_shift_tab = shift_tab;
+    state.suppressions.insert(token, suppression);
 }
 
-pub(crate) fn set_key_activation_suppressed(
-    window_id: WindowId,
-    enter: bool,
-    space: bool,
-    cx: &mut App,
-) {
-    let state = state_for(cx, window_id);
-    state.suppress_enter_activation = enter;
-    state.suppress_space_activation = space;
+pub(crate) fn remove_key_suppression(window_id: WindowId, token: u64, cx: &mut App) {
+    if !cx.has_global::<FocusModalityState>() {
+        return;
+    }
+    if let Some(state) = cx.global_mut::<FocusModalityState>().0.get_mut(&window_id) {
+        state.suppressions.remove(&token);
+    }
 }
 
 pub(crate) fn is_key_activation_suppressed(window: &Window, key: &str, cx: &App) -> bool {
     let window_id = window.window_handle().window_id();
     cx.try_global::<FocusModalityState>()
         .and_then(|map| map.0.get(&window_id))
-        .is_some_and(|state| match key {
-            "enter" => state.suppress_enter_activation,
-            "space" => state.suppress_space_activation,
-            _ => false,
+        .is_some_and(|state| {
+            state.suppressions.values().any(|s| match key {
+                "enter" => s.enter_activation,
+                "space" => s.space_activation,
+                _ => false,
+            })
         })
 }
 
@@ -212,11 +216,10 @@ pub(crate) fn is_tab_navigation_suppressed(window: &Window, shift: bool, cx: &Ap
     cx.try_global::<FocusModalityState>()
         .and_then(|map| map.0.get(&window_id))
         .is_some_and(|state| {
-            if shift {
-                state.suppress_shift_tab
-            } else {
-                state.suppress_tab
-            }
+            state
+                .suppressions
+                .values()
+                .any(|s| if shift { s.shift_tab } else { s.tab })
         })
 }
 

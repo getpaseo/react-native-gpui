@@ -10,11 +10,17 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 const listeners = new Map();
 const state = { value: null };
-const windowSetTabNavigationSuppressed = vi.fn(async () => undefined);
-const windowSetKeyActivationSuppressed = vi.fn(async () => undefined);
-const windowSaveFocusSync = vi.fn(() => null);
+const windowAddKeySuppression = vi.fn(async () => undefined);
+const windowRemoveKeySuppression = vi.fn(async () => undefined);
+const windowSaveFocusSync = vi.fn(() => ({
+  hasTarget: false,
+  tag: 0,
+  instanceId: 0,
+  focusVisible: false,
+  claimId: 0,
+}));
+const windowDiscardSavedFocusSync = vi.fn(() => undefined);
 const windowRestoreFocus = vi.fn(async () => false);
-const windowBlurFocus = vi.fn(async () => undefined);
 
 vi.mock('react-native', () => ({
   DeviceEventEmitter: {
@@ -32,13 +38,13 @@ vi.mock('react-native', () => ({
 vi.mock('./src-gpui/src/private/specs/NativeGpuiWindows', () => ({
   default: {
     windowGetStateSync: () => state.value,
-    windowSetTabNavigationSuppressed: (...args) =>
-      windowSetTabNavigationSuppressed(...args),
-    windowSetKeyActivationSuppressed: (...args) =>
-      windowSetKeyActivationSuppressed(...args),
+    windowAddKeySuppression: (...args) => windowAddKeySuppression(...args),
+    windowRemoveKeySuppression: (...args) =>
+      windowRemoveKeySuppression(...args),
     windowSaveFocusSync: (...args) => windowSaveFocusSync(...args),
+    windowDiscardSavedFocusSync: (...args) =>
+      windowDiscardSavedFocusSync(...args),
     windowRestoreFocus: (...args) => windowRestoreFocus(...args),
-    windowBlurFocus: (...args) => windowBlurFocus(...args),
   },
 }));
 
@@ -137,13 +143,19 @@ let useWindowFocus;
 
 beforeEach(async () => {
   listeners.clear();
-  windowSetTabNavigationSuppressed.mockClear();
-  windowSetKeyActivationSuppressed.mockClear();
+  windowAddKeySuppression.mockClear();
+  windowRemoveKeySuppression.mockClear();
   windowSaveFocusSync.mockReset();
-  windowSaveFocusSync.mockReturnValue(null);
+  windowSaveFocusSync.mockReturnValue({
+    hasTarget: false,
+    tag: 0,
+    instanceId: 0,
+    focusVisible: false,
+    claimId: 0,
+  });
+  windowDiscardSavedFocusSync.mockClear();
   windowRestoreFocus.mockReset();
   windowRestoreFocus.mockResolvedValue(false);
-  windowBlurFocus.mockClear();
   state.value = windowState();
   ({ DesktopWindow, useWindowState, useWindowFocus } =
     await import('./src-gpui/src/private/desktop/windows'));
@@ -186,217 +198,132 @@ describe('useWindowFocus', () => {
   });
 });
 
-describe('DesktopWindow.suppressTabNavigation', () => {
-  test('is a no-op when neither tab nor shiftTab is requested', () => {
+describe('DesktopWindow key suppression', () => {
+  test('is a no-op when no keys are requested', () => {
     const win = new DesktopWindow(10);
-    const sub = win.suppressTabNavigation({});
-    sub.remove();
-    expect(windowSetTabNavigationSuppressed).not.toHaveBeenCalled();
+    const s1 = win.suppressTabNavigation({});
+    const s2 = win.suppressKeyActivation({});
+    s1.remove();
+    s2.remove();
+    expect(windowAddKeySuppression).not.toHaveBeenCalled();
+    expect(windowRemoveKeySuppression).not.toHaveBeenCalled();
   });
 
-  test('ref-counts overlapping subscriptions and makes remove idempotent', () => {
+  test('allocates unique Rust-owned tokens per subscription and makes remove idempotent', () => {
     const win = new DesktopWindow(11);
-    const a = win.suppressTabNavigation({ tab: true });
-    expect(windowSetTabNavigationSuppressed).toHaveBeenLastCalledWith(
-      11,
-      true,
-      false,
-    );
-    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(1);
+    const tabSub = win.suppressTabNavigation({ tab: true });
+    const enterSub = win.suppressKeyActivation({ enter: true, space: true });
 
-    const b = win.suppressTabNavigation({ tab: true, shiftTab: true });
-    expect(windowSetTabNavigationSuppressed).toHaveBeenLastCalledWith(
-      11,
-      true,
-      true,
-    );
-    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(2);
+    expect(windowAddKeySuppression).toHaveBeenCalledTimes(2);
+    const [tabWin, tabToken, tab, shiftTab, tabEnter, tabSpace] =
+      windowAddKeySuppression.mock.calls[0];
+    expect(tabWin).toBe(11);
+    expect(tab).toBe(true);
+    expect(shiftTab).toBe(false);
+    expect(tabEnter).toBe(false);
+    expect(tabSpace).toBe(false);
 
-    // Removing a leaves b's tab and shiftTab active -> no native call.
-    a.remove();
-    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(2);
-    // Calling remove() a second time is idempotent and does not decrement b.
-    a.remove();
-    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(2);
+    const [actWin, actToken, actTab, actShiftTab, actEnter, actSpace] =
+      windowAddKeySuppression.mock.calls[1];
+    expect(actWin).toBe(11);
+    expect(actToken).not.toBe(tabToken);
+    expect(actTab).toBe(false);
+    expect(actShiftTab).toBe(false);
+    expect(actEnter).toBe(true);
+    expect(actSpace).toBe(true);
 
-    const c = win.suppressTabNavigation({ shiftTab: true });
-    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(2);
+    tabSub.remove();
+    tabSub.remove();
+    expect(windowRemoveKeySuppression).toHaveBeenCalledTimes(1);
+    expect(windowRemoveKeySuppression).toHaveBeenLastCalledWith(11, tabToken);
 
-    // Removing b drops tab to 0 while shiftTab stays active via c.
-    b.remove();
-    expect(windowSetTabNavigationSuppressed).toHaveBeenLastCalledWith(
-      11,
-      false,
-      true,
-    );
-    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(3);
-
-    // Removing c restores both to false.
-    c.remove();
-    expect(windowSetTabNavigationSuppressed).toHaveBeenLastCalledWith(
-      11,
-      false,
-      false,
-    );
-    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(4);
+    enterSub.remove();
+    expect(windowRemoveKeySuppression).toHaveBeenCalledTimes(2);
+    expect(windowRemoveKeySuppression).toHaveBeenLastCalledWith(11, actToken);
   });
 
-  test('tracks suppression counts independently per window', () => {
+  test('scopes suppression tokens to their own window id', () => {
     const win1 = new DesktopWindow(21);
     const win2 = new DesktopWindow(22);
 
-    const s1 = win1.suppressTabNavigation({ tab: true });
-    const s2 = win2.suppressTabNavigation({ tab: true });
-    expect(windowSetTabNavigationSuppressed).toHaveBeenNthCalledWith(
-      1,
-      21,
-      true,
-      false,
-    );
-    expect(windowSetTabNavigationSuppressed).toHaveBeenNthCalledWith(
-      2,
-      22,
-      true,
-      false,
-    );
-
-    s1.remove();
-    expect(windowSetTabNavigationSuppressed).toHaveBeenNthCalledWith(
-      3,
-      21,
-      false,
-      false,
-    );
-    expect(windowSetTabNavigationSuppressed).toHaveBeenCalledTimes(3);
-
-    s2.remove();
-    expect(windowSetTabNavigationSuppressed).toHaveBeenNthCalledWith(
-      4,
-      22,
-      false,
-      false,
-    );
-  });
-});
-
-describe('DesktopWindow.suppressKeyActivation', () => {
-  test('is a no-op when neither enter nor space is requested', () => {
-    const win = new DesktopWindow(30);
-    const sub = win.suppressKeyActivation({});
-    sub.remove();
-    expect(windowSetKeyActivationSuppressed).not.toHaveBeenCalled();
-  });
-
-  test('ref-counts overlapping subscriptions and makes remove idempotent', () => {
-    const win = new DesktopWindow(31);
-    const a = win.suppressKeyActivation({ enter: true });
-    expect(windowSetKeyActivationSuppressed).toHaveBeenLastCalledWith(
-      31,
-      true,
-      false,
-    );
-    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(1);
-
-    const b = win.suppressKeyActivation({ enter: true, space: true });
-    expect(windowSetKeyActivationSuppressed).toHaveBeenLastCalledWith(
-      31,
-      true,
-      true,
-    );
-    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(2);
-
-    a.remove();
-    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(2);
-    a.remove();
-    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(2);
-
-    const c = win.suppressKeyActivation({ space: true });
-    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(2);
-
-    b.remove();
-    expect(windowSetKeyActivationSuppressed).toHaveBeenLastCalledWith(
-      31,
-      false,
-      true,
-    );
-    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(3);
-
-    c.remove();
-    expect(windowSetKeyActivationSuppressed).toHaveBeenLastCalledWith(
-      31,
-      false,
-      false,
-    );
-    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(4);
-  });
-
-  test('tracks key activation suppression counts independently per window', () => {
-    const win1 = new DesktopWindow(41);
-    const win2 = new DesktopWindow(42);
-
-    const s1 = win1.suppressKeyActivation({ enter: true });
+    const s1 = win1.suppressTabNavigation({ shiftTab: true });
     const s2 = win2.suppressKeyActivation({ space: true });
-    expect(windowSetKeyActivationSuppressed).toHaveBeenNthCalledWith(
+    const t1 = windowAddKeySuppression.mock.calls[0][1];
+    const t2 = windowAddKeySuppression.mock.calls[1][1];
+    expect(windowAddKeySuppression).toHaveBeenNthCalledWith(
       1,
-      41,
+      21,
+      t1,
+      false,
       true,
       false,
+      false,
     );
-    expect(windowSetKeyActivationSuppressed).toHaveBeenNthCalledWith(
+    expect(windowAddKeySuppression).toHaveBeenNthCalledWith(
       2,
-      42,
+      22,
+      t2,
+      false,
+      false,
       false,
       true,
     );
 
     s1.remove();
-    expect(windowSetKeyActivationSuppressed).toHaveBeenNthCalledWith(
-      3,
-      41,
-      false,
-      false,
-    );
     s2.remove();
-    expect(windowSetKeyActivationSuppressed).toHaveBeenNthCalledWith(
-      4,
-      42,
-      false,
-      false,
-    );
+    expect(windowRemoveKeySuppression).toHaveBeenNthCalledWith(1, 21, t1);
+    expect(windowRemoveKeySuppression).toHaveBeenNthCalledWith(2, 22, t2);
   });
 });
 
-describe('DesktopWindow focus save/restore and blur', () => {
-  test('saves focus synchronously and restores the captured target', async () => {
+describe('DesktopWindow.saveFocus', () => {
+  test('saves focus synchronously, restores the captured target, and supports modal ownership claims', async () => {
     windowSaveFocusSync.mockReturnValue({
+      hasTarget: true,
       tag: 42,
       instanceId: 7,
       focusVisible: true,
+      claimId: 9,
     });
     windowRestoreFocus.mockResolvedValue(true);
 
     const win = new DesktopWindow(50);
-    const saved = win.saveFocus();
-    expect(windowSaveFocusSync).toHaveBeenCalledWith(50);
+    const saved = win.saveFocus({ takeModalRestore: true });
+    expect(windowSaveFocusSync).toHaveBeenCalledWith(50, true);
     expect(saved.hasTarget).toBe(true);
 
     await expect(saved.restore()).resolves.toBe(true);
-    expect(windowRestoreFocus).toHaveBeenCalledWith(50, 42, 7, true);
+    expect(windowRestoreFocus).toHaveBeenCalledWith(50, 42, 7, true, 9);
+    // Subsequent discard after restore is a no-op.
+    saved.discard();
+    expect(windowDiscardSavedFocusSync).not.toHaveBeenCalled();
+  });
+
+  test('discard releases a pending modal-restore claim idempotently', () => {
+    windowSaveFocusSync.mockReturnValue({
+      hasTarget: false,
+      tag: 0,
+      instanceId: 0,
+      focusVisible: false,
+      claimId: 12,
+    });
+
+    const win = new DesktopWindow(51);
+    const saved = win.saveFocus({ takeModalRestore: true });
+    expect(saved.hasTarget).toBe(false);
+    saved.discard();
+    saved.discard();
+    expect(windowDiscardSavedFocusSync).toHaveBeenCalledTimes(1);
+    expect(windowDiscardSavedFocusSync).toHaveBeenCalledWith(51, 12);
   });
 
   test('returns an empty SavedFocus handle when nothing is focused', async () => {
-    windowSaveFocusSync.mockReturnValue(null);
-
-    const win = new DesktopWindow(51);
+    const win = new DesktopWindow(52);
     const saved = win.saveFocus();
+    expect(windowSaveFocusSync).toHaveBeenCalledWith(52, false);
     expect(saved.hasTarget).toBe(false);
     await expect(saved.restore()).resolves.toBe(false);
     expect(windowRestoreFocus).not.toHaveBeenCalled();
-  });
-
-  test('blurFocus delegates to windowBlurFocus', async () => {
-    const win = new DesktopWindow(52);
-    await win.blurFocus();
-    expect(windowBlurFocus).toHaveBeenCalledWith(52);
+    expect(windowDiscardSavedFocusSync).not.toHaveBeenCalled();
   });
 });

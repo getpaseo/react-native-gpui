@@ -331,14 +331,13 @@ Suppresses native accessibility click synthesis on unmodified `Enter` and/or `Sp
 
 ---
 
-### `saveFocus()` / `blurFocus()`
+### `saveFocus()`
 
 ```tsx
-saveFocus(): SavedFocus;
-blurFocus(): Promise<void>;
+saveFocus(options?: { takeModalRestore?: boolean }): SavedFocus;
 ```
 
-`saveFocus()` captures the view currently holding keyboard focus in this window (along with its `focusVisible` modality) synchronously from the focus mirror, before a modal or overlay shifts focus. Call `saved.restore()` on close to return focus to that view instance if it is still mounted, visible, enabled, and not behind an active modal (resolving to `true` when focus is restored, or `false` otherwise). `blurFocus()` clears keyboard focus in the window without moving focus to another view.
+Captures the view currently holding keyboard focus in this window (along with its `focusVisible` modality) synchronously from the focus mirror, before a modal or overlay shifts focus. Call `saved.restore()` on close to return focus to that view instance if it is still mounted, visible, enabled, and not behind an active modal (resolving to `true` when focus is restored, or `false` otherwise), or `saved.discard()` to release any claim without restoring. Pass `{ takeModalRestore: true }` before mounting a `<Modal>` when JavaScript manages focus restoration on close (`restore()`, `discard()`, or focusing a custom target) so automatic modal-close restoration does not race with it.
 
 ---
 

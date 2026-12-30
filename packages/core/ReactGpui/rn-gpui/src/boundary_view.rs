@@ -898,6 +898,7 @@ fn finish_node_render(
     let (
         decoration,
         control_area,
+        is_modal_container,
         needs_focus_setup,
         hidden_by_active_modal,
         pending_focus,
@@ -910,17 +911,28 @@ fn finish_node_render(
         let decoration = node.decoration(cx);
         let control_area = node.window_control_area();
         let has_accessibility_focus_target = node.has_accessibility_focus_target();
-        let deferred_focus =
-            node.focus_handle.is_none() && !accessibility_active && node.defers_focus_handle();
+        let is_modal_container = node.view.accessibility_modal
+            || crate::extensions::component_portal(&node.component, &node.extension_props)
+                .is_some_and(|portal| portal.visible);
+        let deferred_focus = node.focus_handle.is_none()
+            && !accessibility_active
+            && !is_modal_container
+            && node.defers_focus_handle();
         let needs_focus_setup = (node.focusable
             || node.view.accessibility_has_escape_listener
-            || has_accessibility_focus_target)
+            || has_accessibility_focus_target
+            || is_modal_container)
             && !deferred_focus;
-        let hidden_by_active_modal = crate::accessibility::hidden_by_active_modal(tag, cx);
+        let hidden_by_active_modal = crate::accessibility::hidden_by_active_modal(
+            window.window_handle().window_id(),
+            tag,
+            cx,
+        );
         let pending_focus = node.pending_text_input_focus;
         (
             decoration,
             control_area,
+            is_modal_container,
             needs_focus_setup,
             hidden_by_active_modal,
             pending_focus,
@@ -971,7 +983,12 @@ fn finish_node_render(
             // When an interactive component supplies an external `FocusHandle`,
             // its embedded GPUI view owns `track_focus` and `handle_input`.
             if !uses_external_focus {
-                if accessibility_active || is_scroll || is_text_input || interactive.is_some() {
+                if accessibility_active
+                    || is_scroll
+                    || is_text_input
+                    || interactive.is_some()
+                    || is_modal_container
+                {
                     element = element.track_focus(&handle);
                     if let Some(component) = interactive {
                         element = element.child(crate::extensions::interactive::input_surface(
@@ -2116,7 +2133,17 @@ fn handle_node_key_down(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (is_target, component, accessible, role, shallow, escape_target, frame_hook, interactive) = {
+    let (
+        is_target,
+        component,
+        accessible,
+        has_explicit_role,
+        role,
+        shallow,
+        escape_target,
+        frame_hook,
+        interactive,
+    ) = {
         let tree_ref = tree.borrow();
         let Some(node) = tree_ref.nodes.get(&tag) else {
             return;
@@ -2129,6 +2156,7 @@ fn handle_node_key_down(
             is_target,
             node.component.clone(),
             node.view.accessible,
+            !node.view.accessibility_role.is_empty(),
             node.accessibility_role(),
             node.component_node_shallow(),
             tree_ref.accessibility_escape_target(tag),
@@ -2194,18 +2222,18 @@ fn handle_node_key_down(
         )
         && component != "TextInput"
         && !crate::extensions::interactive::focused_takes_text(window, cx)
-        && (accessible
-            || matches!(
-                role,
-                Some(
-                    Role::Button
-                        | Role::DefaultButton
-                        | Role::CheckBox
-                        | Role::RadioButton
-                        | Role::Switch
-                        | Role::Link
-                )
-            ))
+        && match role {
+            Some(
+                Role::Button
+                | Role::DefaultButton
+                | Role::CheckBox
+                | Role::RadioButton
+                | Role::Switch
+                | Role::Link
+                | Role::Tab,
+            ) => true,
+            _ => accessible && !has_explicit_role,
+        }
     {
         let activated = crate::extensions::component_renderer(&component).is_some_and(|renderer| {
             let handle = crate::extensions::StoreHandle::new(store.clone());

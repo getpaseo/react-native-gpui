@@ -1,9 +1,10 @@
 use crate::{
+    focus_restore::SavedFocusSnapshot,
     node_tree::{notify_tags, NodeTree},
     store::StoreGlobal,
 };
-use gpui::{App, FocusHandle, Global, Window};
-use std::collections::HashSet;
+use gpui::{App, FocusHandle, Global, Window, WindowId};
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub(crate) fn debug_a11y_tree_enabled() -> bool {
@@ -11,26 +12,47 @@ pub(crate) fn debug_a11y_tree_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("RN_GPUI_DEBUG_A11Y_TREE").is_some())
 }
 
-#[derive(Default)]
-struct ModalFocusState {
-    active: Option<i32>,
-    visible: HashSet<i32>,
+struct ModalEntry {
+    tag: i32,
+    restore: Option<SavedFocusSnapshot>,
     descendants: HashSet<i32>,
-    restore: Option<(i32, FocusHandle, bool)>,
+}
+
+#[derive(Default)]
+struct WindowModalFocusState {
+    stack: Vec<ModalEntry>,
+    visible: HashSet<i32>,
     pending_focus: bool,
 }
+
+impl WindowModalFocusState {
+    fn active(&self) -> Option<i32> {
+        self.stack.last().map(|entry| entry.tag)
+    }
+}
+
+#[derive(Default)]
+struct ModalFocusState(HashMap<WindowId, WindowModalFocusState>);
 impl Global for ModalFocusState {}
 
-pub(crate) fn hidden_by_active_modal(tag: i32, cx: &App) -> bool {
+pub(crate) fn hidden_by_active_modal(window_id: WindowId, tag: i32, cx: &App) -> bool {
     cx.try_global::<ModalFocusState>()
-        .is_some_and(|state| state.active.is_some() && !state.visible.contains(&tag))
+        .and_then(|map| map.0.get(&window_id))
+        .is_some_and(|state| state.active().is_some() && !state.visible.contains(&tag))
+}
+
+pub(crate) fn forget_window(window_id: WindowId, cx: &mut App) {
+    if cx.has_global::<ModalFocusState>() {
+        cx.global_mut::<ModalFocusState>().0.remove(&window_id);
+    }
 }
 
 fn collect_modal(
     tree: &NodeTree,
     tag: i32,
     tags: &mut HashSet<i32>,
-    focus: &mut Vec<FocusHandle>,
+    tab_targets: &mut Vec<FocusHandle>,
+    programmatic_targets: &mut Vec<FocusHandle>,
     has_pending_focus: &mut bool,
     has_uninitialized_target: &mut bool,
 ) {
@@ -48,9 +70,13 @@ fn collect_modal(
         if node.pending_text_input_focus == Some(true) {
             *has_pending_focus = true;
         }
-        if node.view.accessibility_responds_to_interaction && node.allows_tab_stop() {
+        if node.view.accessibility_responds_to_interaction {
             if let Some(handle) = node.accessibility_focus_handle() {
-                focus.push(handle);
+                if node.allows_tab_stop() {
+                    tab_targets.push(handle);
+                } else {
+                    programmatic_targets.push(handle);
+                }
             } else {
                 *has_uninitialized_target = true;
             }
@@ -61,7 +87,8 @@ fn collect_modal(
             tree,
             child,
             tags,
-            focus,
+            tab_targets,
+            programmatic_targets,
             has_pending_focus,
             has_uninitialized_target,
         );
@@ -70,44 +97,71 @@ fn collect_modal(
 
 /// Called after the mount/render transaction, while no RN entity is leased.
 pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
+    let _ = sync_modal_focus_if_needed(window, cx);
+}
+
+/// Runs `sync_modal_focus` and returns `true` when modal visibility or focus
+/// changed so forced-draw test harnesses (which do not run compositor
+/// `on_next_frame` callbacks) can flush one follow-up frame.
+pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> bool {
     let Some(store) = cx.try_global::<StoreGlobal>().map(|store| store.0.clone()) else {
-        return;
+        return false;
     };
+    let window_id = window.window_handle().window_id();
     let tree_rc = store.read(cx).tree.clone();
     let (
+        visible_modals,
         active,
         descendants,
         visible,
-        targets,
+        tab_targets,
+        programmatic_targets,
         fallback,
         focused,
         has_pending_focus,
         has_uninitialized_target,
     ) = {
-        let store = store.read(cx);
+        let store_ref = store.read(cx);
         #[cfg(feature = "visual-capture")]
         if debug_a11y_tree_enabled() {
             log::info!(
                 "[accessibility] sync modal tags={:?}",
-                store.accessibility_modal_tags
+                store_ref.accessibility_modal_tags
             );
         }
-        if store.accessibility_modal_tags.is_empty()
-            && cx
-                .try_global::<ModalFocusState>()
-                .is_none_or(|state| state.active.is_none())
-        {
-            return;
+        let has_window_state = cx
+            .try_global::<ModalFocusState>()
+            .and_then(|map| map.0.get(&window_id))
+            .is_some_and(|state| state.active().is_some());
+        if store_ref.accessibility_modal_tags.is_empty() && !has_window_state {
+            return false;
         }
         let tree = tree_rc.borrow();
-        let active = store.accessibility_modal_tags.iter().rev().find_map(|tag| {
-            tree.nodes
-                .get(tag)
-                .filter(|node| !node.view.display_none && !node.view.accessibility_hidden)
-                .map(|_| *tag)
-        });
+        let node_in_window = |node: &crate::node_view::RNNode| {
+            store_ref
+                .window_for(node.surface_id)
+                .unwrap_or(store_ref.window)
+                .window_id()
+                == window_id
+        };
+        let visible_modals: Vec<i32> = store_ref
+            .accessibility_modal_tags
+            .iter()
+            .filter_map(|tag| {
+                tree.nodes
+                    .get(tag)
+                    .filter(|node| {
+                        node_in_window(node)
+                            && !node.view.display_none
+                            && !node.view.accessibility_hidden
+                    })
+                    .map(|_| *tag)
+            })
+            .collect();
+        let active = visible_modals.last().copied();
         let mut descendants = HashSet::new();
-        let mut targets = Vec::new();
+        let mut tab_targets = Vec::new();
+        let mut programmatic_targets = Vec::new();
         let mut visible = HashSet::new();
         let mut fallback = None;
         let mut has_pending_focus = false;
@@ -117,13 +171,17 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
                 &tree,
                 modal_tag,
                 &mut descendants,
-                &mut targets,
+                &mut tab_targets,
+                &mut programmatic_targets,
                 &mut has_pending_focus,
                 &mut has_uninitialized_target,
             );
             visible.clone_from(&descendants);
             if let Some(modal) = tree.nodes.get(&modal_tag) {
                 fallback = modal.accessibility_focus_handle();
+                if fallback.is_none() {
+                    has_uninitialized_target = true;
+                }
                 let mut parent = modal.parent;
                 while let Some(p) = parent {
                     let Some(node) = tree.nodes.get(&p) else {
@@ -134,53 +192,129 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
                 }
             }
         }
-        let focused = tree.nodes.iter().find_map(|(tag, node)| {
+        let focused = tree.nodes.iter().find_map(|(&tag, node)| {
+            if !node_in_window(node) {
+                return None;
+            }
             node.accessibility_focus_handle()
                 .filter(|handle| handle.is_focused(window))
-                .map(|handle| (*tag, handle, node.focus_visible.get()))
+                .map(|_| {
+                    let snapshot = node.takes_focus().then_some(SavedFocusSnapshot {
+                        tag,
+                        instance_id: node.focus_instance_id,
+                        focus_visible: node.focus_visible.get(),
+                    });
+                    (tag, snapshot)
+                })
         });
         (
+            visible_modals,
             active,
             descendants,
             visible,
-            targets,
+            tab_targets,
+            programmatic_targets,
             fallback,
             focused,
             has_pending_focus,
             has_uninitialized_target,
         )
     };
-    if cx.try_global::<ModalFocusState>().is_none() {
-        cx.set_global(ModalFocusState::default());
-    }
+
+    let visible_modal_set: HashSet<i32> = visible_modals.iter().copied().collect();
     let focused_in_modal = focused
         .as_ref()
-        .is_some_and(|(tag, _, _)| descendants.contains(tag));
-    let state = cx.global_mut::<ModalFocusState>();
-    let changed = state.active != active;
-    let tree_changed = state.visible != visible;
-    let prev_descendants = std::mem::replace(&mut state.descendants, descendants.clone());
-    if changed && state.active.is_none() && active.is_some() {
-        state.restore = focused
-            .clone()
-            .filter(|(tag, _, _)| !descendants.contains(tag));
+        .is_some_and(|(tag, _)| descendants.contains(tag));
+
+    let prev_active = cx
+        .try_global::<ModalFocusState>()
+        .and_then(|map| map.0.get(&window_id))
+        .and_then(WindowModalFocusState::active);
+
+    // Check if a new modal is becoming active and JS already claimed its
+    // restoration lifecycle via `DesktopWindow.saveFocus({ takeModalRestore: true })`.
+    let entering_new_modal = active.is_some_and(|modal_tag| {
+        cx.try_global::<ModalFocusState>()
+            .and_then(|map| map.0.get(&window_id))
+            .is_none_or(|state| !state.stack.iter().any(|entry| entry.tag == modal_tag))
+    });
+    let js_claimed_restore = if entering_new_modal {
+        crate::focus_restore::take_js_modal_restore_claim(window_id, cx)
+    } else {
+        false
+    };
+
+    let state = cx
+        .default_global::<ModalFocusState>()
+        .0
+        .entry(window_id)
+        .or_default();
+
+    let mut popped_restore: Option<SavedFocusSnapshot> = None;
+    let mut prev_descendants: HashSet<i32> = HashSet::new();
+    let mut remaining = Vec::with_capacity(state.stack.len());
+    for entry in state.stack.drain(..) {
+        if visible_modal_set.contains(&entry.tag) {
+            remaining.push(entry);
+        } else {
+            prev_descendants.extend(entry.descendants);
+            if popped_restore.is_none() {
+                popped_restore = entry.restore;
+            }
+        }
     }
+    state.stack = remaining;
+
+    if let Some(modal_tag) = active {
+        if let Some(existing) = state.stack.iter_mut().find(|entry| entry.tag == modal_tag) {
+            existing.descendants = descendants.clone();
+        } else {
+            let restore = if js_claimed_restore {
+                None
+            } else {
+                focused
+                    .as_ref()
+                    .filter(|(tag, _)| !descendants.contains(tag))
+                    .and_then(|(_, snapshot)| *snapshot)
+            };
+            state.stack.push(ModalEntry {
+                tag: modal_tag,
+                restore,
+                descendants: descendants.clone(),
+            });
+        }
+    }
+
+    let changed = prev_active != active;
+    let tree_changed = state.visible != visible;
     if changed {
         state.pending_focus = active.is_some();
     }
     let pending_focus = state.pending_focus;
-    state.active = active;
     state.visible = visible;
-    let restore = if changed && active.is_none() {
-        state.restore.take()
+    // Only restore when a modal that was previously active closed (either back
+    // to an outer modal or back to the main document).
+    let restore = if changed && !entering_new_modal {
+        popped_restore
     } else {
         None
     };
+    if state.stack.is_empty() && state.visible.is_empty() && !state.pending_focus {
+        cx.global_mut::<ModalFocusState>().0.remove(&window_id);
+    }
+
     if changed || tree_changed {
-        let all_tags: Vec<i32> = {
+        let window_tags: Vec<i32> = {
+            let store_ref = store.read(cx);
             let mut tree = tree_rc.borrow_mut();
-            let mut tags = Vec::with_capacity(tree.nodes.len());
+            let mut tags = Vec::new();
             for (&tag, node) in tree.nodes.iter_mut() {
+                let owner_window = store_ref
+                    .window_for(node.surface_id)
+                    .unwrap_or(store_ref.window);
+                if owner_window.window_id() != window_id {
+                    continue;
+                }
                 node.set_accessibility_tab_stop_allowed(
                     active.is_none() || descendants.contains(&tag),
                 );
@@ -188,59 +322,71 @@ pub(crate) fn sync_modal_focus(window: &mut Window, cx: &mut App) {
             }
             tags
         };
-        notify_tags(&tree_rc, all_tags, cx);
+        notify_tags(&tree_rc, window_tags, cx);
         window.refresh();
     }
+
     if changed || pending_focus {
-        if active.is_some() {
-            if focused_in_modal {
-                cx.global_mut::<ModalFocusState>().pending_focus = false;
-            } else if has_pending_focus {
-                if focused.is_some() {
-                    window.blur(cx);
-                }
-                cx.global_mut::<ModalFocusState>().pending_focus = false;
-            } else if let Some(target) = targets.first().cloned().or(fallback) {
-                target.focus(window, cx);
-                cx.global_mut::<ModalFocusState>().pending_focus = false;
-            } else {
-                // Blur any focused background node outside the modal so it
-                // cannot swallow keystrokes while the modal is open.
-                if focused.is_some() {
-                    window.blur(cx);
-                }
-                if has_uninitialized_target {
-                    window.on_next_frame(sync_modal_focus);
-                    window.refresh();
-                } else {
-                    cx.global_mut::<ModalFocusState>().pending_focus = false;
+        if let Some(snapshot) = restore {
+            let focus_stayed_in_modal_or_cleared = focused
+                .as_ref()
+                .is_none_or(|(focused_tag, _)| prev_descendants.contains(focused_tag));
+            let restored = focus_stayed_in_modal_or_cleared
+                && crate::focus_restore::restore_focus_in_window(window, snapshot, cx);
+            if active.is_some() {
+                if restored {
+                    if let Some(state) = cx.global_mut::<ModalFocusState>().0.get_mut(&window_id) {
+                        state.pending_focus = false;
+                    }
+                    return true;
                 }
             }
-        } else if let Some((tag, handle, was_focus_visible)) = restore {
-            let focus_left_modal = focused
-                .as_ref()
-                .is_none_or(|(focused_tag, _, _)| prev_descendants.contains(focused_tag));
-            let can_restore = focus_left_modal
-                && tree_rc.borrow().nodes.get(&tag).is_some_and(|node| {
-                    node.takes_focus()
-                        && !node.view.display_none
-                        && !node.view.accessibility_disabled
-                        && !node.view.accessibility_hidden
-                });
-            if can_restore {
-                crate::focus_modality::focus_with_visibility(
-                    window,
-                    &handle,
-                    was_focus_visible,
-                    cx,
-                );
+        }
+        if active.is_some() {
+            if focused_in_modal {
+                if let Some(state) = cx.global_mut::<ModalFocusState>().0.get_mut(&window_id) {
+                    state.pending_focus = false;
+                }
+            } else if has_pending_focus {
+                // Move focus to the modal container fallback while waiting for
+                // an autoFocus TextInput inside the modal to claim focus, so
+                // background inputs blur immediately without dropping Escape /
+                // topKeyDown delivery.
+                if let Some(fallback_handle) = fallback {
+                    fallback_handle.focus(window, cx);
+                }
+                if let Some(state) = cx.global_mut::<ModalFocusState>().0.get_mut(&window_id) {
+                    state.pending_focus = false;
+                }
+            } else if let Some(target) = tab_targets
+                .first()
+                .or(programmatic_targets.first())
+                .or(fallback.as_ref())
+                .cloned()
+            {
+                let using_fallback_only = tab_targets.is_empty() && programmatic_targets.is_empty();
+                target.focus(window, cx);
+                if using_fallback_only && has_uninitialized_target {
+                    window.on_next_frame(sync_modal_focus);
+                    window.refresh();
+                } else if let Some(state) = cx.global_mut::<ModalFocusState>().0.get_mut(&window_id)
+                {
+                    state.pending_focus = false;
+                }
+            } else if has_uninitialized_target {
+                window.on_next_frame(sync_modal_focus);
+                window.refresh();
+            } else if let Some(state) = cx.global_mut::<ModalFocusState>().0.get_mut(&window_id) {
+                state.pending_focus = false;
             }
         }
         log::info!(
             "[accessibility] modal focus active={active:?} restored={}",
             active.is_none()
         );
+        return true;
     }
+    changed || tree_changed
 }
 
 /// What `AccessibilityInfo.announceForAccessibility` asked the screen reader to

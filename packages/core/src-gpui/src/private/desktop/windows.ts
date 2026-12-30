@@ -10,7 +10,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { DeviceEventEmitter, processColor } from 'react-native';
 import type { ColorValue } from 'react-native';
-import NativeGpuiWindows from '../specs/NativeGpuiWindows';
+import NativeGpuiWindows, {
+  type SavedFocusSnapshot,
+} from '../specs/NativeGpuiWindows';
 import { nativeRequest } from './index';
 import { useDesktopWindowId } from './windowContext';
 
@@ -27,14 +29,46 @@ function request<T>(
 /// first listener arrives and the last one goes. Keeping the count here, per
 /// window, is what lets two listeners coexist.
 const closeInterceptors = new Map<number, number>();
-const tabSuppressionCounts = new Map<
-  number,
-  { tab: number; shiftTab: number }
->();
-const keyActivationSuppressionCounts = new Map<
-  number,
-  { enter: number; space: number }
->();
+let nextKeySuppressionToken = 1;
+
+function addKeySuppression(
+  windowId: number,
+  flags: {
+    tab?: boolean;
+    shiftTab?: boolean;
+    enterActivation?: boolean;
+    spaceActivation?: boolean;
+  },
+): Subscription {
+  const tab = Boolean(flags.tab);
+  const shiftTab = Boolean(flags.shiftTab);
+  const enterActivation = Boolean(flags.enterActivation);
+  const spaceActivation = Boolean(flags.spaceActivation);
+  if (!tab && !shiftTab && !enterActivation && !spaceActivation) {
+    return { remove: () => {} };
+  }
+  const token = nextKeySuppressionToken++;
+  request(native =>
+    native.windowAddKeySuppression(
+      windowId,
+      token,
+      tab,
+      shiftTab,
+      enterActivation,
+      spaceActivation,
+    ),
+  ).catch(() => {});
+  let removed = false;
+  return {
+    remove: () => {
+      if (removed) return;
+      removed = true;
+      request(native =>
+        native.windowRemoveKeySuppression(windowId, token),
+      ).catch(() => {});
+    },
+  };
+}
 
 export interface WindowBounds {
   x: number;
@@ -115,14 +149,30 @@ export interface KeyActivationSuppression {
   space?: boolean;
 }
 
+export interface SaveFocusOptions {
+  /**
+   * When `true`, claims restoration ownership for the next `<Modal>` mounted in
+   * this window so automatic modal-close restoration does not race with
+   * JavaScript's `restore()`, `discard()`, or custom focus target. Defaults to
+   * `false`.
+   */
+  takeModalRestore?: boolean;
+}
+
 export interface SavedFocus {
   /** Whether a view held keyboard focus when `saveFocus()` was called. */
   readonly hasTarget: boolean;
   /**
    * Restores focus to the saved view if that mounted instance is still alive,
-   * preserving its keyboard focus-ring (`focusVisible`) modality.
+   * preserving its keyboard focus-ring (`focusVisible`) modality, and releases
+   * any pending modal-restore claim held by this handle.
    */
   restore(): Promise<boolean>;
+  /**
+   * Releases any pending modal-restore claim held by this handle without
+   * restoring focus. Safe to call more than once.
+   */
+  discard(): void;
 }
 
 const EVENT_NAMES: Record<WindowEventName, string> = {
@@ -211,56 +261,10 @@ export class DesktopWindow {
    * subscription for that direction is removed.
    */
   suppressTabNavigation(options: TabNavigationSuppression): Subscription {
-    const suppressTab = Boolean(options.tab);
-    const suppressShiftTab = Boolean(options.shiftTab);
-    if (!suppressTab && !suppressShiftTab) {
-      return { remove: () => {} };
-    }
-    const counts = tabSuppressionCounts.get(this.id) ?? {
-      tab: 0,
-      shiftTab: 0,
-    };
-    const prevTab = counts.tab > 0;
-    const prevShiftTab = counts.shiftTab > 0;
-    if (suppressTab) counts.tab += 1;
-    if (suppressShiftTab) counts.shiftTab += 1;
-    tabSuppressionCounts.set(this.id, counts);
-    const nextTab = counts.tab > 0;
-    const nextShiftTab = counts.shiftTab > 0;
-    if (prevTab !== nextTab || prevShiftTab !== nextShiftTab) {
-      request(native =>
-        native.windowSetTabNavigationSuppressed(this.id, nextTab, nextShiftTab),
-      ).catch(() => {});
-    }
-    let removed = false;
-    return {
-      remove: () => {
-        if (removed) return;
-        removed = true;
-        const current = tabSuppressionCounts.get(this.id);
-        if (!current) return;
-        const beforeTab = current.tab > 0;
-        const beforeShiftTab = current.shiftTab > 0;
-        if (suppressTab) current.tab = Math.max(0, current.tab - 1);
-        if (suppressShiftTab) {
-          current.shiftTab = Math.max(0, current.shiftTab - 1);
-        }
-        const afterTab = current.tab > 0;
-        const afterShiftTab = current.shiftTab > 0;
-        if (current.tab === 0 && current.shiftTab === 0) {
-          tabSuppressionCounts.delete(this.id);
-        }
-        if (beforeTab !== afterTab || beforeShiftTab !== afterShiftTab) {
-          request(native =>
-            native.windowSetTabNavigationSuppressed(
-              this.id,
-              afterTab,
-              afterShiftTab,
-            ),
-          ).catch(() => {});
-        }
-      },
-    };
+    return addKeySuppression(this.id, {
+      tab: options.tab,
+      shiftTab: options.shiftTab,
+    });
   }
 
   /**
@@ -268,96 +272,79 @@ export class DesktopWindow {
    * and/or `Space` in this window until the returned subscription is removed,
    * so active JavaScript overlays claiming those keys do not double-activate
    * focused controls. Multiple callers compose independently per window via
-   * reference counting; native click synthesis resumes once the last active
-   * subscription for that key is removed.
+   * Rust-owned tokens cleaned up automatically when the window closes; native
+   * click synthesis resumes once the last active subscription for that key is
+   * removed.
    */
   suppressKeyActivation(options: KeyActivationSuppression): Subscription {
-    const suppressEnter = Boolean(options.enter);
-    const suppressSpace = Boolean(options.space);
-    if (!suppressEnter && !suppressSpace) {
-      return { remove: () => {} };
-    }
-    const counts = keyActivationSuppressionCounts.get(this.id) ?? {
-      enter: 0,
-      space: 0,
-    };
-    const prevEnter = counts.enter > 0;
-    const prevSpace = counts.space > 0;
-    if (suppressEnter) counts.enter += 1;
-    if (suppressSpace) counts.space += 1;
-    keyActivationSuppressionCounts.set(this.id, counts);
-    const nextEnter = counts.enter > 0;
-    const nextSpace = counts.space > 0;
-    if (prevEnter !== nextEnter || prevSpace !== nextSpace) {
-      request(native =>
-        native.windowSetKeyActivationSuppressed(this.id, nextEnter, nextSpace),
-      ).catch(() => {});
-    }
-    let removed = false;
-    return {
-      remove: () => {
-        if (removed) return;
-        removed = true;
-        const current = keyActivationSuppressionCounts.get(this.id);
-        if (!current) return;
-        const beforeEnter = current.enter > 0;
-        const beforeSpace = current.space > 0;
-        if (suppressEnter) current.enter = Math.max(0, current.enter - 1);
-        if (suppressSpace) current.space = Math.max(0, current.space - 1);
-        const afterEnter = current.enter > 0;
-        const afterSpace = current.space > 0;
-        if (current.enter === 0 && current.space === 0) {
-          keyActivationSuppressionCounts.delete(this.id);
-        }
-        if (beforeEnter !== afterEnter || beforeSpace !== afterSpace) {
-          request(native =>
-            native.windowSetKeyActivationSuppressed(
-              this.id,
-              afterEnter,
-              afterSpace,
-            ),
-          ).catch(() => {});
-        }
-      },
-    };
+    return addKeySuppression(this.id, {
+      enterActivation: options.enter,
+      spaceActivation: options.space,
+    });
   }
 
   /**
    * Captures the view currently holding keyboard focus in this window (along
    * with its `focusVisible` modality) synchronously from the focus mirror so
    * overlays can restore focus on close without racing modal focus transfer.
+   *
+   * Pass `{ takeModalRestore: true }` before mounting a `<Modal>` when
+   * JavaScript owns focus restoration on close (`restore()`, `discard()`, or
+   * focusing a custom target) so automatic modal-close restoration does not
+   * compete with it.
    */
-  saveFocus(): SavedFocus {
-    let snapshot: {
-      tag: number;
-      instanceId: number;
-      focusVisible: boolean;
-    } | null = null;
+  saveFocus(options: SaveFocusOptions = {}): SavedFocus {
+    const takeModalRestore = Boolean(options.takeModalRestore);
+    let snapshot: SavedFocusSnapshot | null = null;
     try {
-      snapshot = NativeGpuiWindows?.windowSaveFocusSync(this.id) ?? null;
+      snapshot =
+        NativeGpuiWindows?.windowSaveFocusSync(this.id, takeModalRestore) ??
+        null;
     } catch {
       snapshot = null;
     }
     const windowId = this.id;
+    let pendingClaimId = snapshot?.claimId ?? 0;
+    const discard = () => {
+      if (pendingClaimId <= 0) {
+        return;
+      }
+      const claimId = pendingClaimId;
+      pendingClaimId = 0;
+      try {
+        NativeGpuiWindows?.windowDiscardSavedFocusSync(windowId, claimId);
+      } catch {
+        // Ignore when the desktop module is unavailable.
+      }
+    };
     return {
-      hasTarget: snapshot !== null,
+      hasTarget: Boolean(snapshot?.hasTarget),
       restore: () => {
-        if (snapshot === null) {
+        const claimId = pendingClaimId;
+        pendingClaimId = 0;
+        if (!snapshot?.hasTarget) {
+          if (claimId > 0) {
+            try {
+              NativeGpuiWindows?.windowDiscardSavedFocusSync(windowId, claimId);
+            } catch {
+              // Ignore when the desktop module is unavailable.
+            }
+          }
           return Promise.resolve(false);
         }
         const { tag, instanceId, focusVisible } = snapshot;
         return request(native =>
-          native.windowRestoreFocus(windowId, tag, instanceId, focusVisible),
+          native.windowRestoreFocus(
+            windowId,
+            tag,
+            instanceId,
+            focusVisible,
+            claimId,
+          ),
         );
       },
+      discard,
     };
-  }
-
-  /**
-   * Clears keyboard focus in this window without moving focus to another view.
-   */
-  blurFocus(): Promise<void> {
-    return request(native => native.windowBlurFocus(this.id));
   }
 
   /**

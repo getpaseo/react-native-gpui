@@ -304,12 +304,10 @@ void setAccessibilityRespondsToInteraction(
 }
 
 void setTabIndex(ParseState& state, const folly::dynamic& value) {
-  if (value.isInt()) {
+  int parsed = 0;
+  if (convert<int>(state, value, parsed)) {
     state.view.has_tab_index = true;
-    state.view.tab_index = static_cast<int32_t>(value.asInt());
-  } else if (value.isDouble()) {
-    state.view.has_tab_index = true;
-    state.view.tab_index = static_cast<int32_t>(value.asDouble());
+    state.view.tab_index = static_cast<int32_t>(parsed);
   } else {
     state.view.has_tab_index = false;
     state.view.tab_index = 0;

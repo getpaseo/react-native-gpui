@@ -17,6 +17,15 @@ fn window_key(window_id: i32) -> u32 {
     window_id as u32
 }
 
+fn non_negative_u64(value: f64, name: &str) -> Result<u64, ModuleError> {
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > u64::MAX as f64 {
+        return Err(ModuleError::new(format!(
+            "{name} must be a non-negative finite integer"
+        )));
+    }
+    Ok(value as u64)
+}
+
 fn value_json(value: Value) -> serde_json::Value {
     match value {
         Value::Null | Value::Callback(_) => serde_json::Value::Null,
@@ -281,47 +290,73 @@ impl NativeGpuiWindowsSpec for WindowsModule {
             .map_err(module_error)
     }
 
-    async fn window_set_tab_navigation_suppressed(
+    async fn window_add_key_suppression(
         &self,
         window_id: i32,
+        token: f64,
         tab: bool,
         shift_tab: bool,
+        enter_activation: bool,
+        space_activation: bool,
     ) -> Result<(), ModuleError> {
+        let token = non_negative_u64(token, "token")?;
+        let suppression = crate::focus_modality::KeySuppression {
+            tab,
+            shift_tab,
+            enter_activation,
+            space_activation,
+        };
         on_main(move |cx| {
-            windows::set_tab_navigation_suppressed(cx, window_key(window_id), tab, shift_tab)
+            windows::add_key_suppression(cx, window_key(window_id), token, suppression)
         })
         .await?
         .map(|_| ())
         .map_err(module_error)
     }
 
-    async fn window_set_key_activation_suppressed(
+    async fn window_remove_key_suppression(
         &self,
         window_id: i32,
-        enter: bool,
-        space: bool,
+        token: f64,
     ) -> Result<(), ModuleError> {
-        on_main(move |cx| {
-            windows::set_key_activation_suppressed(cx, window_key(window_id), enter, space)
-        })
-        .await?
-        .map(|_| ())
-        .map_err(module_error)
+        let token = non_negative_u64(token, "token")?;
+        on_main(move |cx| windows::remove_key_suppression(cx, window_key(window_id), token))
+            .await?
+            .map(|_| ())
+            .map_err(module_error)
     }
 
     fn window_save_focus_sync(
         &self,
         window_id: i32,
-    ) -> Result<Option<SavedFocusSnapshot>, ModuleError> {
-        Ok(
-            crate::focus_restore::save_focus_for_key(window_key(window_id)).map(|snapshot| {
-                SavedFocusSnapshot {
-                    tag: snapshot.tag,
-                    instance_id: snapshot.instance_id as f64,
-                    focus_visible: snapshot.focus_visible,
-                }
-            }),
-        )
+        take_modal_restore: bool,
+    ) -> Result<SavedFocusSnapshot, ModuleError> {
+        let capture =
+            crate::focus_restore::save_focus_for_key(window_key(window_id), take_modal_restore);
+        Ok(match capture.snapshot {
+            Some(snapshot) => SavedFocusSnapshot {
+                has_target: true,
+                tag: snapshot.tag,
+                instance_id: snapshot.instance_id as f64,
+                focus_visible: snapshot.focus_visible,
+                claim_id: capture.claim_id.unwrap_or(0) as f64,
+            },
+            None => SavedFocusSnapshot {
+                has_target: false,
+                tag: 0,
+                instance_id: 0.0,
+                focus_visible: false,
+                claim_id: capture.claim_id.unwrap_or(0) as f64,
+            },
+        })
+    }
+
+    fn window_discard_saved_focus_sync(&self, window_id: i32, claim_id: f64) {
+        if let Ok(claim_id) = non_negative_u64(claim_id, "claimId") {
+            if claim_id > 0 {
+                crate::focus_restore::discard_saved_focus(window_key(window_id), claim_id);
+            }
+        }
     }
 
     async fn window_restore_focus(
@@ -330,22 +365,20 @@ impl NativeGpuiWindowsSpec for WindowsModule {
         tag: i32,
         instance_id: f64,
         focus_visible: bool,
+        claim_id: f64,
     ) -> Result<bool, ModuleError> {
+        let instance_id = non_negative_u64(instance_id, "instanceId")?;
+        let claim_id = non_negative_u64(claim_id, "claimId")?;
+        let key = window_key(window_id);
+        if claim_id > 0 {
+            crate::focus_restore::discard_saved_focus(key, claim_id);
+        }
         let snapshot = crate::focus_restore::SavedFocusSnapshot {
             tag,
-            instance_id: instance_id as u64,
+            instance_id,
             focus_visible,
         };
-        on_main(move |cx| windows::restore_focus(cx, window_key(window_id), snapshot))
-            .await?
-            .map_err(module_error)
-    }
-
-    async fn window_blur_focus(&self, window_id: i32) -> Result<(), ModuleError> {
-        on_main(move |cx| windows::blur_focus(cx, window_key(window_id)))
-            .await?
-            .map(|_| ())
-            .map_err(module_error)
+        on_main(move |cx| windows::restore_focus(cx, key, snapshot)).await
     }
 
     async fn window_set_focus_ring_color(

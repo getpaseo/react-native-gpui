@@ -423,6 +423,11 @@ export const renderScreen: Record<
       require('./components/OutlineRadiusFixture').default,
       props,
     ),
+  'focus-primitives': props =>
+    React.createElement(
+      require('./components/FocusPrimitivesFixture').default,
+      props,
+    ),
   'masked-view': props =>
     React.createElement(
       require('./components/MaskedViewFixture').default,

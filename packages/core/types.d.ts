@@ -202,6 +202,13 @@ export type DesktopPasteEvent = NativeSyntheticEvent<DesktopPasteEventData>;
 export type ContextMenuEvent = DesktopContextMenuEvent;
 
 declare module 'react-native' {
+  interface PressableStateCallbackType {
+    /** Whether the pointer is currently over the pressable on desktop. */
+    readonly hovered?: boolean;
+    /** Whether the pressable currently holds keyboard focus on desktop. */
+    readonly focused?: boolean;
+  }
+
   interface TargetedEvent {
     /**
      * Present on desktop `onFocus` events: `true` when focus arrived through

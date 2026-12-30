@@ -39,6 +39,7 @@ export type {
   KeyActivationSuppression,
   OpenWindowOptions,
   SavedFocus,
+  SaveFocusOptions,
   Subscription,
   TabNavigationSuppression,
   WindowBounds,

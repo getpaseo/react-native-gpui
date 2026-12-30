@@ -1680,6 +1680,7 @@ pub fn run_with(mut config: DesktopAppConfig) {
         cx.set_global(crate::desktop::windows::DesktopWindowsGlobal(
             crate::desktop::windows::DesktopWindows::new(),
         ));
+        crate::focus_restore::install_active_mirror(cx);
         cx.set_global(crate::desktop::windows::QuitOnLastWindowClosed(
             config.quit_on_last_window_closed,
         ));
@@ -2190,6 +2191,11 @@ pub fn run_with(mut config: DesktopAppConfig) {
                 serde_json::json!({}),
                 crate::desktop::windows::WindowRole::Main,
             );
+        crate::focus_restore::register_window(
+            crate::desktop::windows::MAIN_WINDOW_KEY,
+            window.window_id(),
+            cx,
+        );
 
         crate::desktop::windows::install_main_window_events(
             cx,

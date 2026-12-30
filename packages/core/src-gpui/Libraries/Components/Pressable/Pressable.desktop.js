@@ -82,7 +82,11 @@ const Pressable = forwardRef(function DesktopPressable(
       try {
         onFocus?.(event);
       } finally {
-        if (event?.target === event?.currentTarget) {
+        if (
+          event != null &&
+          event.target != null &&
+          event.target === event.currentTarget
+        ) {
           setIsFocused(true);
         }
       }
@@ -94,7 +98,11 @@ const Pressable = forwardRef(function DesktopPressable(
       try {
         onBlur?.(event);
       } finally {
-        if (event?.target === event?.currentTarget) {
+        if (
+          event != null &&
+          event.target != null &&
+          event.target === event.currentTarget
+        ) {
           setIsFocused(false);
         }
       }

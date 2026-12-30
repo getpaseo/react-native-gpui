@@ -67,7 +67,6 @@ const View = forwardRef(function DesktopView(props, ref) {
 
   if (tabIndex != null) {
     resolvedProps.tabIndex = tabIndex;
-    resolvedProps.focusable = true;
   }
 
   if (
