@@ -27,6 +27,7 @@ mod imp {
     const MAX_CONCURRENT_CONNECTIONS: usize = 32;
     const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
     const HEADER_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+    const HTTP_READ_SLICE: Duration = Duration::from_millis(50);
     const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
     const WS_READ_TIMEOUT: Duration = Duration::from_millis(5);
     const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -537,11 +538,17 @@ mod imp {
         }
     }
 
-    fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<ParsedRequest>> {
+    fn read_http_request(
+        stream: &mut TcpStream,
+        stop_flag: &AtomicBool,
+    ) -> io::Result<Option<ParsedRequest>> {
         let deadline = Instant::now() + HEADER_TOTAL_TIMEOUT;
         let mut raw = Vec::with_capacity(1024);
         let mut buf = [0u8; 1024];
         let header_end = loop {
+            if stop_flag.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             if let Some(pos) = find_header_end(&raw) {
                 break pos;
             }
@@ -558,11 +565,25 @@ mod imp {
                     "HTTP header read deadline exceeded",
                 ));
             }
-            let _ = stream.set_read_timeout(Some(remaining));
-            let n = stream.read(&mut buf)?;
-            if n == 0 {
-                return Ok(None);
-            }
+            // Cap each blocking read slice so Windows (where `shutdown(SD_BOTH)`
+            // on a cloned socket does not always abort an in-flight `recv`) still
+            // observes `stop_flag` promptly without waiting the full header timeout.
+            let _ = stream.set_read_timeout(Some(remaining.min(HTTP_READ_SLICE)));
+            let n = match stream.read(&mut buf) {
+                Ok(0) => return Ok(None),
+                Ok(n) => n,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             raw.extend_from_slice(&buf[..n]);
         };
 
@@ -681,7 +702,7 @@ mod imp {
         if ctx.stop_flag.load(Ordering::Acquire) {
             return;
         }
-        let req = match read_http_request(&mut stream) {
+        let req = match read_http_request(&mut stream, &ctx.stop_flag) {
             Ok(Some(req)) => req,
             Ok(None) => return,
             Err(_) => {
