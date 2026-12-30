@@ -1187,7 +1187,9 @@ fn finish_node_render(
         let Some(node) = tree_mut.nodes.get_mut(&tag) else {
             return div().size_0().into_any_element();
         };
+        let cursor_style = node.cursor_style();
         let mut style_ref = style::to_refinement(&node.view);
+        style_ref.mouse_cursor = cursor_style;
         if let Some(color) = node.animated_background_color {
             style_ref.background = Some(Fill::from(style::color(color)));
         }
@@ -1251,7 +1253,6 @@ fn finish_node_render(
         let native_surface = node.native_surface.clone();
         let (gradient, dropped_gradient) = node.gradient_element(frame, (scale_x, scale_y));
         let hit_slop = node.view.hit_slop;
-        let cursor_style = crate::style::cursor_style(node.view.cursor);
         let gpui_transform = node.gpui_transform((scale_x, scale_y));
         let filter_json = node.view.filter_json.clone();
         let isolate_portal_wheel = is_portal

@@ -2981,6 +2981,27 @@ impl RNNode {
                 ))
     }
 
+    /// Returns the explicit `style.cursor` when set, otherwise `IBeam` for
+    /// editable `TextInput` and selectable `Text` nodes that take pointer events.
+    pub(crate) fn cursor_style(&self) -> Option<gpui::CursorStyle> {
+        crate::style::cursor_style(self.view.cursor).or_else(|| {
+            if self.inherited.ignores_pointer
+                || matches!(
+                    self.view.pointer_events,
+                    crate::events::POINTER_EVENTS_NONE | crate::events::POINTER_EVENTS_BOX_NONE
+                )
+            {
+                return None;
+            }
+            let is_editable_input = self.component == "TextInput" && self.input().editable;
+            if is_editable_input || crate::builtins::text_select::is_selectable(self) {
+                Some(gpui::CursorStyle::IBeam)
+            } else {
+                None
+            }
+        })
+    }
+
     pub(crate) fn window_control_area(&self) -> Option<gpui::WindowControlArea> {
         if self.inherited.ignores_pointer
             || self.view.pointer_events == crate::events::POINTER_EVENTS_BOX_NONE
