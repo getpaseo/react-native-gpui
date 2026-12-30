@@ -318,6 +318,30 @@ Suppresses native unmodified `Tab` and/or `Shift+Tab` focus traversal in this wi
 
 ---
 
+### `suppressKeyActivation()`
+
+```tsx
+suppressKeyActivation(options: {
+  enter?: boolean;
+  space?: boolean;
+}): Subscription;
+```
+
+Suppresses native accessibility click synthesis on unmodified `Enter` and/or `Space` in this window until `subscription.remove()` is called, so active JavaScript overlays claiming those keys do not double-activate focused controls. Multiple callers compose independently per window via reference counting; native click synthesis resumes once the last active subscription for that key is removed.
+
+---
+
+### `saveFocus()` / `blurFocus()`
+
+```tsx
+saveFocus(): SavedFocus;
+blurFocus(): Promise<void>;
+```
+
+`saveFocus()` captures the view currently holding keyboard focus in this window (along with its `focusVisible` modality) synchronously from the focus mirror, before a modal or overlay shifts focus. Call `saved.restore()` on close to return focus to that view instance if it is still mounted, visible, enabled, and not behind an active modal (resolving to `true` when focus is restored, or `false` otherwise). `blurFocus()` clears keyboard focus in the window without moving focus to another view.
+
+---
+
 ### `setFocusRingColor()`
 
 ```tsx

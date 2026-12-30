@@ -67,6 +67,7 @@ impl FocusRegistry {
         &mut self,
         tag: i32,
         handle: &FocusHandle,
+        instance_id: u64,
         is_text_input: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -153,6 +154,13 @@ impl FocusRegistry {
                 if let Some(handle) = focus_handle {
                     crate::focus_restore::note_focused(window, &handle, focus_visible, around, cx);
                 }
+                crate::focus_restore::record_focused(
+                    window.window_handle().window_id(),
+                    tag,
+                    instance_id,
+                    focus_visible,
+                    cx,
+                );
 
                 notify_tag(&this.tree, tag, cx);
                 if has_text_color_style {
@@ -171,6 +179,7 @@ impl FocusRegistry {
         );
 
         subscriptions.push(cx.on_blur(handle, window, move |this, window, cx| {
+            crate::focus_restore::clear_focused_if(window.window_handle().window_id(), tag, cx);
             if this.focused_tag.get() == Some(tag) {
                 this.focused_tag.set(None);
             }
@@ -1074,14 +1083,14 @@ pub(crate) fn ensure_focus_handle(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<FocusHandle> {
-    let (existing, existing_is_external, interactive, takes_focus, is_text_input) = {
+    let (existing, existing_is_external, interactive, takes_tab_stop, is_text_input) = {
         let tree = tree.borrow();
         let node = tree.nodes.get(&tag)?;
         (
             node.focus_handle.clone(),
             node.focus_handle_is_external,
             node.interactive.clone(),
-            node.takes_focus(),
+            node.takes_focus() && node.allows_tab_stop(),
             node.component == "TextInput",
         )
     };
@@ -1097,11 +1106,12 @@ pub(crate) fn ensure_focus_handle(
             if let Some(handle) = existing.filter(|_| !existing_is_external) {
                 return Some(handle);
             }
-            (cx.focus_handle().tab_stop(takes_focus), false)
+            (cx.focus_handle().tab_stop(takes_tab_stop), false)
         }
     };
     // Drop previous FocusRegistry subscriptions before registering on the
     // replacement handle so old handles never leak or fire duplicate events.
+    let instance_id = crate::focus_restore::next_focus_instance_id();
     if let Some(node) = tree.borrow_mut().nodes.get_mut(&tag) {
         node.focus_subscriptions.clear();
     }
@@ -1109,19 +1119,22 @@ pub(crate) fn ensure_focus_handle(
         .upgrade()
         .map(|registry| {
             registry.update(cx, |registry, cx| {
-                registry.register_focus(tag, &handle, is_text_input, window, cx)
+                registry.register_focus(tag, &handle, instance_id, is_text_input, window, cx)
             })
         })
         .unwrap_or_default();
     let is_focused = handle.is_focused(window);
+    let mut adopted_focus_visible = false;
     {
         let mut tree = tree.borrow_mut();
         if let Some(node) = tree.nodes.get_mut(&tag) {
             node.focus_handle = Some(handle.clone());
             node.focus_subscriptions = subscriptions;
             node.focus_handle_is_external = is_external;
+            node.focus_instance_id = instance_id;
             node.focused.set(is_focused);
             if is_focused {
+                adopted_focus_visible = node.focus_visible.get();
                 tree.focused_tag.set(Some(tag));
             } else {
                 node.focus_visible.set(false);
@@ -1130,6 +1143,15 @@ pub(crate) fn ensure_focus_handle(
                 }
             }
         }
+    }
+    if is_focused {
+        crate::focus_restore::record_focused(
+            window.window_handle().window_id(),
+            tag,
+            instance_id,
+            adopted_focus_visible,
+            cx,
+        );
     }
     Some(handle)
 }

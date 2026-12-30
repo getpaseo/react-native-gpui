@@ -36,7 +36,9 @@ export {
 } from './src-gpui/src/private/desktop/windows';
 
 export type {
+  KeyActivationSuppression,
   OpenWindowOptions,
+  SavedFocus,
   Subscription,
   TabNavigationSuppression,
   WindowBounds,

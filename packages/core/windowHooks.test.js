@@ -11,6 +11,10 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 const listeners = new Map();
 const state = { value: null };
 const windowSetTabNavigationSuppressed = vi.fn(async () => undefined);
+const windowSetKeyActivationSuppressed = vi.fn(async () => undefined);
+const windowSaveFocusSync = vi.fn(() => null);
+const windowRestoreFocus = vi.fn(async () => false);
+const windowBlurFocus = vi.fn(async () => undefined);
 
 vi.mock('react-native', () => ({
   DeviceEventEmitter: {
@@ -30,6 +34,11 @@ vi.mock('./src-gpui/src/private/specs/NativeGpuiWindows', () => ({
     windowGetStateSync: () => state.value,
     windowSetTabNavigationSuppressed: (...args) =>
       windowSetTabNavigationSuppressed(...args),
+    windowSetKeyActivationSuppressed: (...args) =>
+      windowSetKeyActivationSuppressed(...args),
+    windowSaveFocusSync: (...args) => windowSaveFocusSync(...args),
+    windowRestoreFocus: (...args) => windowRestoreFocus(...args),
+    windowBlurFocus: (...args) => windowBlurFocus(...args),
   },
 }));
 
@@ -129,6 +138,12 @@ let useWindowFocus;
 beforeEach(async () => {
   listeners.clear();
   windowSetTabNavigationSuppressed.mockClear();
+  windowSetKeyActivationSuppressed.mockClear();
+  windowSaveFocusSync.mockReset();
+  windowSaveFocusSync.mockReturnValue(null);
+  windowRestoreFocus.mockReset();
+  windowRestoreFocus.mockResolvedValue(false);
+  windowBlurFocus.mockClear();
   state.value = windowState();
   ({ DesktopWindow, useWindowState, useWindowFocus } =
     await import('./src-gpui/src/private/desktop/windows'));
@@ -261,5 +276,127 @@ describe('DesktopWindow.suppressTabNavigation', () => {
       false,
       false,
     );
+  });
+});
+
+describe('DesktopWindow.suppressKeyActivation', () => {
+  test('is a no-op when neither enter nor space is requested', () => {
+    const win = new DesktopWindow(30);
+    const sub = win.suppressKeyActivation({});
+    sub.remove();
+    expect(windowSetKeyActivationSuppressed).not.toHaveBeenCalled();
+  });
+
+  test('ref-counts overlapping subscriptions and makes remove idempotent', () => {
+    const win = new DesktopWindow(31);
+    const a = win.suppressKeyActivation({ enter: true });
+    expect(windowSetKeyActivationSuppressed).toHaveBeenLastCalledWith(
+      31,
+      true,
+      false,
+    );
+    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(1);
+
+    const b = win.suppressKeyActivation({ enter: true, space: true });
+    expect(windowSetKeyActivationSuppressed).toHaveBeenLastCalledWith(
+      31,
+      true,
+      true,
+    );
+    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(2);
+
+    a.remove();
+    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(2);
+    a.remove();
+    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(2);
+
+    const c = win.suppressKeyActivation({ space: true });
+    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(2);
+
+    b.remove();
+    expect(windowSetKeyActivationSuppressed).toHaveBeenLastCalledWith(
+      31,
+      false,
+      true,
+    );
+    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(3);
+
+    c.remove();
+    expect(windowSetKeyActivationSuppressed).toHaveBeenLastCalledWith(
+      31,
+      false,
+      false,
+    );
+    expect(windowSetKeyActivationSuppressed).toHaveBeenCalledTimes(4);
+  });
+
+  test('tracks key activation suppression counts independently per window', () => {
+    const win1 = new DesktopWindow(41);
+    const win2 = new DesktopWindow(42);
+
+    const s1 = win1.suppressKeyActivation({ enter: true });
+    const s2 = win2.suppressKeyActivation({ space: true });
+    expect(windowSetKeyActivationSuppressed).toHaveBeenNthCalledWith(
+      1,
+      41,
+      true,
+      false,
+    );
+    expect(windowSetKeyActivationSuppressed).toHaveBeenNthCalledWith(
+      2,
+      42,
+      false,
+      true,
+    );
+
+    s1.remove();
+    expect(windowSetKeyActivationSuppressed).toHaveBeenNthCalledWith(
+      3,
+      41,
+      false,
+      false,
+    );
+    s2.remove();
+    expect(windowSetKeyActivationSuppressed).toHaveBeenNthCalledWith(
+      4,
+      42,
+      false,
+      false,
+    );
+  });
+});
+
+describe('DesktopWindow focus save/restore and blur', () => {
+  test('saves focus synchronously and restores the captured target', async () => {
+    windowSaveFocusSync.mockReturnValue({
+      tag: 42,
+      instanceId: 7,
+      focusVisible: true,
+    });
+    windowRestoreFocus.mockResolvedValue(true);
+
+    const win = new DesktopWindow(50);
+    const saved = win.saveFocus();
+    expect(windowSaveFocusSync).toHaveBeenCalledWith(50);
+    expect(saved.hasTarget).toBe(true);
+
+    await expect(saved.restore()).resolves.toBe(true);
+    expect(windowRestoreFocus).toHaveBeenCalledWith(50, 42, 7, true);
+  });
+
+  test('returns an empty SavedFocus handle when nothing is focused', async () => {
+    windowSaveFocusSync.mockReturnValue(null);
+
+    const win = new DesktopWindow(51);
+    const saved = win.saveFocus();
+    expect(saved.hasTarget).toBe(false);
+    await expect(saved.restore()).resolves.toBe(false);
+    expect(windowRestoreFocus).not.toHaveBeenCalled();
+  });
+
+  test('blurFocus delegates to windowBlurFocus', async () => {
+    const win = new DesktopWindow(52);
+    await win.blurFocus();
+    expect(windowBlurFocus).toHaveBeenCalledWith(52);
   });
 });

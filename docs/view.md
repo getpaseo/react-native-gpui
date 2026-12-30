@@ -157,11 +157,11 @@ A press captures the pointer. From `onPointerDown` until the button is released,
 
 ### `tabIndex`
 
-Not read on desktop. Tab visits the views that take focus in tree order, as on the web, and Shift+Tab visits them in reverse. A view that is `display: 'none'`, disabled, hidden from accessibility, or has `accessibilityRespondsToUserInteraction={false}` is skipped by Tab and can still take focus from `ref.focus()`. `opacity: 0` and `pointerEvents: 'none'` do not skip a view.
+Controls keyboard focusability and Tab traversal. `tabIndex={0}` makes a view focusable and places it in Tab order (in tree order, and reverse for Shift+Tab). `tabIndex={-1}` keeps the view programmatically focusable via `ref.focus()` while excluding it from Tab traversal. A view that is `display: 'none'`, disabled, hidden from accessibility, or has `accessibilityRespondsToUserInteraction={false}` is skipped by Tab and can still take focus from `ref.focus()`. `opacity: 0` and `pointerEvents: 'none'` do not skip a view.
 
-| Type     |
-| -------- |
-| `number` |
+| Type      |
+| --------- |
+| `0 \| -1` |
 
 ## Differences
 

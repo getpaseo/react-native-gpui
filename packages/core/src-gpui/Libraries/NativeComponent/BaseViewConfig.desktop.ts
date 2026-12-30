@@ -338,6 +338,7 @@ export default {
     accessibilityLiveRegion: true,
     importantForAccessibility: true,
     focusable: true,
+    tabIndex: true,
     desktopDragRegion: true,
     group: true,
     style: {

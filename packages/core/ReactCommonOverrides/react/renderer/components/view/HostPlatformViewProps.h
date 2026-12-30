@@ -4,6 +4,7 @@
 #include <react/renderer/core/PropsMacros.h>
 #include <react/renderer/core/propsConversions.h>
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace facebook::react {
@@ -40,6 +41,12 @@ class HostPlatformViewProps : public BaseViewProps {
             "focusable",
             sourceProps.focusable,
             false)),
+        tabIndex(convertRawProp(
+            context,
+            rawProps,
+            "tabIndex",
+            sourceProps.tabIndex,
+            std::optional<int>{})),
         desktopDragRegion(convertRawProp(
             context,
             rawProps,
@@ -169,6 +176,7 @@ class HostPlatformViewProps : public BaseViewProps {
         outlineColorGiven = value.hasValue();
         return;
       RAW_SET_PROP_SWITCH_CASE_BASIC(focusable);
+      RAW_SET_PROP_SWITCH_CASE_BASIC(tabIndex);
       RAW_SET_PROP_SWITCH_CASE_BASIC(desktopDragRegion);
       RAW_SET_PROP_SWITCH_CASE_BASIC(group);
       RAW_SET_PROP_SWITCH_CASE_BASIC(hoverStyle);
@@ -199,6 +207,7 @@ class HostPlatformViewProps : public BaseViewProps {
   bool outlineWidthGiven{false};
   bool outlineColorGiven{false};
   bool focusable{false};
+  std::optional<int> tabIndex;
   bool desktopDragRegion{false};
   /// The state style props arrive as JSON text produced by the view config in
   /// JS; an empty string means the prop is not set.

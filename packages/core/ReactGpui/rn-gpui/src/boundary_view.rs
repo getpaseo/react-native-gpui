@@ -2182,7 +2182,16 @@ fn handle_node_key_down(
         cx.stop_propagation();
     }
     if !event.is_held
+        && !nav_modifiers.control
+        && !nav_modifiers.platform
+        && !nav_modifiers.alt
+        && !nav_modifiers.shift
         && matches!(event.keystroke.key.as_str(), "enter" | "space")
+        && !crate::focus_modality::is_key_activation_suppressed(
+            window,
+            event.keystroke.key.as_str(),
+            cx,
+        )
         && component != "TextInput"
         && !crate::extensions::interactive::focused_takes_text(window, cx)
         && (accessible

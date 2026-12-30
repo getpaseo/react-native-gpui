@@ -202,6 +202,15 @@ export type DesktopPasteEvent = NativeSyntheticEvent<DesktopPasteEventData>;
 export type ContextMenuEvent = DesktopContextMenuEvent;
 
 declare module 'react-native' {
+  interface TargetedEvent {
+    /**
+     * Present on desktop `onFocus` events: `true` when focus arrived through
+     * keyboard focus navigation and `false` after pointer presses, shortcuts,
+     * or non-navigation keys.
+     */
+    focusVisible?: boolean;
+  }
+
   interface TextInputProps {
     /**
      * Called when files or images are pasted into this input via Cmd/Ctrl+V,

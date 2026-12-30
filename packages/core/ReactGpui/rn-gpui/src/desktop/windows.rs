@@ -82,6 +82,13 @@ impl DesktopWindows {
             .and_then(|key| self.by_key.get(key))
     }
 
+    pub fn key_for_window_id(&self, window_id: gpui::WindowId) -> Option<u32> {
+        self.by_key
+            .values()
+            .find(|entry| entry.handle.window_id() == window_id)
+            .map(|entry| entry.key)
+    }
+
     pub fn keys(&self) -> Vec<u32> {
         self.by_key.keys().copied().collect()
     }
@@ -597,6 +604,7 @@ fn finish_close(cx: &mut App, key: u32, entry: WindowEntry, remove_window: bool)
     super::zoom::forget(surface_id);
     let handle = entry.handle;
     crate::focus_modality::forget_window(handle.window_id(), cx);
+    crate::focus_restore::unregister_window(key, handle.window_id(), cx);
     if let Some(store) = store_from(cx) {
         // Only the registry entry is dropped here. `stop_surface` goes through
         // Fabric's `SurfaceManager`, which can re-enter the JS thread while this
@@ -1023,6 +1031,49 @@ pub fn set_tab_navigation_suppressed(
     };
     let window_id = entry.handle.window_id();
     crate::focus_modality::set_tab_navigation_suppressed(window_id, tab, shift_tab, cx);
+    Ok(json!({"windowId": key}))
+}
+
+pub fn set_key_activation_suppressed(
+    cx: &mut App,
+    key: u32,
+    enter: bool,
+    space: bool,
+) -> DesktopResult {
+    let Some(entry) = cx.global::<DesktopWindowsGlobal>().0.get(key) else {
+        return Err(DesktopError::not_found(format!("window {key} is not open")));
+    };
+    let window_id = entry.handle.window_id();
+    crate::focus_modality::set_key_activation_suppressed(window_id, enter, space, cx);
+    Ok(json!({"windowId": key}))
+}
+
+pub fn restore_focus(
+    cx: &mut App,
+    key: u32,
+    snapshot: crate::focus_restore::SavedFocusSnapshot,
+) -> Result<bool, DesktopError> {
+    let Some(entry) = cx.global::<DesktopWindowsGlobal>().0.get(key) else {
+        return Ok(false);
+    };
+    entry
+        .handle
+        .update(cx, |_root, window, cx| {
+            crate::focus_restore::restore_focus_in_window(window, snapshot, cx)
+        })
+        .or(Ok(false))
+}
+
+pub fn blur_focus(cx: &mut App, key: u32) -> DesktopResult {
+    let Some(entry) = cx.global::<DesktopWindowsGlobal>().0.get(key) else {
+        return Err(DesktopError::not_found(format!("window {key} is not open")));
+    };
+    entry
+        .handle
+        .update(cx, |_root, window, cx| {
+            crate::focus_restore::blur_focus_in_window(window, cx);
+        })
+        .map_err(|error| DesktopError::failed(format!("window {key} is gone: {error}")))?;
     Ok(json!({"windowId": key}))
 }
 

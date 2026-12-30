@@ -2518,7 +2518,11 @@ impl Render for SurfaceRootView {
                     crate::file_drop::left_unanswered(window, cx, event.position);
                     return;
                 }
-                if event.pressed_button.is_none() || crate::events::press_belongs_to_window() {
+                if event.pressed_button.is_none() {
+                    crate::events::hover(window, cx, None, event.position);
+                    return;
+                }
+                if crate::events::press_belongs_to_window() {
                     return;
                 }
                 crate::events::move_pressed(
@@ -6751,5 +6755,420 @@ mod test_app_context_tests {
             .unwrap()
             .expect("render_to_image");
         check_rgb(&light, [0xFF, 0xFF, 0xFF], "updated Light theme");
+    }
+
+    #[gpui::test]
+    fn visible_modal_portal_blurs_focused_background_input_even_without_modal_targets(
+        cx: &mut TestAppContext,
+    ) {
+        crate::builtins::modal::register();
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+
+        let mut input = create(1, "TextInput");
+        input.view.accessibility_responds_to_interaction = true;
+        input.extension_props_json = r#"{"editable":true}"#.into();
+        apply(cx, &store, vec![input, insert(1, -1)]);
+        draw(cx, window);
+        focus_node(cx, &store, window, 1);
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+        let _ = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+
+        // Mount a visible modal portal with only non-focusable content.
+        let mut portal = create(100, "ModalHostView");
+        portal.extension_props_json = r#"{"visible":true}"#.into();
+        let content = create(101, "View");
+        apply(
+            cx,
+            &store,
+            vec![portal, insert_at(100, -1, 1), content, insert(101, 100)],
+        );
+        draw(cx, window);
+        cx.update_window(window, |_, window, app| {
+            crate::accessibility::sync_modal_focus(window, app);
+        })
+        .unwrap();
+        draw(cx, window);
+
+        assert_eq!(
+            focused_tag(cx, &store, window),
+            None,
+            "mounting a visible modal portal must blur focused background TextInput"
+        );
+        let blur_events = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+        assert!(
+            blur_events
+                .iter()
+                .any(|(tag, ty, _)| *tag == 1 && ty == "topBlur"),
+            "expected topBlur on background TextInput, got {blur_events:?}"
+        );
+
+        // Keystrokes while the modal is open must not reach the blurred background input.
+        press_key(cx, window, "a");
+        draw(cx, window);
+        assert!(
+            key_down_targets(cx, &store).is_empty(),
+            "blurred background input must not receive keystrokes behind visible modal"
+        );
+
+        // Closing the modal restores focus to the background input.
+        apply(cx, &store, vec![remove(100, -1), delete(101), delete(100)]);
+        draw(cx, window);
+        cx.update_window(window, |_, window, app| {
+            crate::accessibility::sync_modal_focus(window, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(
+            focused_tag(cx, &store, window),
+            Some(1),
+            "closing modal must restore focus to background TextInput"
+        );
+    }
+
+    #[gpui::test]
+    fn tab_index_controls_programmatic_focus_and_tab_traversal(cx: &mut TestAppContext) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+
+        // Node 1: plain View with tabIndex={0} (focusable prop false) -> focusable & Tab stop.
+        let mut tab_zero = create(1, "View");
+        tab_zero.view.accessibility_responds_to_interaction = true;
+        tab_zero.view.has_tab_index = true;
+        tab_zero.view.tab_index = 0;
+
+        // Node 2: button with tabIndex={-1} -> programmatically focusable, excluded from Tab.
+        let mut tab_neg = focusable_button(create(2, "View"));
+        tab_neg.view.has_tab_index = true;
+        tab_neg.view.tab_index = -1;
+
+        // Node 3: TextInput with tabIndex={-1} -> programmatically focusable, excluded from Tab.
+        let mut input_neg = create(3, "TextInput");
+        input_neg.view.accessibility_responds_to_interaction = true;
+        input_neg.view.has_tab_index = true;
+        input_neg.view.tab_index = -1;
+        input_neg.extension_props_json = r#"{"editable":true}"#.into();
+
+        // Node 4: normal focusable button (tabIndex unset) -> Tab stop.
+        let btn_default = focusable_button(create(4, "View"));
+
+        apply(
+            cx,
+            &store,
+            vec![
+                tab_zero,
+                insert(1, -1),
+                tab_neg,
+                insert_at(2, -1, 1),
+                input_neg,
+                insert_at(3, -1, 2),
+                btn_default,
+                insert_at(4, -1, 3),
+            ],
+        );
+        draw(cx, window);
+
+        // Tab traversal must visit only nodes 1 and 4 (skipping tabIndex={-1} nodes 2 and 3).
+        assert_eq!(tab_order(cx, &store, window, false, 3), vec![1, 4, 1]);
+        assert_eq!(tab_order(cx, &store, window, true, 3), vec![4, 1, 4]);
+
+        // Programmatic focus still works on tabIndex={-1} views and TextInputs.
+        let _ = key_down_targets(cx, &store);
+        focus_node(cx, &store, window, 2);
+        assert_eq!(focused_tag(cx, &store, window), Some(2));
+        press_key(cx, window, "a");
+        assert_eq!(key_down_targets(cx, &store), vec![2]);
+
+        focus_node(cx, &store, window, 3);
+        assert_eq!(focused_tag(cx, &store, window), Some(3));
+
+        // Dynamically changing node 2 from tabIndex={-1} to tabIndex={0} adds it to Tab order.
+        let mut promote = focusable_button(create(2, "View"));
+        promote.kind = MountKind::Update;
+        promote.view.has_tab_index = true;
+        promote.view.tab_index = 0;
+        apply(cx, &store, vec![promote]);
+        draw(cx, window);
+        assert_eq!(tab_order(cx, &store, window, false, 3), vec![1, 2, 4]);
+    }
+
+    #[gpui::test]
+    fn focus_events_report_focus_visible_for_keyboard_and_pointer_across_views_and_inputs(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+
+        let mut btn = focusable_button(create(1, "View"));
+        btn.frame = rn_gpui_sys::ffi::RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 40.0,
+        };
+        let mut input = create(2, "TextInput");
+        input.frame = rn_gpui_sys::ffi::RectF {
+            x: 0.0,
+            y: 50.0,
+            w: 100.0,
+            h: 40.0,
+        };
+        input.view.accessibility_responds_to_interaction = true;
+        input.extension_props_json = r#"{"editable":true}"#.into();
+        apply(
+            cx,
+            &store,
+            vec![btn, insert(1, -1), input, insert_at(2, -1, 1)],
+        );
+        draw(cx, window);
+        focus_node(cx, &store, window, 1);
+        let _ = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+
+        // Keyboard Tab into TextInput 2 -> topFocus { focusVisible: true }.
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(2));
+        let ev2 = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+        assert!(
+            ev2.iter().any(|(tag, ty, payload)| *tag == 2
+                && ty == "topFocus"
+                && payload["focusVisible"] == true),
+            "Tab to TextInput must emit topFocus with focusVisible: true, got {ev2:?}"
+        );
+
+        // Keyboard Tab into button 1 -> focus { focusVisible: true }.
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+        let ev1 = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+        assert!(
+            ev1.iter().any(|(tag, ty, payload)| *tag == 1
+                && ty == "focus"
+                && payload["focusVisible"] == true),
+            "Tab to View must emit focusVisible: true, got {ev1:?}"
+        );
+
+        // Pointer click on TextInput 2 -> topFocus { focusVisible: false }.
+        cx.update_window(window, |_, window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: gpui::MouseButton::Left,
+                    position: gpui::point(px(20.0), px(70.0)),
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                app,
+            );
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(2));
+        let ev4 = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+        assert!(
+            ev4.iter().any(|(tag, ty, payload)| *tag == 2
+                && ty == "topFocus"
+                && payload["focusVisible"] == false),
+            "Pointer click on TextInput must emit topFocus with focusVisible: false, got {ev4:?}"
+        );
+
+        // Pointer click on button 1 -> focus { focusVisible: false }.
+        cx.update_window(window, |_, window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: gpui::MouseButton::Left,
+                    position: gpui::point(px(20.0), px(20.0)),
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                app,
+            );
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+        let ev3 = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+        assert!(
+            ev3.iter().any(|(tag, ty, payload)| *tag == 1
+                && ty == "focus"
+                && payload["focusVisible"] == false),
+            "Pointer click on View must emit focusVisible: false, got {ev3:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn focus_save_restore_and_blur_preserve_modality_and_reject_invalid_targets(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        let window_id = window.window_id();
+        activate(cx, window);
+
+        apply(
+            cx,
+            &store,
+            vec![
+                focusable_button(create(1, "View")),
+                insert(1, -1),
+                focusable_button(create(2, "View")),
+                insert_at(2, -1, 1),
+            ],
+        );
+        draw(cx, window);
+
+        // Tab from button 2 to button 1 (focus_visible == true) and save focus.
+        focus_node(cx, &store, window, 2);
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+        assert!(focus_ring_shown(cx, &store, window, 1));
+        let saved_keyboard = cx
+            .read(|app| crate::focus_restore::save_focus_for_window(window_id, app))
+            .expect("focused button 1 must be captured");
+        assert_eq!(saved_keyboard.tag, 1);
+        assert!(saved_keyboard.focus_visible);
+
+        // Blur clears focus cleanly without focus_restore undoing it.
+        cx.update_window(window, |_, window, app| {
+            crate::focus_restore::blur_focus_in_window(window, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), None);
+        assert_eq!(
+            cx.read(|app| crate::focus_restore::save_focus_for_window(window_id, app)),
+            None
+        );
+
+        // Restore returns true and preserves focus_visible == true.
+        let restored = cx
+            .update_window(window, |_, window, app| {
+                crate::focus_restore::restore_focus_in_window(window, saved_keyboard, app)
+            })
+            .unwrap();
+        draw(cx, window);
+        assert!(restored);
+        assert_eq!(focused_tag(cx, &store, window), Some(1));
+        assert!(focus_ring_shown(cx, &store, window, 1));
+
+        // Pointer/programmatic focus on button 2 (focus_visible == false).
+        move_mouse(cx, window);
+        cx.update_window(window, |_, window, app| {
+            crate::focus_modality::clear_keyboard_navigation(window, app);
+        })
+        .unwrap();
+        focus_node(cx, &store, window, 2);
+        assert!(!focus_ring_shown(cx, &store, window, 2));
+        let saved_pointer = cx
+            .read(|app| crate::focus_restore::save_focus_for_window(window_id, app))
+            .expect("focused button 2 must be captured");
+        assert_eq!(saved_pointer.tag, 2);
+        assert!(!saved_pointer.focus_visible);
+
+        // Move focus away to button 1, then restore button 2 with focus_visible == false.
+        focus_node(cx, &store, window, 1);
+        let restored_pointer = cx
+            .update_window(window, |_, window, app| {
+                crate::focus_restore::restore_focus_in_window(window, saved_pointer, app)
+            })
+            .unwrap();
+        draw(cx, window);
+        assert!(restored_pointer);
+        assert_eq!(focused_tag(cx, &store, window), Some(2));
+        assert!(!focus_ring_shown(cx, &store, window, 2));
+
+        // Unmounting button 2 invalidates its saved snapshot.
+        apply(cx, &store, vec![remove(2, -1), delete(2)]);
+        draw(cx, window);
+        let restored_gone = cx
+            .update_window(window, |_, window, app| {
+                crate::focus_restore::restore_focus_in_window(window, saved_pointer, app)
+            })
+            .unwrap();
+        assert!(!restored_gone);
+
+        // Disabling button 1 rejects restore.
+        let mut disabled = focusable_button(create(1, "View"));
+        disabled.kind = MountKind::Update;
+        disabled.view.accessibility_disabled = true;
+        apply(cx, &store, vec![disabled]);
+        draw(cx, window);
+        let restored_disabled = cx
+            .update_window(window, |_, window, app| {
+                crate::focus_restore::restore_focus_in_window(window, saved_keyboard, app)
+            })
+            .unwrap();
+        assert!(!restored_disabled);
+    }
+
+    #[gpui::test]
+    fn suppress_key_activation_guards_enter_and_space_click_synthesis_independently(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        let window_id = window.window_id();
+        activate(cx, window);
+
+        apply(
+            cx,
+            &store,
+            vec![focusable_button(create(1, "View")), insert(1, -1)],
+        );
+        draw(cx, window);
+        focus_node(cx, &store, window, 1);
+        let _ = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+
+        let take_click_and_keydown = |cx: &mut TestAppContext| {
+            let events = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+            let clicks = events
+                .iter()
+                .filter(|(tag, ty, _)| *tag == 1 && ty == "click")
+                .count();
+            let keydowns = events
+                .iter()
+                .filter(|(tag, ty, _)| *tag == 1 && ty == "topKeyDown")
+                .count();
+            (clicks, keydowns)
+        };
+
+        // Baseline: both Enter and Space synthesize click + dispatch topKeyDown.
+        press_key(cx, window, "enter");
+        assert_eq!(take_click_and_keydown(cx), (1, 1));
+        press_key(cx, window, "space");
+        assert_eq!(take_click_and_keydown(cx), (1, 1));
+
+        // Suppress Enter only: Enter dispatches topKeyDown with no click; Space still clicks.
+        cx.update_window(window, |_, _, app| {
+            crate::focus_modality::set_key_activation_suppressed(window_id, true, false, app);
+        })
+        .unwrap();
+        press_key(cx, window, "enter");
+        assert_eq!(take_click_and_keydown(cx), (0, 1));
+        press_key(cx, window, "space");
+        assert_eq!(take_click_and_keydown(cx), (1, 1));
+
+        // Suppress Space only: Space dispatches topKeyDown with no click; Enter clicks again.
+        cx.update_window(window, |_, _, app| {
+            crate::focus_modality::set_key_activation_suppressed(window_id, false, true, app);
+        })
+        .unwrap();
+        press_key(cx, window, "space");
+        assert_eq!(take_click_and_keydown(cx), (0, 1));
+        press_key(cx, window, "enter");
+        assert_eq!(take_click_and_keydown(cx), (1, 1));
+
+        // Unsuppress both: both synthesize click again.
+        cx.update_window(window, |_, _, app| {
+            crate::focus_modality::set_key_activation_suppressed(window_id, false, false, app);
+        })
+        .unwrap();
+        press_key(cx, window, "enter");
+        assert_eq!(take_click_and_keydown(cx), (1, 1));
+        press_key(cx, window, "space");
+        assert_eq!(take_click_and_keydown(cx), (1, 1));
     }
 }

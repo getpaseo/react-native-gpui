@@ -20,8 +20,141 @@
 //! event they did not ask for.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use gpui::{App, Context, FocusHandle, Global, Subscription, WeakFocusHandle, Window, WindowId};
+
+/// A lightweight snapshot of the focused view in a window that can be captured
+/// synchronously from the JS thread and restored later if the same mounted view
+/// instance is still alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedFocusSnapshot {
+    pub tag: i32,
+    pub instance_id: u64,
+    pub focus_visible: bool,
+}
+
+static NEXT_FOCUS_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_focus_instance_id() -> u64 {
+    NEXT_FOCUS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Default)]
+struct WindowFocusSnapshots(HashMap<WindowId, SavedFocusSnapshot>);
+impl Global for WindowFocusSnapshots {}
+
+fn js_mirror() -> &'static Mutex<HashMap<u32, SavedFocusSnapshot>> {
+    static MIRROR: OnceLock<Mutex<HashMap<u32, SavedFocusSnapshot>>> = OnceLock::new();
+    MIRROR.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn desktop_window_key(window_id: WindowId, cx: &App) -> Option<u32> {
+    cx.try_global::<crate::desktop::windows::DesktopWindowsGlobal>()
+        .and_then(|global| global.0.key_for_window_id(window_id))
+}
+
+pub(crate) fn unregister_window(key: u32, window_id: WindowId, cx: &mut App) {
+    js_mirror()
+        .lock()
+        .expect("focus mirror poisoned")
+        .remove(&key);
+    if cx.has_global::<WindowFocusSnapshots>() {
+        cx.global_mut::<WindowFocusSnapshots>().0.remove(&window_id);
+    }
+}
+
+pub(crate) fn record_focused(
+    window_id: WindowId,
+    tag: i32,
+    instance_id: u64,
+    focus_visible: bool,
+    cx: &mut App,
+) {
+    let snapshot = SavedFocusSnapshot {
+        tag,
+        instance_id,
+        focus_visible,
+    };
+    cx.default_global::<WindowFocusSnapshots>()
+        .0
+        .insert(window_id, snapshot);
+    if let Some(key) = desktop_window_key(window_id, cx) {
+        js_mirror()
+            .lock()
+            .expect("focus mirror poisoned")
+            .insert(key, snapshot);
+    }
+}
+
+pub(crate) fn clear_focused_if(window_id: WindowId, tag: i32, cx: &mut App) {
+    if cx.has_global::<WindowFocusSnapshots>() {
+        let map = &mut cx.global_mut::<WindowFocusSnapshots>().0;
+        if map
+            .get(&window_id)
+            .is_some_and(|snapshot| snapshot.tag == tag)
+        {
+            map.remove(&window_id);
+        }
+    }
+    if let Some(key) = desktop_window_key(window_id, cx) {
+        let mut mirror = js_mirror().lock().expect("focus mirror poisoned");
+        if mirror.get(&key).is_some_and(|snapshot| snapshot.tag == tag) {
+            mirror.remove(&key);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn save_focus_for_window(window_id: WindowId, cx: &App) -> Option<SavedFocusSnapshot> {
+    cx.try_global::<WindowFocusSnapshots>()
+        .and_then(|map| map.0.get(&window_id).copied())
+}
+
+pub(crate) fn save_focus_for_key(key: u32) -> Option<SavedFocusSnapshot> {
+    js_mirror()
+        .lock()
+        .expect("focus mirror poisoned")
+        .get(&key)
+        .copied()
+}
+
+/// Restores focus to a previously saved snapshot if the same mounted view
+/// instance is still alive, focusable, visible, and not hidden behind an active
+/// modal. Preserves the snapshot's `focus_visible` modality.
+pub(crate) fn restore_focus_in_window(
+    window: &mut Window,
+    snapshot: SavedFocusSnapshot,
+    cx: &mut App,
+) -> bool {
+    if crate::accessibility::hidden_by_active_modal(snapshot.tag, cx) {
+        return false;
+    }
+    let handle = crate::store::store_from(cx).and_then(|store| {
+        let tree = store.read(cx).tree.borrow();
+        let node = tree.nodes.get(&snapshot.tag)?;
+        if node.focus_instance_id != snapshot.instance_id
+            || !node.takes_focus()
+            || node.view.display_none
+            || node.view.accessibility_disabled
+            || node.view.accessibility_hidden
+        {
+            return None;
+        }
+        node.focus_handle.clone()
+    });
+    let Some(handle) = handle else {
+        return false;
+    };
+    crate::focus_modality::focus_with_visibility(window, &handle, snapshot.focus_visible, cx);
+    true
+}
+
+/// Clears keyboard focus in `window` without moving focus to another view.
+pub(crate) fn blur_focus_in_window(window: &mut Window, cx: &mut App) {
+    window.blur(cx);
+}
 
 /// What was focused last in a window, and where focus goes if it goes away.
 #[derive(Clone)]
@@ -80,10 +213,12 @@ fn restore(window: &mut Window, cx: &mut App) {
     }
     let target = crate::store::store_from(cx).and_then(|store| {
         let tree = store.read(cx).tree.borrow();
-        anchor
-            .around
-            .iter()
-            .find_map(|&tag| tree.mounted_focus_handle(tag))
+        anchor.around.iter().find_map(|&tag| {
+            if crate::accessibility::hidden_by_active_modal(tag, cx) {
+                return None;
+            }
+            tree.mounted_focus_handle(tag)
+        })
     });
     if let Some(target) = target {
         crate::focus_modality::focus_with_visibility(window, &target, anchor.focus_visible, cx);

@@ -115,6 +115,8 @@ pub mod ffi {
         pub accessibility_large_content_enabled: bool,
         pub accessibility_large_content_title: String,
         pub focusable: bool,
+        pub has_tab_index: bool,
+        pub tab_index: i32,
         pub desktop_drag_region: bool,
         /// "minimize" | "maximize" | "close" for a custom caption button.
         pub on_context_menu: bool,

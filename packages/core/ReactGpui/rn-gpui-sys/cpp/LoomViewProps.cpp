@@ -303,6 +303,19 @@ void setAccessibilityRespondsToInteraction(
       converted<bool>(state, value, true);
 }
 
+void setTabIndex(ParseState& state, const folly::dynamic& value) {
+  if (value.isInt()) {
+    state.view.has_tab_index = true;
+    state.view.tab_index = static_cast<int32_t>(value.asInt());
+  } else if (value.isDouble()) {
+    state.view.has_tab_index = true;
+    state.view.tab_index = static_cast<int32_t>(value.asDouble());
+  } else {
+    state.view.has_tab_index = false;
+    state.view.tab_index = 0;
+  }
+}
+
 void setOnContextMenu(ParseState& state, const folly::dynamic& value) {
   state.contextMenu = converted<bool>(state, value, false);
 }
@@ -484,6 +497,7 @@ const std::unordered_map<std::string_view, Handler>& handlers() {
       {"testID", &setTestId},
       {"nativeID", &setNativeId},
       {"focusable", &setFocusable},
+      {"tabIndex", &setTabIndex},
       {"desktopDragRegion", &setDesktopDragRegion},
       {"group", &setGroup},
       {"hoverStyle", &setHoverStyle},

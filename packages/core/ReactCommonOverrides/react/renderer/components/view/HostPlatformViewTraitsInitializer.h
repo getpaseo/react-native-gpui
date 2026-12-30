@@ -16,7 +16,7 @@ inline bool formsView(const ViewProps & /*props*/)
 
 inline bool isKeyboardFocusable(const ViewProps &props)
 {
-  return props.focusable;
+  return props.focusable || props.tabIndex.has_value();
 }
 
 } // namespace facebook::react::HostPlatformViewTraitsInitializer

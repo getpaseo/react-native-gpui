@@ -21,6 +21,8 @@ struct WindowFocusState {
     keyboard_navigation: bool,
     suppress_tab: bool,
     suppress_shift_tab: bool,
+    suppress_enter_activation: bool,
+    suppress_space_activation: bool,
     focus_ring_color: Option<u32>,
     pending_override: Option<(WeakFocusHandle, bool)>,
 }
@@ -181,6 +183,28 @@ pub(crate) fn set_tab_navigation_suppressed(
     let state = state_for(cx, window_id);
     state.suppress_tab = tab;
     state.suppress_shift_tab = shift_tab;
+}
+
+pub(crate) fn set_key_activation_suppressed(
+    window_id: WindowId,
+    enter: bool,
+    space: bool,
+    cx: &mut App,
+) {
+    let state = state_for(cx, window_id);
+    state.suppress_enter_activation = enter;
+    state.suppress_space_activation = space;
+}
+
+pub(crate) fn is_key_activation_suppressed(window: &Window, key: &str, cx: &App) -> bool {
+    let window_id = window.window_handle().window_id();
+    cx.try_global::<FocusModalityState>()
+        .and_then(|map| map.0.get(&window_id))
+        .is_some_and(|state| match key {
+            "enter" => state.suppress_enter_activation,
+            "space" => state.suppress_space_activation,
+            _ => false,
+        })
 }
 
 pub(crate) fn is_tab_navigation_suppressed(window: &Window, shift: bool, cx: &App) -> bool {

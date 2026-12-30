@@ -4,6 +4,14 @@ All notable changes to `@react-native-gpui/core` are listed here. Each version's
 
 ## Unreleased
 
+- Added core desktop focus and hover interaction primitives across JS, C++, and Rust:
+  - `Pressable.desktop.js` now tracks direct `onFocus`/`onBlur` state (ignoring bubbled descendant focus events and clearing while `disabled`) and exposes `focused` alongside `pressed` and `hovered` in both `style(state)` and `children(state)`.
+  - Added `tabIndex` support across desktop views (`View.desktop.js`, `HostPlatformViewProps`, `MountBatchBuilder`, `LoomViewProps`, `ViewPropsFlat`, and `RNNode`): `tabIndex={-1}` remains programmatically focusable via `.focus()` while staying excluded from `Tab`/`Shift+Tab` traversal, and `tabIndex={0}` marks a focusable Tab stop.
+  - Augmented `TargetedEvent` with `focusVisible?: boolean` and verified both `View` and `TextInput` focus events report the renderer's keyboard vs. pointer focus-visibility modality.
+  - Mounting a visible modal portal (`ModalHostView` / `accessibilityViewIsModal`) now blurs any focused non-portal background node even when the modal has no focusable children yet, and closing a modal avoids overwriting focus when focus was already moved to another non-modal target; added `DesktopWindow.saveFocus()` (synchronous focus-mirror snapshot with `SavedFocus.restore()` preserving `focusVisible` and validating mounted instance identity) and `DesktopWindow.blurFocus()`.
+  - Added ref-counted, per-window `DesktopWindow.suppressKeyActivation({ enter?, space? }): Subscription` (and guarded unmodified `Enter`/`Space` click synthesis in `boundary_view.rs`) so active JS overlays claiming `Enter` or `Space` do not double-activate with Rust's accessibility click synthesis.
+  - Fixed `SurfaceRootView::on_mouse_move` returning early when no mouse button is pressed so moving the pointer off a hovered view onto bare root or `pointerEvents="box-none"` areas reliably clears hover state and dispatches `topPointerOut`/`topPointerLeave`.
+  - Needs a new prebuilt runtime release after merge because `ReactCommonOverrides/` and `rn-gpui-sys/` changed to carry `tabIndex`.
 - Defaulted editable `TextInput` and selectable `<Text>` nodes to `CursorStyle::IBeam` when `style.cursor` is unset (`auto`) and the node receives pointer events, while leaving explicit `style.cursor` overrides, non-editable inputs, non-selectable `<Text>`, buttons, and menu items unchanged (default `Arrow`). Pure Rust change; no prebuilt binary update needed.
 - Reset inherited `window_control_area` at portal boundaries in `refresh_inherited_subtree` so portals (including `ModalHostView` and dynamic `ComponentRenderer::portal` nodes) anchored inside a `desktopDragRegion` never inherit `WindowControlArea::Drag` onto passive modal chrome, while preserving drag regions explicitly declared inside a portal. Pure Rust change; no prebuilt binary update needed.
 

@@ -3,8 +3,8 @@ use rn_gpui_module::{FromValue, ModuleError, ModuleThread, Path, Value};
 use crate::bootstrap::{WindowBackground, WindowTitleBar};
 use crate::builtins::main_thread::on_main;
 use crate::builtins::rn_gpui_specs::{
-    NativeGpuiWindowsEvents, NativeGpuiWindowsSpec, WindowHandle, WindowList, WindowOpenOptions,
-    WindowState,
+    NativeGpuiWindowsEvents, NativeGpuiWindowsSpec, SavedFocusSnapshot, WindowHandle, WindowList,
+    WindowOpenOptions, WindowState,
 };
 use crate::desktop::errors::{DesktopError, DesktopResult};
 use crate::desktop::windows;
@@ -293,6 +293,59 @@ impl NativeGpuiWindowsSpec for WindowsModule {
         .await?
         .map(|_| ())
         .map_err(module_error)
+    }
+
+    async fn window_set_key_activation_suppressed(
+        &self,
+        window_id: i32,
+        enter: bool,
+        space: bool,
+    ) -> Result<(), ModuleError> {
+        on_main(move |cx| {
+            windows::set_key_activation_suppressed(cx, window_key(window_id), enter, space)
+        })
+        .await?
+        .map(|_| ())
+        .map_err(module_error)
+    }
+
+    fn window_save_focus_sync(
+        &self,
+        window_id: i32,
+    ) -> Result<Option<SavedFocusSnapshot>, ModuleError> {
+        Ok(
+            crate::focus_restore::save_focus_for_key(window_key(window_id)).map(|snapshot| {
+                SavedFocusSnapshot {
+                    tag: snapshot.tag,
+                    instance_id: snapshot.instance_id as f64,
+                    focus_visible: snapshot.focus_visible,
+                }
+            }),
+        )
+    }
+
+    async fn window_restore_focus(
+        &self,
+        window_id: i32,
+        tag: i32,
+        instance_id: f64,
+        focus_visible: bool,
+    ) -> Result<bool, ModuleError> {
+        let snapshot = crate::focus_restore::SavedFocusSnapshot {
+            tag,
+            instance_id: instance_id as u64,
+            focus_visible,
+        };
+        on_main(move |cx| windows::restore_focus(cx, window_key(window_id), snapshot))
+            .await?
+            .map_err(module_error)
+    }
+
+    async fn window_blur_focus(&self, window_id: i32) -> Result<(), ModuleError> {
+        on_main(move |cx| windows::blur_focus(cx, window_key(window_id)))
+            .await?
+            .map(|_| ())
+            .map_err(module_error)
     }
 
     async fn window_set_focus_ring_color(

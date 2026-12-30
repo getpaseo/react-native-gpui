@@ -31,6 +31,10 @@ const tabSuppressionCounts = new Map<
   number,
   { tab: number; shiftTab: number }
 >();
+const keyActivationSuppressionCounts = new Map<
+  number,
+  { enter: number; space: number }
+>();
 
 export interface WindowBounds {
   x: number;
@@ -102,6 +106,23 @@ export interface TabNavigationSuppression {
   tab?: boolean;
   /** Suppress native `Shift+Tab` backward focus traversal. Defaults to `false`. */
   shiftTab?: boolean;
+}
+
+export interface KeyActivationSuppression {
+  /** Suppress native accessibility click synthesis on unmodified `Enter`. Defaults to `false`. */
+  enter?: boolean;
+  /** Suppress native accessibility click synthesis on unmodified `Space`. Defaults to `false`. */
+  space?: boolean;
+}
+
+export interface SavedFocus {
+  /** Whether a view held keyboard focus when `saveFocus()` was called. */
+  readonly hasTarget: boolean;
+  /**
+   * Restores focus to the saved view if that mounted instance is still alive,
+   * preserving its keyboard focus-ring (`focusVisible`) modality.
+   */
+  restore(): Promise<boolean>;
 }
 
 const EVENT_NAMES: Record<WindowEventName, string> = {
@@ -240,6 +261,103 @@ export class DesktopWindow {
         }
       },
     };
+  }
+
+  /**
+   * Suppresses native accessibility click synthesis on unmodified `Enter`
+   * and/or `Space` in this window until the returned subscription is removed,
+   * so active JavaScript overlays claiming those keys do not double-activate
+   * focused controls. Multiple callers compose independently per window via
+   * reference counting; native click synthesis resumes once the last active
+   * subscription for that key is removed.
+   */
+  suppressKeyActivation(options: KeyActivationSuppression): Subscription {
+    const suppressEnter = Boolean(options.enter);
+    const suppressSpace = Boolean(options.space);
+    if (!suppressEnter && !suppressSpace) {
+      return { remove: () => {} };
+    }
+    const counts = keyActivationSuppressionCounts.get(this.id) ?? {
+      enter: 0,
+      space: 0,
+    };
+    const prevEnter = counts.enter > 0;
+    const prevSpace = counts.space > 0;
+    if (suppressEnter) counts.enter += 1;
+    if (suppressSpace) counts.space += 1;
+    keyActivationSuppressionCounts.set(this.id, counts);
+    const nextEnter = counts.enter > 0;
+    const nextSpace = counts.space > 0;
+    if (prevEnter !== nextEnter || prevSpace !== nextSpace) {
+      request(native =>
+        native.windowSetKeyActivationSuppressed(this.id, nextEnter, nextSpace),
+      ).catch(() => {});
+    }
+    let removed = false;
+    return {
+      remove: () => {
+        if (removed) return;
+        removed = true;
+        const current = keyActivationSuppressionCounts.get(this.id);
+        if (!current) return;
+        const beforeEnter = current.enter > 0;
+        const beforeSpace = current.space > 0;
+        if (suppressEnter) current.enter = Math.max(0, current.enter - 1);
+        if (suppressSpace) current.space = Math.max(0, current.space - 1);
+        const afterEnter = current.enter > 0;
+        const afterSpace = current.space > 0;
+        if (current.enter === 0 && current.space === 0) {
+          keyActivationSuppressionCounts.delete(this.id);
+        }
+        if (beforeEnter !== afterEnter || beforeSpace !== afterSpace) {
+          request(native =>
+            native.windowSetKeyActivationSuppressed(
+              this.id,
+              afterEnter,
+              afterSpace,
+            ),
+          ).catch(() => {});
+        }
+      },
+    };
+  }
+
+  /**
+   * Captures the view currently holding keyboard focus in this window (along
+   * with its `focusVisible` modality) synchronously from the focus mirror so
+   * overlays can restore focus on close without racing modal focus transfer.
+   */
+  saveFocus(): SavedFocus {
+    let snapshot: {
+      tag: number;
+      instanceId: number;
+      focusVisible: boolean;
+    } | null = null;
+    try {
+      snapshot = NativeGpuiWindows?.windowSaveFocusSync(this.id) ?? null;
+    } catch {
+      snapshot = null;
+    }
+    const windowId = this.id;
+    return {
+      hasTarget: snapshot !== null,
+      restore: () => {
+        if (snapshot === null) {
+          return Promise.resolve(false);
+        }
+        const { tag, instanceId, focusVisible } = snapshot;
+        return request(native =>
+          native.windowRestoreFocus(windowId, tag, instanceId, focusVisible),
+        );
+      },
+    };
+  }
+
+  /**
+   * Clears keyboard focus in this window without moving focus to another view.
+   */
+  blurFocus(): Promise<void> {
+    return request(native => native.windowBlurFocus(this.id));
   }
 
   /**
