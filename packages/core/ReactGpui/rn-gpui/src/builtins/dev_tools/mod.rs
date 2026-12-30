@@ -52,12 +52,27 @@ fn parse_duration_ms(duration_ms: Option<f64>) -> Result<u64, ModuleError> {
     let Some(duration_ms) = duration_ms else {
         return Ok(perf_trace::DEFAULT_DURATION_MS);
     };
-    if !duration_ms.is_finite() || duration_ms <= 0.0 || duration_ms > u64::MAX as f64 {
-        return Err(ModuleError::new(
-            "durationMs must be a positive finite number",
-        ));
+    if !duration_ms.is_finite()
+        || duration_ms <= 0.0
+        || duration_ms > perf_trace::MAX_DURATION_MS as f64
+    {
+        return Err(ModuleError::new(format!(
+            "durationMs must be a positive finite number up to {} ms",
+            perf_trace::MAX_DURATION_MS
+        )));
     }
-    Ok(duration_ms.round().max(1.0) as u64)
+    let ms = duration_ms.round().max(1.0) as u64;
+    if ms > perf_trace::MAX_DURATION_MS
+        || std::time::Instant::now()
+            .checked_add(std::time::Duration::from_millis(ms))
+            .is_none()
+    {
+        return Err(ModuleError::new(format!(
+            "durationMs must be a positive finite number up to {} ms",
+            perf_trace::MAX_DURATION_MS
+        )));
+    }
+    Ok(ms)
 }
 
 impl NativeGpuiDevToolsSpec for DevToolsModule {
@@ -136,9 +151,16 @@ mod tests {
     }
 
     #[test]
-    fn duration_validation_defaults_to_5s_and_rejects_non_positive() {
+    fn duration_validation_defaults_to_5s_and_enforces_bounds() {
         assert_eq!(parse_duration_ms(None).unwrap(), 5_000);
         assert_eq!(parse_duration_ms(Some(1000.0)).unwrap(), 1_000);
+        assert_eq!(
+            parse_duration_ms(Some(perf_trace::MAX_DURATION_MS as f64)).unwrap(),
+            perf_trace::MAX_DURATION_MS
+        );
+        assert!(parse_duration_ms(Some((perf_trace::MAX_DURATION_MS + 1) as f64)).is_err());
+        assert!(parse_duration_ms(Some(1e16)).is_err());
+        assert!(parse_duration_ms(Some(u64::MAX as f64)).is_err());
         assert!(parse_duration_ms(Some(0.0)).is_err());
         assert!(parse_duration_ms(Some(-10.0)).is_err());
         assert!(parse_duration_ms(Some(f64::NAN)).is_err());

@@ -51,6 +51,8 @@ pub struct AppMenuState {
     /// Original label of `dev:captureTrace` while a capture temporarily
     /// replaces it with the active status text.
     pub perf_trace_saved_label: Option<String>,
+    /// Active status label currently applied to `dev:captureTrace`, if any.
+    pub perf_trace_active_label: Option<String>,
     /// Windows only: the attached `muda` menu bar and the HWND it is on.
     ///
     /// `muda::Menu::init_for_hwnd` installs a window subclass whose `dwRefData`
@@ -77,6 +79,7 @@ impl AppMenuGlobal {
             _interceptor: None,
             rebuild_scheduled: false,
             perf_trace_saved_label: None,
+            perf_trace_active_label: None,
             #[cfg(target_os = "windows")]
             platform_menu: None,
         })
@@ -364,33 +367,45 @@ pub fn sync_local_inspector_items(cx: &mut App, running_port: Option<u16>, suppo
 }
 
 const CAPTURE_TRACE_IDLE_LABEL: &str = "Capture 5s Performance Trace";
-const CAPTURE_TRACE_ACTIVE_LABEL: &str = "Capturing Performance Trace (5s)…";
 
-fn capture_trace_label(capturing: bool, fallback_idle: &str) -> String {
-    if capturing {
-        CAPTURE_TRACE_ACTIVE_LABEL.to_string()
-    } else if fallback_idle.is_empty() {
-        CAPTURE_TRACE_IDLE_LABEL.to_string()
+fn capture_trace_active_label(duration_ms: u64) -> String {
+    if duration_ms > 0 && duration_ms % 1_000 == 0 {
+        format!("Capturing Performance Trace ({}s)…", duration_ms / 1_000)
     } else {
-        fallback_idle.to_string()
+        format!("Capturing Performance Trace ({duration_ms}ms)…")
+    }
+}
+
+fn capture_trace_label(active_duration_ms: Option<u64>, fallback_idle: &str) -> String {
+    match active_duration_ms {
+        Some(duration_ms) => capture_trace_active_label(duration_ms),
+        None if fallback_idle.is_empty() => CAPTURE_TRACE_IDLE_LABEL.to_string(),
+        None => fallback_idle.to_string(),
     }
 }
 
 fn apply_perf_trace_state_to_nodes(
     items: &mut [MenuNode],
-    capturing: bool,
+    active_duration_ms: Option<u64>,
     saved_label: &mut Option<String>,
+    active_label: &mut Option<String>,
 ) -> bool {
     let Some(item) = find_item_mut(items, crate::desktop::dev_menu::CAPTURE_TRACE) else {
         return false;
     };
     let mut changed = false;
-    if capturing {
-        if item.label != CAPTURE_TRACE_ACTIVE_LABEL {
+    if let Some(duration_ms) = active_duration_ms {
+        let target_label = capture_trace_active_label(duration_ms);
+        let is_currently_active_label = active_label
+            .as_deref()
+            .is_some_and(|active| item.label == active)
+            || item.label == target_label;
+        if !is_currently_active_label {
             *saved_label = Some(item.label.clone());
         }
-        if item.label != CAPTURE_TRACE_ACTIVE_LABEL {
-            item.label = CAPTURE_TRACE_ACTIVE_LABEL.to_string();
+        *active_label = Some(target_label.clone());
+        if item.label != target_label {
+            item.label = target_label;
             changed = true;
         }
         if item.enabled {
@@ -398,10 +413,11 @@ fn apply_perf_trace_state_to_nodes(
             changed = true;
         }
     } else {
+        *active_label = None;
         let idle = saved_label
             .take()
             .unwrap_or_else(|| CAPTURE_TRACE_IDLE_LABEL.to_string());
-        let expected = capture_trace_label(false, &idle);
+        let expected = capture_trace_label(None, &idle);
         if item.label != expected {
             item.label = expected;
             changed = true;
@@ -417,7 +433,7 @@ fn apply_perf_trace_state_to_nodes(
 /// Updates any `dev:captureTrace` item in the active application menu (and
 /// rebuilds the default Developer submenu when present) to reflect whether a
 /// performance trace capture is currently in progress.
-pub fn sync_perf_trace_items(cx: &mut App, capturing: bool) {
+pub fn sync_perf_trace_items(cx: &mut App, active_duration_ms: Option<u64>) {
     if cx.try_global::<AppMenuGlobal>().is_none() {
         return;
     }
@@ -425,8 +441,9 @@ pub fn sync_perf_trace_items(cx: &mut App, capturing: bool) {
         let state = &mut cx.global_mut::<AppMenuGlobal>().0;
         let updated_explicit = apply_perf_trace_state_to_nodes(
             &mut state.model.items,
-            capturing,
+            active_duration_ms,
             &mut state.perf_trace_saved_label,
+            &mut state.perf_trace_active_label,
         );
         let standard_help = state
             .model
@@ -624,7 +641,8 @@ pub fn standard_menu_nodes(role: MenuRole, app_name: &str, dev_menu: bool) -> Ve
         MenuRole::HelpMenu => {
             let mut nodes = Vec::new();
             if dev_menu {
-                let capturing = crate::desktop::perf_trace::is_capturing();
+                let active_duration = crate::desktop::perf_trace::active_duration_ms();
+                let capture_label = capture_trace_label(active_duration, CAPTURE_TRACE_IDLE_LABEL);
                 #[cfg_attr(not(feature = "local-inspector"), allow(unused_mut))]
                 let mut dev_items: Vec<MenuNode> = [
                     (crate::desktop::dev_menu::RELOAD, "Reload", true),
@@ -645,12 +663,8 @@ pub fn standard_menu_nodes(role: MenuRole, app_name: &str, dev_menu: bool) -> Ve
                     ),
                     (
                         crate::desktop::dev_menu::CAPTURE_TRACE,
-                        if capturing {
-                            CAPTURE_TRACE_ACTIVE_LABEL
-                        } else {
-                            CAPTURE_TRACE_IDLE_LABEL
-                        },
-                        !capturing,
+                        capture_label.as_str(),
+                        active_duration.is_none(),
                     ),
                     (
                         crate::desktop::dev_menu::OPEN_TRACES_FOLDER,
@@ -795,13 +809,28 @@ fn apply(cx: &mut App, mut model: MenuModel, user_set: bool) -> Result<(), Deskt
         .0
         .perf_trace_saved_label
         .clone();
-    let capturing = crate::desktop::perf_trace::is_capturing();
-    if capturing {
-        apply_perf_trace_state_to_nodes(&mut model.items, true, &mut saved_label);
-    } else if find_item_mut(&mut model.items, crate::desktop::dev_menu::CAPTURE_TRACE)
-        .is_none_or(|item| item.label != CAPTURE_TRACE_ACTIVE_LABEL)
-    {
+    let mut active_label = cx
+        .global::<AppMenuGlobal>()
+        .0
+        .perf_trace_active_label
+        .clone();
+    let active_duration = crate::desktop::perf_trace::active_duration_ms();
+    if active_duration.is_some() {
+        apply_perf_trace_state_to_nodes(
+            &mut model.items,
+            active_duration,
+            &mut saved_label,
+            &mut active_label,
+        );
+    } else if find_item_mut(&mut model.items, crate::desktop::dev_menu::CAPTURE_TRACE).is_none_or(
+        |item| {
+            active_label
+                .as_deref()
+                .is_none_or(|active| item.label != active)
+        },
+    ) {
         saved_label = None;
+        active_label = None;
     }
     let app_name = app_name(cx);
     let menus = build_menus(&model, &app_name, dev_menu_enabled(cx));
@@ -845,6 +874,7 @@ fn apply(cx: &mut App, mut model: MenuModel, user_set: bool) -> Result<(), Deskt
     state.accelerators = accelerators;
     state.rebuild_scheduled = false;
     state.perf_trace_saved_label = saved_label;
+    state.perf_trace_active_label = active_label;
     cx.refresh_windows();
     Ok(())
 }
@@ -1509,7 +1539,8 @@ fn build_items(items: &[MenuNode]) -> Vec<MenuItem> {
 
 fn dev_menu_items() -> Vec<MenuItem> {
     use crate::desktop::dev_menu as dev;
-    let capturing = crate::desktop::perf_trace::is_capturing();
+    let active_duration = crate::desktop::perf_trace::active_duration_ms();
+    let capture_label = capture_trace_label(active_duration, CAPTURE_TRACE_IDLE_LABEL);
     #[cfg_attr(not(feature = "local-inspector"), allow(unused_mut))]
     let mut items: Vec<MenuItem> = [
         (dev::RELOAD, "Reload", false, true),
@@ -1523,13 +1554,9 @@ fn dev_menu_items() -> Vec<MenuItem> {
         (dev::PERF_MONITOR, "Toggle Perf Monitor", false, true),
         (
             dev::CAPTURE_TRACE,
-            if capturing {
-                CAPTURE_TRACE_ACTIVE_LABEL
-            } else {
-                CAPTURE_TRACE_IDLE_LABEL
-            },
+            capture_label.as_str(),
             false,
-            !capturing,
+            active_duration.is_none(),
         ),
         (dev::OPEN_TRACES_FOLDER, "Open Traces Folder", false, true),
         (dev::FAST_REFRESH, "Fast Refresh", false, true),
@@ -1957,16 +1984,25 @@ mod tests {
             ]);
             set_application_menu(cx, Some(&menu)).unwrap();
 
-            sync_perf_trace_items(cx, true);
+            sync_perf_trace_items(cx, Some(5_000));
             let model_during = current_model(cx);
             let during = model_during
                 .find(crate::desktop::dev_menu::CAPTURE_TRACE)
                 .unwrap();
             assert!(!during.enabled);
-            assert_eq!(during.label, CAPTURE_TRACE_ACTIVE_LABEL);
+            assert_eq!(during.label, "Capturing Performance Trace (5s)…");
+
+            // Non-5s duration formats dynamically without losing custom saved label.
+            sync_perf_trace_items(cx, Some(1_500));
+            let model_custom_dur = current_model(cx);
+            let custom_dur = model_custom_dur
+                .find(crate::desktop::dev_menu::CAPTURE_TRACE)
+                .unwrap();
+            assert!(!custom_dur.enabled);
+            assert_eq!(custom_dur.label, "Capturing Performance Trace (1500ms)…");
 
             // Restore should return the custom label and re-enable the item.
-            sync_perf_trace_items(cx, false);
+            sync_perf_trace_items(cx, None);
             let model_after = current_model(cx);
             let after = model_after
                 .find(crate::desktop::dev_menu::CAPTURE_TRACE)

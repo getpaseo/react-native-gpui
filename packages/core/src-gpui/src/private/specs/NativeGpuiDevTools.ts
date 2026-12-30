@@ -42,4 +42,4 @@ export interface Spec extends TurboModule {
   removeListeners(count: number): void;
 }
 
-export default TurboModuleRegistry.getEnforcing<Spec>('GpuiDevTools');
+export default TurboModuleRegistry.get<Spec>('GpuiDevTools');

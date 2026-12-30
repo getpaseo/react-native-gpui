@@ -155,6 +155,8 @@ export type { PerfMetrics } from './src-gpui/src/private/desktop/perfMonitor';
 export type {
   CapturePerfTraceOptions,
   LocalInspectorStatus,
+  PerfTraceCapturedEvent,
+  PerfTraceCapturedFiles,
   PerfTraceResult,
   StartInspectorOptions,
 } from './src-gpui/src/private/desktop/devTools';

@@ -15,18 +15,19 @@ use gpui::App;
 use gpui::WindowId;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs;
 #[cfg(not(unix))]
 use std::fs::File;
-use std::io;
-#[cfg(not(unix))]
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_DURATION_MS: u64 = 5_000;
+/// Upper bound preventing `Instant::now() + duration` overflow and unbounded
+/// in-memory frame/mount ring growth during a trace.
+pub const MAX_DURATION_MS: u64 = 300_000;
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const CPU_PROFILER_SAMPLING_INTERVAL_US: i32 = 100;
 const MAX_RECORDED_MOUNTS: usize = 100_000;
@@ -112,9 +113,27 @@ pub(crate) struct LayoutStatsDelta {
     pub build_ms: f64,
     pub prepaint_ms: f64,
     pub paint_ms: f64,
-    pub measure_ms: f64,
-    pub compute_layout_ms: f64,
-    pub shape_ms: f64,
+    pub measure_ms: Option<f64>,
+    pub compute_layout_ms: Option<f64>,
+    pub shape_ms: Option<f64>,
+}
+
+#[cfg(feature = "perf-timing")]
+fn non_zero_duration_ms(duration: Duration) -> Option<f64> {
+    if duration.is_zero() {
+        None
+    } else {
+        Some(round3(duration_ms(duration)))
+    }
+}
+
+#[cfg(feature = "perf-timing")]
+fn add_optional_ms(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(round3(x + y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
 }
 
 impl LayoutStatsDelta {
@@ -158,14 +177,12 @@ impl LayoutStatsDelta {
                 end.prepaint_time.saturating_sub(start.prepaint_time),
             )),
             paint_ms: round3(duration_ms(end.paint_time.saturating_sub(start.paint_time))),
-            measure_ms: round3(duration_ms(
-                end.measure_time.saturating_sub(start.measure_time),
-            )),
-            compute_layout_ms: round3(duration_ms(
+            measure_ms: non_zero_duration_ms(end.measure_time.saturating_sub(start.measure_time)),
+            compute_layout_ms: non_zero_duration_ms(
                 end.compute_layout_time
                     .saturating_sub(start.compute_layout_time),
-            )),
-            shape_ms: round3(duration_ms(end.shape_time.saturating_sub(start.shape_time))),
+            ),
+            shape_ms: non_zero_duration_ms(end.shape_time.saturating_sub(start.shape_time)),
         }
     }
 
@@ -206,9 +223,9 @@ impl LayoutStatsDelta {
         self.build_ms = round3(self.build_ms + other.build_ms);
         self.prepaint_ms = round3(self.prepaint_ms + other.prepaint_ms);
         self.paint_ms = round3(self.paint_ms + other.paint_ms);
-        self.measure_ms = round3(self.measure_ms + other.measure_ms);
-        self.compute_layout_ms = round3(self.compute_layout_ms + other.compute_layout_ms);
-        self.shape_ms = round3(self.shape_ms + other.shape_ms);
+        self.measure_ms = add_optional_ms(self.measure_ms, other.measure_ms);
+        self.compute_layout_ms = add_optional_ms(self.compute_layout_ms, other.compute_layout_ms);
+        self.shape_ms = add_optional_ms(self.shape_ms, other.shape_ms);
     }
 
     fn to_json(&self) -> Value {
@@ -378,7 +395,12 @@ impl CpuProfilerBackend for CxxCpuProfilerBackend {
 
 // --- Process-wide low-overhead state ----------------------------------------
 
-static CAPTURING: AtomicBool = AtomicBool::new(false);
+/// `0` when idle; otherwise the unique monotonic generation id of the active
+/// capture. Tying guard cleanup and cancellation checks to this generation
+/// guarantees `shutdown()` and stale tasks can never interfere with a newer
+/// capture.
+static ACTIVE_CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_CAPTURE_DURATION_MS: AtomicU64 = AtomicU64::new(0);
 static TRACE_MOUNTS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RELOADED_DURING_CAPTURE: AtomicBool = AtomicBool::new(false);
 static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -427,6 +449,11 @@ fn cancel_profiler_stop_waiter(request_id: u64) {
         .remove(&request_id);
 }
 
+#[inline]
+fn is_capture_cancelled(capture_gen: u64) -> bool {
+    ACTIVE_CAPTURE_GEN.load(Ordering::Acquire) != capture_gen
+}
+
 /// Fast single-atomic check for `bootstrap.rs` mount loop (zero cost when idle).
 #[inline]
 pub fn is_capturing_mounts() -> bool {
@@ -435,7 +462,16 @@ pub fn is_capturing_mounts() -> bool {
 
 /// Whether a performance trace capture is currently active.
 pub fn is_capturing() -> bool {
-    CAPTURING.load(Ordering::Acquire)
+    ACTIVE_CAPTURE_GEN.load(Ordering::Acquire) != 0
+}
+
+/// Configured duration in ms of the currently active trace capture, if any.
+pub fn active_duration_ms() -> Option<u64> {
+    if !is_capturing() {
+        return None;
+    }
+    let ms = ACTIVE_CAPTURE_DURATION_MS.load(Ordering::Acquire);
+    (ms > 0).then_some(ms)
 }
 
 /// Records one applied `MountBatch` while a trace capture is active.
@@ -458,14 +494,17 @@ pub fn record_mount(started: Instant, surface_id: i32, ops: usize, apply_ms: f64
 
 /// Marks the active trace capture (if any) as having experienced a JS reload.
 pub fn note_reload() {
-    if CAPTURING.load(Ordering::Acquire) {
+    if is_capturing() {
         RELOADED_DURING_CAPTURE.store(true, Ordering::Release);
     }
 }
 
-/// Disables tracing flags and unblocks any pending profiler stop waiters on
-/// application shutdown.
+/// Disables tracing flags, invalidates any in-flight capture generation, and
+/// cancels pending profiler stop waiters (dropping senders so awaiting tasks
+/// abort cleanly without writing partial traces).
 pub fn shutdown() {
+    ACTIVE_CAPTURE_GEN.store(0, Ordering::Release);
+    ACTIVE_CAPTURE_DURATION_MS.store(0, Ordering::Release);
     TRACE_MOUNTS_ACTIVE.store(false, Ordering::Release);
     ACTIVE_MOUNTS
         .lock()
@@ -473,29 +512,28 @@ pub fn shutdown() {
         .clear();
     #[cfg(feature = "perf-timing")]
     gpui::profiler::set_trace_enabled(false);
-    let pending: Vec<oneshot::Sender<String>> = pending_profiler_stops()
+    // Drop pending senders rather than sending an empty payload so in-flight
+    // capture tasks observe `oneshot::Canceled` and exit without writing.
+    pending_profiler_stops()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .drain()
-        .map(|(_, tx)| tx)
-        .collect();
-    for tx in pending {
-        let _ = tx.send(String::new());
-    }
-    CAPTURING.store(false, Ordering::Release);
+        .clear();
 }
 
 /// RAII guard guaranteeing `gpui::profiler::set_trace_enabled(false)`,
-/// `TRACE_MOUNTS_ACTIVE = false`, and `CAPTURING = false` are always restored
-/// even on error, reload, panic, or task cancellation.
+/// `TRACE_MOUNTS_ACTIVE = false`, and `ACTIVE_CAPTURE_GEN = 0` are always
+/// restored for its own capture generation even on error, reload, panic, or
+/// task cancellation, without ever clearing a newer capture's state.
 struct CaptureCleanupGuard {
+    capture_gen: u64,
     active: bool,
     menu_synced: bool,
 }
 
 impl CaptureCleanupGuard {
-    fn new() -> Self {
+    fn new(capture_gen: u64) -> Self {
         Self {
+            capture_gen,
             active: true,
             menu_synced: false,
         }
@@ -505,29 +543,37 @@ impl CaptureCleanupGuard {
         self.menu_synced = true;
     }
 
-    fn release(&mut self) {
+    /// Releases global state only if `self.capture_gen` still owns the active
+    /// capture slot. Returns `true` if this guard owned and cleared the slot.
+    fn release(&mut self) -> bool {
         if !self.active {
-            return;
+            return false;
         }
         self.active = false;
-        TRACE_MOUNTS_ACTIVE.store(false, Ordering::Release);
-        ACTIVE_MOUNTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        #[cfg(feature = "perf-timing")]
-        gpui::profiler::set_trace_enabled(false);
-        CAPTURING.store(false, Ordering::Release);
+        if ACTIVE_CAPTURE_GEN
+            .compare_exchange(self.capture_gen, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            ACTIVE_CAPTURE_DURATION_MS.store(0, Ordering::Release);
+            TRACE_MOUNTS_ACTIVE.store(false, Ordering::Release);
+            ACTIVE_MOUNTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            #[cfg(feature = "perf-timing")]
+            gpui::profiler::set_trace_enabled(false);
+            return true;
+        }
+        false
     }
 }
 
 impl Drop for CaptureCleanupGuard {
     fn drop(&mut self) {
-        let was_active = self.active;
-        self.release();
-        if was_active && !self.menu_synced {
+        let released_own = self.release();
+        if released_own && !self.menu_synced {
             crate::desktop::post_to_main(Box::new(|cx| {
-                app_menu::sync_perf_trace_items(cx, false);
+                app_menu::sync_perf_trace_items(cx, None);
             }));
         }
     }
@@ -655,11 +701,43 @@ pub fn open_traces_folder(cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.flush()
+}
+
 fn create_unique_trace_dir(root: &Path, stamp: &str) -> io::Result<(PathBuf, String)> {
     fs::create_dir_all(root)?;
     let base_name = format!("trace-{stamp}");
     let first = root.join(&base_name);
-    match fs::create_dir(&first) {
+    match create_private_dir(&first) {
         Ok(()) => return Ok((first, base_name)),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err),
@@ -667,7 +745,7 @@ fn create_unique_trace_dir(root: &Path, stamp: &str) -> io::Result<(PathBuf, Str
     for suffix in 1..=1000u32 {
         let candidate_name = format!("{base_name}-{suffix}");
         let candidate = root.join(&candidate_name);
-        match fs::create_dir(&candidate) {
+        match create_private_dir(&candidate) {
             Ok(()) => return Ok((candidate, candidate_name)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -1138,12 +1216,12 @@ fn write_trace_bundle(
     let native_frames_path = trace_dir.join("gpui-frames.json");
     let frames_bytes = serde_json::to_vec_pretty(&built.gpui_frames_json)
         .map_err(|err| format!("failed to serialize gpui-frames.json: {err}"))?;
-    fs::write(&native_frames_path, frames_bytes)
+    write_private_file(&native_frames_path, &frames_bytes)
         .map_err(|err| format!("failed to write {}: {err}", native_frames_path.display()))?;
 
     let js_profile_path = if let Some(js_json) = input.js_profile_json.as_deref() {
         let path = trace_dir.join("js.cpuprofile");
-        fs::write(&path, js_json.as_bytes())
+        write_private_file(&path, js_json.as_bytes())
             .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
         Some(path.to_string_lossy().into_owned())
     } else {
@@ -1153,7 +1231,7 @@ fn write_trace_bundle(
     let chrome_trace_path = trace_dir.join("trace.json");
     let trace_bytes = serde_json::to_vec(&built.chrome_trace_json)
         .map_err(|err| format!("failed to serialize trace.json: {err}"))?;
-    fs::write(&chrome_trace_path, trace_bytes)
+    write_private_file(&chrome_trace_path, &trace_bytes)
         .map_err(|err| format!("failed to write {}: {err}", chrome_trace_path.display()))?;
 
     if let Err(err) = update_latest_pointer(traces_root, &dir_name, &trace_dir) {
@@ -1264,8 +1342,20 @@ pub(crate) fn start_capture_with_backend(
     backend: Arc<dyn CpuProfilerBackend>,
     on_done: Option<oneshot::Sender<Result<PerfTraceResult, String>>>,
 ) -> Result<(), String> {
-    if CAPTURING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+    if options.duration.is_zero()
+        || options.duration.as_millis() > u128::from(MAX_DURATION_MS)
+        || Instant::now().checked_add(options.duration).is_none()
+    {
+        let err = format!("durationMs must be a positive finite number up to {MAX_DURATION_MS} ms");
+        if let Some(tx) = on_done {
+            let _ = tx.send(Err(err.clone()));
+        }
+        return Err(err);
+    }
+
+    let capture_gen = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    if ACTIVE_CAPTURE_GEN
+        .compare_exchange(0, capture_gen, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         let err = "a performance trace capture is already in progress".to_string();
@@ -1275,12 +1365,14 @@ pub(crate) fn start_capture_with_backend(
         return Err(err);
     }
 
-    let mut guard = CaptureCleanupGuard::new();
+    let requested_duration_ms = options.duration.as_millis().min(u128::from(u64::MAX)) as u64;
+    ACTIVE_CAPTURE_DURATION_MS.store(requested_duration_ms, Ordering::Release);
+
+    let mut guard = CaptureCleanupGuard::new(capture_gen);
     RELOADED_DURING_CAPTURE.store(false, Ordering::Release);
     install_cpu_profiler_handler();
 
-    let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let profiler_title = format!("rn-gpui-trace-{seq}");
+    let profiler_title = format!("rn-gpui-trace-{capture_gen}");
     let app_name = app_name_from(cx);
     let app_id = crate::desktop::snapshot_app_id();
     let traces_root = options
@@ -1312,7 +1404,7 @@ pub(crate) fn start_capture_with_backend(
         backend.is_supported() && backend.start(&profiler_title, CPU_PROFILER_SAMPLING_INTERVAL_US);
     let js_start_offset_us = duration_us(t0.elapsed());
 
-    app_menu::sync_perf_trace_items(cx, true);
+    app_menu::sync_perf_trace_items(cx, Some(requested_duration_ms));
 
     let duration = options.duration;
     let stop_timeout = options.stop_timeout;
@@ -1321,39 +1413,28 @@ pub(crate) fn start_capture_with_backend(
     cx.spawn(async move |cx| {
         cx.background_executor().timer(duration).await;
 
-        let mut js_profile_json: Option<String> = None;
-        let mut js_profile_timed_out = false;
-        let mut js_empty_after_start = false;
-
-        if js_profiler_started {
-            let (request_id, rx) = register_profiler_stop_waiter();
-            backend.stop(request_id, &profiler_title);
-            let timeout = cx.background_executor().timer(stop_timeout);
-            futures::pin_mut!(rx);
-            futures::pin_mut!(timeout);
-            match future::select(rx, timeout).await {
-                Either::Left((Ok(json), _)) => {
-                    if json.trim().is_empty() {
-                        js_empty_after_start = true;
-                    } else {
-                        js_profile_json = Some(json);
-                    }
-                }
-                Either::Left((Err(_), _)) => {
-                    js_empty_after_start = true;
-                }
-                Either::Right((_, _)) => {
-                    cancel_profiler_stop_waiter(request_id);
-                    js_profile_timed_out = true;
-                    log::warn!(
-                        "[desktop][perf-trace] JS CPU profiler stop timed out after {} ms; saving native frames",
-                        stop_timeout.as_millis()
-                    );
-                }
+        if is_capture_cancelled(capture_gen) {
+            guard.mark_menu_restored();
+            guard.release();
+            if let Some(tx) = on_done {
+                let _ = tx.send(Err("performance trace capture was cancelled".to_string()));
             }
+            return;
         }
 
-        let artifact_input = cx.update(|cx| {
+        // Kick off JS profiler stop right at the end of the capture window so
+        // V8 serializes in parallel while we snapshot native GPUI frames and
+        // immediately disable native tracing (so a frozen-JS stop timeout never
+        // inflates the native capture duration or keeps tracing enabled).
+        let pending_js_stop = if js_profiler_started {
+            let (request_id, rx) = register_profiler_stop_waiter();
+            backend.stop(request_id, &profiler_title);
+            Some((request_id, rx))
+        } else {
+            None
+        };
+
+        let mut artifact_input = cx.update(|cx| {
             #[cfg(feature = "perf-timing")]
             let raw_frames = {
                 let events = frame_collector.collect_unseen();
@@ -1369,8 +1450,6 @@ pub(crate) fn start_capture_with_backend(
                 std::mem::take(&mut *locked)
             };
 
-            let reloaded =
-                RELOADED_DURING_CAPTURE.load(Ordering::Acquire) || js_empty_after_start;
             let duration_ms = duration_ms(t0.elapsed());
             let memory_end = capture_memory_snapshot(cx);
 
@@ -1391,31 +1470,85 @@ pub(crate) fn start_capture_with_backend(
                 started_at,
                 t0,
                 duration_ms,
-                reloaded,
-                js_profile_timed_out,
+                reloaded: RELOADED_DURING_CAPTURE.load(Ordering::Acquire),
+                js_profile_timed_out: false,
                 perf_timing_enabled: cfg!(feature = "perf-timing"),
                 memory_start,
                 memory_end,
                 layout_stats,
                 frames,
                 mounts,
-                js_profile_json,
+                js_profile_json: None,
                 js_start_offset_us,
             }
         });
+
+        if let Some((request_id, rx)) = pending_js_stop {
+            let timeout = cx.background_executor().timer(stop_timeout);
+            futures::pin_mut!(rx);
+            futures::pin_mut!(timeout);
+            match future::select(rx, timeout).await {
+                Either::Left((Ok(json), _)) => {
+                    if !json.trim().is_empty() {
+                        artifact_input.js_profile_json = Some(json);
+                    }
+                }
+                Either::Left((Err(_), _)) => {
+                    // Sender was dropped by `shutdown()`; abort cleanly without
+                    // writing a partial trace or displaying an alert.
+                    guard.mark_menu_restored();
+                    guard.release();
+                    if let Some(tx) = on_done {
+                        let _ = tx.send(Err("performance trace capture was cancelled".to_string()));
+                    }
+                    return;
+                }
+                Either::Right((_, _)) => {
+                    cancel_profiler_stop_waiter(request_id);
+                    artifact_input.js_profile_timed_out = true;
+                    log::warn!(
+                        "[desktop][perf-trace] JS CPU profiler stop timed out after {} ms; saving native frames",
+                        stop_timeout.as_millis()
+                    );
+                }
+            }
+        }
+
+        if is_capture_cancelled(capture_gen) {
+            guard.mark_menu_restored();
+            guard.release();
+            if let Some(tx) = on_done {
+                let _ = tx.send(Err("performance trace capture was cancelled".to_string()));
+            }
+            return;
+        }
+
+        // Capture any reload signal observed before writing.
+        artifact_input.reloaded = RELOADED_DURING_CAPTURE.load(Ordering::Acquire);
 
         let write_result = cx
             .background_executor()
             .spawn(async move { write_trace_bundle(&traces_root, &artifact_input) })
             .await;
 
+        if is_capture_cancelled(capture_gen) {
+            guard.mark_menu_restored();
+            guard.release();
+            if let Some(tx) = on_done {
+                let _ = tx.send(Err("performance trace capture was cancelled".to_string()));
+            }
+            return;
+        }
+
         // Release capture lock before invoking completion callbacks/menu sync
         // so callers can immediately start another trace after resolving.
         guard.mark_menu_restored();
-        guard.release();
+        let released = guard.release();
 
         let _ = cx.update(|cx| {
-            app_menu::sync_perf_trace_items(cx, false);
+            if released {
+                app_menu::sync_perf_trace_items(cx, None);
+            }
             match write_result {
                 Ok((result, event_payload, mount_batches)) => {
                     log::info!(
@@ -1442,6 +1575,9 @@ pub(crate) fn start_capture_with_backend(
                 }
                 Err(error) => {
                     log::error!("[desktop][perf-trace] failed to write trace: {error}");
+                    if show_alert {
+                        present_error_alert(cx, &error);
+                    }
                     if let Some(tx) = on_done {
                         let _ = tx.send(Err(error));
                     }
@@ -1567,6 +1703,25 @@ fn present_completion_alert(cx: &mut App, result: &PerfTraceResult, mount_batche
             }
         }),
     );
+}
+
+fn present_error_alert(cx: &mut App, error: &str) {
+    if store_from(cx).is_none() {
+        return;
+    }
+    let request = crate::builtins::alert::Request {
+        title: "Performance Trace Failed".to_string(),
+        message: Some(error.to_string()),
+        buttons: vec![("0".to_string(), "OK".to_string())],
+        cancel: Some(0),
+        destructive: None,
+        preferred: Some(0),
+        cancelable: true,
+        input: crate::builtins::alert::Input::None,
+        default_value: String::new(),
+        dark: None,
+    };
+    crate::builtins::alert::present_native(cx, request, Box::new(|_| {}));
 }
 
 // --- Formatting & numeric utilities -----------------------------------------
@@ -1772,16 +1927,26 @@ mod tests {
         assert_eq!(delta.layer_frames_composited, 10);
         assert_eq!(delta.layer_frames_repainted, 2);
         assert_eq!(delta.tiles_dirtied, 5);
+        assert_eq!(delta.measure_ms, None);
+        assert_eq!(delta.compute_layout_ms, None);
+        assert_eq!(delta.shape_ms, None);
+        let serialized = delta.to_json();
+        assert!(serialized["measureMs"].is_null());
+        assert!(serialized["computeLayoutMs"].is_null());
+        assert!(serialized["shapeMs"].is_null());
 
         delta.add_assign(&LayoutStatsDelta {
             frames: 5,
             nodes_reused: 100,
             tiles_dirtied: 3,
+            shape_ms: Some(1.25),
             ..Default::default()
         });
         assert_eq!(delta.frames, 20);
         assert_eq!(delta.nodes_reused, 400);
         assert_eq!(delta.tiles_dirtied, 8);
+        assert_eq!(delta.shape_ms, Some(1.25));
+        assert_eq!(delta.measure_ms, None);
     }
 
     #[test]
@@ -2058,13 +2223,13 @@ mod tests {
             #[cfg(feature = "perf-timing")]
             assert!(gpui::profiler::trace_enabled());
 
-            // Menu item disabled with capturing label.
+            // Menu item disabled with capturing label matching requested duration.
             let model = app_menu::current_model(cx);
             let item = model
                 .find(crate::desktop::dev_menu::CAPTURE_TRACE)
                 .expect("captureTrace item");
             assert!(!item.enabled);
-            assert_eq!(item.label, "Capturing Performance Trace (5s)…");
+            assert_eq!(item.label, "Capturing Performance Trace (30ms)…");
 
             // Record a mount batch while capturing.
             record_mount(Instant::now(), 1, 17, 2.5);
@@ -2166,6 +2331,17 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&result.dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            for path in [
+                &result.native_frames_path,
+                js_path,
+                &result.chrome_trace_path,
+            ] {
+                let file_mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(file_mode, 0o600, "unexpected mode for {path}");
+            }
             let target = fs::read_link(root.join("latest")).expect("latest symlink");
             assert_eq!(
                 Path::new(&result.dir).file_name().unwrap(),
@@ -2276,10 +2452,20 @@ mod tests {
             record_mount(Instant::now(), 1, 5, 1.0);
         });
 
-        // Advance past capture duration, then past stop timeout.
+        // Advance past capture duration: native tracing must stop immediately,
+        // before `stop_timeout` expires, and mounts during timeout must not be
+        // recorded.
         cx.background_executor
             .advance_clock(Duration::from_millis(25));
         cx.run_until_parked();
+
+        assert!(!is_capturing_mounts());
+        #[cfg(feature = "perf-timing")]
+        assert!(!gpui::profiler::trace_enabled());
+        // Still waiting for JS profiler stop timeout.
+        assert!(is_capturing());
+        record_mount(Instant::now(), 1, 99, 9.0);
+
         cx.background_executor
             .advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
@@ -2297,13 +2483,164 @@ mod tests {
         let doc: Value =
             serde_json::from_str(&fs::read_to_string(&result.native_frames_path).unwrap()).unwrap();
         assert_eq!(doc["jsProfileTimedOut"], true);
+        // Only the mount recorded before capture duration ended is included.
         assert_eq!(doc["summary"]["mountBatches"], 1);
+        assert_eq!(doc["summary"]["mountOpsTotal"], 5);
         assert!(!is_capturing());
         assert!(!is_capturing_mounts());
         #[cfg(feature = "perf-timing")]
         assert!(!gpui::profiler::trace_enabled());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn empty_js_profile_without_reload_keeps_reloaded_false(cx: &mut gpui::TestAppContext) {
+        let _guard = CAPTURE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_traces_root("empty-no-reload");
+        let profiler = FakeCpuProfiler::new(FakeStopBehavior::Immediate(String::new()));
+        let (tx, mut rx) = oneshot::channel();
+
+        cx.update(|cx| {
+            app_menu::install(cx, "Paseo GPUI", true);
+            start_capture_with_backend(
+                cx,
+                CaptureOptions {
+                    duration: Duration::from_millis(15),
+                    stop_timeout: Duration::from_millis(100),
+                    show_alert: false,
+                    traces_dir_override: Some(root.clone()),
+                },
+                profiler.clone(),
+                Some(tx),
+            )
+            .expect("capture starts");
+        });
+
+        cx.background_executor
+            .advance_clock(Duration::from_millis(25));
+        cx.run_until_parked();
+
+        let result = rx
+            .try_recv()
+            .expect("channel")
+            .expect("value")
+            .expect("capture ok");
+        assert!(!result.reloaded);
+        assert!(result.js_profile_path.is_none());
+        assert!(Path::new(&result.native_frames_path).is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn shutdown_cancels_in_flight_capture_without_writing_or_corrupting_next_capture(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = CAPTURE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root1 = temp_traces_root("shutdown-1");
+        let root2 = temp_traces_root("shutdown-2");
+        let hanging_profiler = FakeCpuProfiler::new(FakeStopBehavior::Hang);
+        let good_profiler =
+            FakeCpuProfiler::new(FakeStopBehavior::Immediate(sample_cpu_profile_json()));
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+
+        cx.update(|cx| {
+            app_menu::install(cx, "Paseo GPUI", true);
+            start_capture_with_backend(
+                cx,
+                CaptureOptions {
+                    duration: Duration::from_millis(20),
+                    stop_timeout: Duration::from_millis(500),
+                    show_alert: false,
+                    traces_dir_override: Some(root1.clone()),
+                },
+                hanging_profiler.clone(),
+                Some(tx1),
+            )
+            .expect("first capture starts");
+        });
+
+        // Advance past capture duration so task 1 is awaiting `rx` vs `stop_timeout`.
+        cx.background_executor
+            .advance_clock(Duration::from_millis(25));
+        cx.run_until_parked();
+
+        // Shutdown cancels capture 1 cleanly and drops its stop waiter.
+        shutdown();
+        assert!(!is_capturing());
+
+        // Start a brand-new capture right away; task 1's exit must not disturb it.
+        cx.update(|cx| {
+            start_capture_with_backend(
+                cx,
+                CaptureOptions {
+                    duration: Duration::from_millis(20),
+                    stop_timeout: Duration::from_millis(100),
+                    show_alert: false,
+                    traces_dir_override: Some(root2.clone()),
+                },
+                good_profiler.clone(),
+                Some(tx2),
+            )
+            .expect("second capture starts cleanly after shutdown");
+        });
+
+        cx.run_until_parked();
+        // Capture 1 cancelled with error and wrote nothing to `root1`.
+        let first_res = rx1.try_recv().expect("rx1").expect("res1");
+        assert!(first_res.is_err());
+        assert!(!root1.exists());
+        // Capture 2 is still alive and capturing.
+        assert!(is_capturing());
+        assert!(is_capturing_mounts());
+
+        cx.background_executor
+            .advance_clock(Duration::from_millis(30));
+        cx.run_until_parked();
+
+        let second_res = rx2
+            .try_recv()
+            .expect("rx2")
+            .expect("res2")
+            .expect("second capture ok");
+        assert!(Path::new(&second_res.native_frames_path).is_file());
+        assert!(second_res.js_profile_path.is_some());
+        assert!(!is_capturing());
+
+        let _ = fs::remove_dir_all(&root1);
+        let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[gpui::test]
+    fn start_capture_rejects_excessive_duration(cx: &mut gpui::TestAppContext) {
+        let _guard = CAPTURE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let profiler = FakeCpuProfiler::new(FakeStopBehavior::Immediate(sample_cpu_profile_json()));
+        let (tx, mut rx) = oneshot::channel();
+        cx.update(|cx| {
+            let err = start_capture_with_backend(
+                cx,
+                CaptureOptions {
+                    duration: Duration::from_millis(MAX_DURATION_MS + 1),
+                    stop_timeout: Duration::from_millis(100),
+                    show_alert: false,
+                    traces_dir_override: None,
+                },
+                profiler.clone(),
+                Some(tx),
+            )
+            .expect_err("excessive duration must be rejected");
+            assert!(err.contains("durationMs"));
+        });
+        assert!(rx.try_recv().unwrap().unwrap().is_err());
+        assert!(!is_capturing());
     }
 
     #[gpui::test]

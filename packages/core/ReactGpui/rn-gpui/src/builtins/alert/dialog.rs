@@ -61,8 +61,17 @@ pub(crate) fn present(cx: &mut App, request: Request, done: Box<dyn FnOnce(Outco
             },
         ],
     };
-    let height =
-        120.0 + fields.len() as f32 * 38.0 + if request.message.is_some() { 24.0 } else { 0.0 };
+    let message_lines: usize = request
+        .message
+        .as_deref()
+        .map(|message| {
+            message
+                .split('\n')
+                .map(|line| line.chars().count().div_ceil(44).max(1))
+                .sum()
+        })
+        .unwrap_or(0);
+    let height = 120.0 + fields.len() as f32 * 38.0 + message_lines as f32 * 20.0;
     let bounds = Bounds::centered(None, size(px(WIDTH), px(height)), cx);
     let title = request.title.clone();
     let answer: Rc<RefCell<Option<Box<dyn FnOnce(Outcome)>>>> = Rc::new(RefCell::new(Some(done)));

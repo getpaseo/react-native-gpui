@@ -6,39 +6,32 @@
 
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
-const getInspectorStatus = vi.fn();
-const startInspector = vi.fn();
-const stopInspector = vi.fn();
-const capturePerfTrace = vi.fn();
-const openTracesFolder = vi.fn();
+const listeners = new Map();
+const mockNative = {
+  getInspectorStatus: vi.fn(),
+  startInspector: vi.fn(),
+  stopInspector: vi.fn(),
+  capturePerfTrace: vi.fn(),
+  openTracesFolder: vi.fn(),
+};
+let activeNativeModule = mockNative;
 
 vi.mock('react-native', () => ({
   DeviceEventEmitter: {
-    addListener: () => ({ remove: () => {} }),
+    addListener: (name, listener) => {
+      const set = listeners.get(name) ?? new Set();
+      set.add(listener);
+      listeners.set(name, set);
+      return { remove: () => set.delete(listener) };
+    },
   },
   TurboModuleRegistry: {
-    getEnforcing: () => ({}),
-    get: () => ({}),
+    get: name => (name === 'GpuiDevTools' ? activeNativeModule : null),
+    getEnforcing: () => {
+      throw new Error('NativeGpuiDevTools must not use getEnforcing');
+    },
   },
   AppRegistry: {},
-}));
-
-vi.mock('./src-gpui/src/private/specs/NativeGpuiDevTools', () => ({
-  default: {
-    getInspectorStatus: (...args) => getInspectorStatus(...args),
-    startInspector: (...args) => startInspector(...args),
-    stopInspector: (...args) => stopInspector(...args),
-    capturePerfTrace: (...args) => capturePerfTrace(...args),
-    openTracesFolder: (...args) => openTracesFolder(...args),
-  },
-}));
-
-vi.mock('./src-gpui/src/private/desktop/index', () => ({
-  nativeRequest: async (_name, run) =>
-    run(mod => {
-      if (!mod) throw new Error('missing');
-      return mod;
-    }),
 }));
 
 const stoppedStatus = {
@@ -74,55 +67,107 @@ const sampleTrace = {
   reloaded: false,
 };
 
+function emit(name, payload) {
+  listeners.get(name)?.forEach(listener => listener(payload));
+}
+
 let DevTools;
+let DesktopError;
 
 beforeEach(async () => {
-  getInspectorStatus.mockReset();
-  startInspector.mockReset();
-  stopInspector.mockReset();
-  capturePerfTrace.mockReset();
-  openTracesFolder.mockReset();
+  vi.resetModules();
+  listeners.clear();
+  activeNativeModule = mockNative;
+  mockNative.getInspectorStatus.mockReset();
+  mockNative.startInspector.mockReset();
+  mockNative.stopInspector.mockReset();
+  mockNative.capturePerfTrace.mockReset();
+  mockNative.openTracesFolder.mockReset();
+  ({ DesktopError } = await import('./src-gpui/src/private/desktop/index'));
   ({ DevTools } = await import('./src-gpui/src/private/desktop/devTools'));
 });
 
 describe('DevTools', () => {
   test('getInspectorStatus returns inspector status from native module', async () => {
-    getInspectorStatus.mockResolvedValue(stoppedStatus);
+    mockNative.getInspectorStatus.mockResolvedValue(stoppedStatus);
     await expect(DevTools.getInspectorStatus()).resolves.toEqual(stoppedStatus);
-    expect(getInspectorStatus).toHaveBeenCalledTimes(1);
+    expect(mockNative.getInspectorStatus).toHaveBeenCalledTimes(1);
   });
 
   test('startInspector forwards optional port and defaults to empty options', async () => {
-    startInspector.mockResolvedValue(runningStatus);
+    mockNative.startInspector.mockResolvedValue(runningStatus);
     await expect(DevTools.startInspector()).resolves.toEqual(runningStatus);
-    expect(startInspector).toHaveBeenLastCalledWith({});
+    expect(mockNative.startInspector).toHaveBeenLastCalledWith({});
 
     await expect(DevTools.startInspector({ port: 9333 })).resolves.toEqual(
       runningStatus,
     );
-    expect(startInspector).toHaveBeenLastCalledWith({ port: 9333 });
+    expect(mockNative.startInspector).toHaveBeenLastCalledWith({ port: 9333 });
   });
 
   test('stopInspector calls native stopInspector', async () => {
-    stopInspector.mockResolvedValue(stoppedStatus);
+    mockNative.stopInspector.mockResolvedValue(stoppedStatus);
     await expect(DevTools.stopInspector()).resolves.toEqual(stoppedStatus);
-    expect(stopInspector).toHaveBeenCalledTimes(1);
+    expect(mockNative.stopInspector).toHaveBeenCalledTimes(1);
   });
 
   test('capturePerfTrace forwards optional durationMs and returns PerfTraceResult', async () => {
-    capturePerfTrace.mockResolvedValue(sampleTrace);
+    mockNative.capturePerfTrace.mockResolvedValue(sampleTrace);
     await expect(DevTools.capturePerfTrace()).resolves.toEqual(sampleTrace);
-    expect(capturePerfTrace).toHaveBeenLastCalledWith({});
+    expect(mockNative.capturePerfTrace).toHaveBeenLastCalledWith({});
 
     await expect(
       DevTools.capturePerfTrace({ durationMs: 1000 }),
     ).resolves.toEqual(sampleTrace);
-    expect(capturePerfTrace).toHaveBeenLastCalledWith({ durationMs: 1000 });
+    expect(mockNative.capturePerfTrace).toHaveBeenLastCalledWith({
+      durationMs: 1000,
+    });
   });
 
   test('openTracesFolder calls native openTracesFolder', async () => {
-    openTracesFolder.mockResolvedValue(undefined);
+    mockNative.openTracesFolder.mockResolvedValue(undefined);
     await expect(DevTools.openTracesFolder()).resolves.toBeUndefined();
-    expect(openTracesFolder).toHaveBeenCalledTimes(1);
+    expect(mockNative.openTracesFolder).toHaveBeenCalledTimes(1);
+  });
+
+  test('onTraceCaptured subscribes to gpuiDesktop:traceCaptured and unsubscribes cleanly', () => {
+    const received = [];
+    const sub = DevTools.onTraceCaptured(event => received.push(event));
+    const event = {
+      ...sampleTrace,
+      summary: { frameCount: 287 },
+      files: {
+        nativeFrames: sampleTrace.nativeFramesPath,
+        jsProfile: sampleTrace.jsProfilePath,
+        chromeTrace: sampleTrace.chromeTracePath,
+      },
+    };
+    emit('gpuiDesktop:traceCaptured', event);
+    expect(received).toEqual([event]);
+
+    sub.remove();
+    emit('gpuiDesktop:traceCaptured', event);
+    expect(received).toHaveLength(1);
+  });
+
+  test('rejects with DesktopError("unsupported") without throwing at import when native module is absent', async () => {
+    vi.resetModules();
+    activeNativeModule = null;
+    const { DesktopError: MissingDesktopError } =
+      await import('./src-gpui/src/private/desktop/index');
+    const { DevTools: MissingDevTools } =
+      await import('./src-gpui/src/private/desktop/devTools');
+
+    for (const call of [
+      () => MissingDevTools.getInspectorStatus(),
+      () => MissingDevTools.startInspector(),
+      () => MissingDevTools.stopInspector(),
+      () => MissingDevTools.capturePerfTrace(),
+      () => MissingDevTools.openTracesFolder(),
+    ]) {
+      await expect(call()).rejects.toThrow(MissingDesktopError);
+      await expect(call()).rejects.toMatchObject({ code: 'unsupported' });
+    }
+    expect(DesktopError).toBeDefined();
   });
 });

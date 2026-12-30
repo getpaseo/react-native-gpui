@@ -5,6 +5,7 @@
  * @format
  */
 
+import { DeviceEventEmitter } from 'react-native';
 import NativeGpuiDevTools from '../specs/NativeGpuiDevTools';
 import type {
   CapturePerfTraceOptions,
@@ -13,6 +14,7 @@ import type {
   StartInspectorOptions,
 } from '../specs/NativeGpuiDevTools';
 import { nativeRequest } from './index';
+import type { Subscription } from './windows';
 
 export type {
   CapturePerfTraceOptions,
@@ -20,6 +22,19 @@ export type {
   PerfTraceResult,
   StartInspectorOptions,
 };
+
+export interface PerfTraceCapturedFiles {
+  nativeFrames: string;
+  jsProfile: string | null;
+  chromeTrace: string;
+}
+
+export interface PerfTraceCapturedEvent extends PerfTraceResult {
+  summary: Record<string, unknown>;
+  files: PerfTraceCapturedFiles;
+}
+
+const TRACE_CAPTURED_EVENT = 'gpuiDesktop:traceCaptured';
 
 function request<T>(
   run: (native: NonNullable<typeof NativeGpuiDevTools>) => Promise<T>,
@@ -50,5 +65,19 @@ export const DevTools = {
 
   openTracesFolder(): Promise<void> {
     return request(native => native.openTracesFolder());
+  },
+
+  onTraceCaptured(
+    handler: (event: PerfTraceCapturedEvent) => void,
+  ): Subscription {
+    const subscription = DeviceEventEmitter.addListener(
+      TRACE_CAPTURED_EVENT,
+      (event: PerfTraceCapturedEvent) => {
+        if (event != null) {
+          handler(event);
+        }
+      },
+    );
+    return { remove: () => subscription.remove() };
   },
 };
