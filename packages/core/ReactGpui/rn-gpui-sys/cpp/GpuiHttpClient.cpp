@@ -1,5 +1,6 @@
 #include "GpuiHttpClient.h"
 #include <react/io/BlobModule.h>
+#include <react/utils/Base64Decode.h>
 #include "GpuiNetworkConfig.h"
 #include "GpuiNetworkRequest.h"
 
@@ -319,57 +320,6 @@ struct CurlHandle {
   }
 };
 
-constexpr uint8_t kBase64Invalid = 0xff;
-
-constexpr std::array<uint8_t, 256> makeBase64DecodeTable() {
-  std::array<uint8_t, 256> table{};
-  for (auto& entry : table) {
-    entry = kBase64Invalid;
-  }
-  for (uint8_t i = 0; i < 26; ++i) {
-    table[static_cast<unsigned char>('A' + i)] = i;
-    table[static_cast<unsigned char>('a' + i)] = static_cast<uint8_t>(26 + i);
-  }
-  for (uint8_t i = 0; i < 10; ++i) {
-    table[static_cast<unsigned char>('0' + i)] = static_cast<uint8_t>(52 + i);
-  }
-  table[static_cast<unsigned char>('+')] = 62;
-  table[static_cast<unsigned char>('/')] = 63;
-  return table;
-}
-
-constexpr auto kBase64DecodeTable = makeBase64DecodeTable();
-
-} // namespace
-
-std::optional<std::string> decodeBase64(std::string_view input) {
-  std::string result;
-  result.reserve(input.size() * 3 / 4);
-  uint32_t value = 0;
-  int bits = -8;
-  for (unsigned char ch : input) {
-    if (ch == '=') {
-      break;
-    }
-    if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t') {
-      continue;
-    }
-    const uint8_t index = kBase64DecodeTable[ch];
-    if (index == kBase64Invalid) {
-      return std::nullopt;
-    }
-    value = (value << 6) | static_cast<uint32_t>(index);
-    bits += 6;
-    if (bits >= 0) {
-      result.push_back(static_cast<char>((value >> bits) & 0xff));
-      bits -= 8;
-    }
-  }
-  return result;
-}
-
-namespace {
-
 bool addFormData(curl_mime* mime, const http::FormData& fields) {
   for (const auto& field : fields) {
     auto* part = curl_mime_addpart(mime);
@@ -611,7 +561,7 @@ bool prepareEasyHandle(
     errorOut = "Blob request body is no longer available";
     return false;
   } else if (req.requestBody.base64) {
-    req.requestBodyBuffer = decodeBase64(*req.requestBody.base64);
+    req.requestBodyBuffer = base64DecodeStrict(*req.requestBody.base64);
     if (!req.requestBodyBuffer) {
       req.curl.reset();
       errorOut = "Invalid base64 request body";

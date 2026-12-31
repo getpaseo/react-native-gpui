@@ -691,12 +691,13 @@ if(TARGET react_cxx_platform_react_http AND TARGET glog AND TARGET OpenSSL::SSL)
   add_test(NAME websocket_client COMMAND websocket_client_test)
 endif()
 
-if(TARGET react_codegen_rncore AND TARGET react_nativemodule_core
-   AND TARGET react_bridging AND TARGET jsi AND TARGET glog)
+if(TARGET folly_runtime AND TARGET jsi AND TARGET glog
+   AND EXISTS "${RN_GPUI_GENERATED_RNCORE_DIR}/jni/FBReactNativeSpec/FBReactNativeSpecJSI.h")
   add_executable(websocket_module_test
     test/websocket_module_test.cpp
     "${REACT_CXX_PLATFORM_DIR}/react/io/WebSocketModule.cpp"
-    "${REACT_CXX_PLATFORM_DIR}/react/io/BlobModule.cpp")
+    "${REACT_CXX_PLATFORM_DIR}/react/io/BlobModule.cpp"
+    "${REACT_COMMON_DIR}/react/nativemodule/core/ReactCommon/TurboModule.cpp")
   target_include_directories(websocket_module_test PRIVATE
     "${REACT_CXX_PLATFORM_DIR}"
     "${REACT_COMMON_DIR}"
@@ -704,12 +705,12 @@ if(TARGET react_codegen_rncore AND TARGET react_nativemodule_core
     "${REACT_COMMON_DIR}/react/nativemodule/core"
     "${RN_GPUI_GENERATED_RNCORE_DIR}/jni")
   target_link_libraries(websocket_module_test PRIVATE
-    react_codegen_rncore
-    react_nativemodule_core
-    react_bridging
     folly_runtime
     jsi
     glog)
+  if(COMMAND target_compile_reactnative_options)
+    target_compile_reactnative_options(websocket_module_test PRIVATE)
+  endif()
   set_target_properties(websocket_module_test PROPERTIES UNITY_BUILD OFF)
   add_test(NAME websocket_module COMMAND websocket_module_test)
 endif()

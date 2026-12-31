@@ -849,6 +849,26 @@ int main(int argc, char** argv) {
     EXPECT(rngpui::v8engine::mallocPressureReliefCount(fr) == 1);
     rngpui::v8engine::enableIdleCompaction(fr, nullptr, 0);
   }
+  {
+    struct EmptyTrackedBuffer final : jsi::MutableBuffer {
+      std::atomic<bool>& destroyed;
+      explicit EmptyTrackedBuffer(std::atomic<bool>& flag) : destroyed(flag) {}
+      ~EmptyTrackedBuffer() override {
+        destroyed.store(true, std::memory_order_release);
+      }
+      size_t size() const override {
+        return 0;
+      }
+      uint8_t* data() override {
+        return nullptr;
+      }
+    };
+    std::atomic<bool> destroyed{false};
+    auto ab =
+        r.createArrayBuffer(std::make_shared<EmptyTrackedBuffer>(destroyed));
+    EXPECT(ab.size(r) == 0);
+    EXPECT(destroyed.load(std::memory_order_acquire));
+  }
   testExitWhileRunning(argv[0]);
   std::printf("%s: %s\n", r.description().c_str(), failures ? "FAILED" : "ok");
   return failures ? 1 : 0;

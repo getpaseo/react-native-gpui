@@ -44,7 +44,6 @@ namespace facebook::react {
 
 namespace {
 std::atomic<uint64_t> webSocketMessagesInFlight{0};
-std::atomic<int> lastTcpNoDelay{-1};
 constexpr std::size_t kMaxWebSocketMessageBytes = 128 * 1024 * 1024;
 
 using PlainWebSocket =
@@ -180,10 +179,6 @@ extern "C" uint64_t rn_gpui_websocket_messages_in_flight() noexcept {
   return webSocketMessagesInFlight.load(std::memory_order_relaxed);
 }
 
-extern "C" int rn_gpui_websocket_last_tcp_nodelay() noexcept {
-  return lastTcpNoDelay.load(std::memory_order_relaxed);
-}
-
 // Everything below `post` runs exclusively on the socket's I/O thread, so the
 // socket, timer, resolver, and outgoing queue need no lock.
 struct WebSocketClient::Impl final : public std::enable_shared_from_this<Impl> {
@@ -270,6 +265,7 @@ struct WebSocketClient::Impl final : public std::enable_shared_from_this<Impl> {
   uint16_t closeCode_{1000};
   std::string closeReason_;
   std::atomic<bool> started_{false};
+  std::atomic<int> tcpNoDelay_{-1};
 };
 
 WebSocketClient::WebSocketClient() noexcept : WebSocketClient(Timeouts{}) {}
@@ -325,6 +321,14 @@ void WebSocketClient::setHandshake(
 std::string WebSocketClient::protocol() const {
   std::lock_guard<std::recursive_mutex> lock(impl_->callbacksMutex_);
   return impl_->protocol_;
+}
+
+std::optional<bool> WebSocketClient::tcpNoDelay() const noexcept {
+  const int value = impl_->tcpNoDelay_.load(std::memory_order_acquire);
+  if (value < 0) {
+    return std::nullopt;
+  }
+  return value != 0;
 }
 
 void WebSocketClient::connect(
@@ -515,7 +519,7 @@ void WebSocketClient::Impl::open() {
                   self->failed("Failed to connect: " + connectError.message());
                   return;
                 }
-                self->withSocket([](auto& connectedSocket) {
+                self->withSocket([self](auto& connectedSocket) {
                   boost::system::error_code ignored;
                   auto& tcpSocket =
                       boost::beast::get_lowest_layer(connectedSocket);
@@ -526,9 +530,9 @@ void WebSocketClient::Impl::open() {
                   boost::asio::ip::tcp::no_delay noDelay(false);
                   boost::system::error_code readEc;
                   tcpSocket.get_option(noDelay, readEc);
-                  lastTcpNoDelay.store(
+                  self->tcpNoDelay_.store(
                       readEc ? -1 : (noDelay.value() ? 1 : 0),
-                      std::memory_order_relaxed);
+                      std::memory_order_release);
                 });
                 if (!std::holds_alternative<TlsWebSocket>(*self->ws_)) {
                   self->handshake();

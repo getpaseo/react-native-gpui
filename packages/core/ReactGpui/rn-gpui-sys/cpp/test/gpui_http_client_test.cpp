@@ -4,6 +4,8 @@
 #include "rn-gpui-sys/src/lib.rs.h"
 
 #include <react/io/BlobModule.h>
+#include <react/utils/Base64.h>
+#include <react/utils/Base64Decode.h>
 
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/read.hpp>
@@ -112,27 +114,6 @@ void check(bool condition, const std::string& what) {
     ++failures;
     std::fprintf(stderr, "FAIL: %s\n", what.c_str());
   }
-}
-
-std::string encodeBase64(const std::string& input) {
-  static constexpr char kAlphabet[] =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string out;
-  out.reserve(((input.size() + 2) / 3) * 4);
-  for (size_t i = 0; i < input.size(); i += 3) {
-    const uint32_t b0 = static_cast<unsigned char>(input[i]);
-    const uint32_t b1 =
-        (i + 1 < input.size()) ? static_cast<unsigned char>(input[i + 1]) : 0;
-    const uint32_t b2 =
-        (i + 2 < input.size()) ? static_cast<unsigned char>(input[i + 2]) : 0;
-    const uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
-    out.push_back(kAlphabet[(triple >> 18) & 0x3F]);
-    out.push_back(kAlphabet[(triple >> 12) & 0x3F]);
-    out.push_back(
-        (i + 1 < input.size()) ? kAlphabet[(triple >> 6) & 0x3F] : '=');
-    out.push_back((i + 2 < input.size()) ? kAlphabet[triple & 0x3F] : '=');
-  }
-  return out;
 }
 
 // 1. timeout=200ms against a hung loopback HTTP server must time out in <1s
@@ -286,7 +267,7 @@ void checkBase64PostBodyArrivesIntact() {
   };
 
   facebook::react::http::Body body;
-  body.base64 = encodeBase64(expectedBody);
+  body.base64 = facebook::react::base64Encode(expectedBody);
 
   auto token = client->sendRequest(
       std::move(callbacks),
@@ -318,7 +299,7 @@ void checkBase64DecodeLutParity() {
   const auto expectDecoded = [](std::string_view input,
                                 const std::optional<std::string>& expected,
                                 const std::string& label) {
-    const auto actual = rngpui::decodeBase64(input);
+    const auto actual = facebook::react::base64DecodeStrict(input);
     check(actual == expected, "http-base64-decode: " + label);
   };
 
@@ -345,7 +326,9 @@ void checkBase64DecodeLutParity() {
     allBytes.push_back(static_cast<char>(i));
   }
   expectDecoded(
-      encodeBase64(allBytes), allBytes, "all 256 byte values round-trip");
+      facebook::react::base64Encode(allBytes),
+      allBytes,
+      "all 256 byte values round-trip");
 }
 
 // 3. Blob POST body must be read eagerly inside sendRequest() so erasing the

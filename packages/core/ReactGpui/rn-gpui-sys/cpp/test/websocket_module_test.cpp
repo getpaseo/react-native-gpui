@@ -1,5 +1,6 @@
 #include <react/io/BlobModule.h>
 #include <react/io/WebSocketModule.h>
+#include <react/utils/Base64.h>
 
 #include <ReactCommon/CallInvoker.h>
 #include <jsi/jsi.h>
@@ -32,27 +33,6 @@ void check(bool condition, const std::string& what) {
     ++failures;
     std::fprintf(stderr, "FAIL: %s\n", what.c_str());
   }
-}
-
-std::string encodeBase64(std::string_view input) {
-  static constexpr char kAlphabet[] =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string out;
-  out.reserve(((input.size() + 2) / 3) * 4);
-  for (size_t i = 0; i < input.size(); i += 3) {
-    const uint32_t b0 = static_cast<unsigned char>(input[i]);
-    const uint32_t b1 =
-        (i + 1 < input.size()) ? static_cast<unsigned char>(input[i + 1]) : 0;
-    const uint32_t b2 =
-        (i + 2 < input.size()) ? static_cast<unsigned char>(input[i + 2]) : 0;
-    const uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
-    out.push_back(kAlphabet[(triple >> 18) & 0x3F]);
-    out.push_back(kAlphabet[(triple >> 12) & 0x3F]);
-    out.push_back(
-        (i + 1 < input.size()) ? kAlphabet[(triple >> 6) & 0x3F] : '=');
-    out.push_back((i + 2 < input.size()) ? kAlphabet[triple & 0x3F] : '=');
-  }
-  return out;
 }
 
 class FakeWebSocketClient final : public IWebSocketClient {
@@ -782,6 +762,30 @@ void checkInboundArrayBufferDelivery() {
             FakeJsiRuntime::getStringProp(dataProp->objOwner, "type") ==
                 "application/octet-stream",
         "inbound-blob: blob descriptor populated");
+    if (dataProp != nullptr && dataProp->objOwner != nullptr) {
+      const auto blobId =
+          FakeJsiRuntime::getStringProp(dataProp->objOwner, "blobId");
+      const auto offsetProp =
+          FakeJsiRuntime::getPropVal(dataProp->objOwner, "offset");
+      const auto sizeProp =
+          FakeJsiRuntime::getPropVal(dataProp->objOwner, "size");
+      check(!blobId.empty(), "inbound-blob: blobId is non-empty");
+      check(
+          offsetProp != nullptr &&
+              offsetProp->kind == FakeJsiRuntime::CapturedVal::Kind::Number &&
+              offsetProp->numberVal == 0.0,
+          "inbound-blob: offset == 0");
+      check(
+          sizeProp != nullptr &&
+              sizeProp->kind == FakeJsiRuntime::CapturedVal::Kind::Number &&
+              sizeProp->numberVal == 10.0,
+          "inbound-blob: size == 10");
+      const auto stored = facebook::react::readBlob(blobId, 0, 10);
+      check(
+          stored.has_value() && *stored == "blob-bytes",
+          "inbound-blob: stored blob bytes match 'blob-bytes'");
+      facebook::react::eraseBlob(blobId);
+    }
   }
 }
 
@@ -834,7 +838,10 @@ void checkSendBinaryBase64LutParity() {
   for (int i = 0; i < 256; ++i) {
     allBytes.push_back(static_cast<char>(i));
   }
-  expectSent(encodeBase64(allBytes), allBytes, "sendBinary-all-256-bytes");
+  expectSent(
+      facebook::react::base64Encode(allBytes),
+      allBytes,
+      "sendBinary-all-256-bytes");
 }
 
 } // namespace

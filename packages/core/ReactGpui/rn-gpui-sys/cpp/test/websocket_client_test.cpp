@@ -20,7 +20,6 @@
 #include <vector>
 
 extern "C" uint64_t rn_gpui_websocket_messages_in_flight() noexcept;
-extern "C" int rn_gpui_websocket_last_tcp_nodelay() noexcept;
 
 namespace {
 
@@ -755,11 +754,12 @@ void checkTcpNoDelayEnabledOnConnect() {
     check(opened, "tcp-nodelay: connected");
   }
 
-  const int noDelay = rn_gpui_websocket_last_tcp_nodelay();
+  const auto noDelay = client->tcpNoDelay();
   check(
-      noDelay == 1,
+      noDelay.has_value() && *noDelay,
       "tcp-nodelay: TCP_NODELAY enabled on connected client socket (actual=" +
-          std::to_string(noDelay) + ")");
+          (noDelay.has_value() ? std::to_string(*noDelay ? 1 : 0) : "unset") +
+          ")");
 
   {
     std::lock_guard<std::mutex> lock(peerMutex);
@@ -768,6 +768,10 @@ void checkTcpNoDelayEnabledOnConnect() {
   peerCv.notify_all();
   client->close(1000, "done");
   client.reset();
+  {
+    boost::system::error_code closeEc;
+    server.acceptor.close(closeEc);
+  }
   serverThread.join();
 }
 
@@ -870,39 +874,64 @@ void checkLargeTextAndBinaryFramesRoundTrip() {
     check(opened, "large-ws: connected");
   }
 
+  bool textOk = false;
+  bool binaryOk = false;
+  bool gotTextSnap = false;
+  bool textWasBinarySnap = true;
+  std::string textSnap;
+  bool gotBinarySnap = false;
+  bool binaryWasBinarySnap = false;
+  std::string binarySnap;
   {
     std::unique_lock<std::mutex> lock(mutex);
     const bool done = cv.wait_for(
         lock, std::chrono::seconds(30), [&] { return gotText || gotClosed; });
+    gotTextSnap = gotText;
+    textWasBinarySnap = textWasBinary;
+    if (gotText) {
+      textSnap = clientReceivedText;
+    }
     check(
         done && gotText,
         "large-ws: received 20 MiB text frame without close (closed=" +
             std::to_string(gotClosed) + ", code=" + std::to_string(closedCode) +
             ", reason=" + closedReason + ")");
+    textOk = done && gotText;
   }
-  if (gotText) {
-    check(!textWasBinary, "large-ws: 20 MiB text frame had isBinary=false");
+  if (gotTextSnap) {
+    check(!textWasBinarySnap, "large-ws: 20 MiB text frame had isBinary=false");
     check(
-        clientReceivedText == textPayload,
+        textSnap == textPayload,
         "large-ws: client received exact 20 MiB text payload (size=" +
-            std::to_string(clientReceivedText.size()) + ")");
-    client->send(clientReceivedText);
+            std::to_string(textSnap.size()) + ")");
+    client->send(textSnap);
 
-    std::unique_lock<std::mutex> lock(mutex);
-    const bool done = cv.wait_for(
-        lock, std::chrono::seconds(30), [&] { return gotBinary || gotClosed; });
-    check(
-        done && gotBinary,
-        "large-ws: received 20 MiB binary frame without close (closed=" +
-            std::to_string(gotClosed) + ", code=" + std::to_string(closedCode) +
-            ", reason=" + closedReason + ")");
-    if (gotBinary) {
-      check(binaryWasBinary, "large-ws: 20 MiB binary frame had isBinary=true");
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      const bool done = cv.wait_for(lock, std::chrono::seconds(30), [&] {
+        return gotBinary || gotClosed;
+      });
+      gotBinarySnap = gotBinary;
+      binaryWasBinarySnap = binaryWasBinary;
+      if (gotBinary) {
+        binarySnap = clientReceivedBinary;
+      }
       check(
-          clientReceivedBinary == binaryPayload,
+          done && gotBinary,
+          "large-ws: received 20 MiB binary frame without close (closed=" +
+              std::to_string(gotClosed) + ", code=" +
+              std::to_string(closedCode) + ", reason=" + closedReason + ")");
+      binaryOk = done && gotBinary;
+    }
+    if (gotBinarySnap) {
+      check(
+          binaryWasBinarySnap,
+          "large-ws: 20 MiB binary frame had isBinary=true");
+      check(
+          binarySnap == binaryPayload,
           "large-ws: client received exact 20 MiB binary payload (size=" +
-              std::to_string(clientReceivedBinary.size()) + ")");
-      client->sendBinary(clientReceivedBinary);
+              std::to_string(binarySnap.size()) + ")");
+      client->sendBinary(binarySnap);
     }
   }
 
@@ -910,21 +939,29 @@ void checkLargeTextAndBinaryFramesRoundTrip() {
     std::unique_lock<std::mutex> lock(mutex);
     const bool done =
         cv.wait_for(lock, std::chrono::seconds(30), [&] { return gotClosed; });
-    check(done, "large-ws: closed cleanly after round-trip");
+    check(
+        done && closedCode == 1000,
+        "large-ws: closed cleanly with code 1000 after round-trip (done=" +
+            std::to_string(done) + ", code=" + std::to_string(closedCode) +
+            ", reason=" + closedReason + ")");
   }
   client.reset();
+  {
+    boost::system::error_code closeEc;
+    server.acceptor.close(closeEc);
+  }
   serverThread.join();
 
   check(
       serverError.empty(),
       "large-ws: server completed without error (" + serverError + ")");
-  if (gotText) {
+  if (textOk) {
     check(
         serverReceivedText == textPayload,
         "large-ws: server received exact 20 MiB text echo (size=" +
             std::to_string(serverReceivedText.size()) + ")");
   }
-  if (gotBinary) {
+  if (binaryOk) {
     check(
         serverReceivedBinary == binaryPayload,
         "large-ws: server received exact 20 MiB binary echo (size=" +

@@ -9,8 +9,8 @@
 
 #include <react/io/BlobModule.h>
 #include <react/bridging/ArrayBuffer.h>
+#include <react/utils/Base64Decode.h>
 #include <glog/logging.h>
-#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -20,50 +20,6 @@
 namespace facebook::react {
 
 namespace {
-constexpr uint8_t kBase64Invalid = 0xff;
-
-constexpr std::array<uint8_t, 256> makeBase64DecodeTable() {
-  std::array<uint8_t, 256> table{};
-  for (auto& entry : table) {
-    entry = kBase64Invalid;
-  }
-  for (uint8_t i = 0; i < 26; ++i) {
-    table[static_cast<unsigned char>('A' + i)] = i;
-    table[static_cast<unsigned char>('a' + i)] = static_cast<uint8_t>(26 + i);
-  }
-  for (uint8_t i = 0; i < 10; ++i) {
-    table[static_cast<unsigned char>('0' + i)] = static_cast<uint8_t>(52 + i);
-  }
-  table[static_cast<unsigned char>('+')] = 62;
-  table[static_cast<unsigned char>('/')] = 63;
-  return table;
-}
-
-constexpr auto kBase64DecodeTable = makeBase64DecodeTable();
-
-std::string decodeBase64(std::string_view input) {
-  std::string decoded;
-  decoded.reserve(input.size() * 3 / 4);
-  uint32_t value = 0;
-  int bits = -8;
-  for (unsigned char ch : input) {
-    if (ch == '=') {
-      break;
-    }
-    const uint8_t index = kBase64DecodeTable[ch];
-    if (index == kBase64Invalid) {
-      continue;
-    }
-    value = (value << 6) | static_cast<uint32_t>(index);
-    bits += 6;
-    if (bits >= 0) {
-      decoded.push_back(static_cast<char>((value >> bits) & 0xff));
-      bits -= 8;
-    }
-  }
-  return decoded;
-}
-
 std::mutex socketSendersMutex;
 std::unordered_map<int32_t, std::function<void(const std::string&)>> socketSenders;
 
@@ -160,12 +116,10 @@ void WebSocketModule::connect(
       return;
     }
     const bool asBlob = isBinary && isBlobWebSocketHandler(socketID);
-    static std::atomic<uint64_t> blobSequence{0};
-    const auto blobId = asBlob
-        ? "gpui-websocket-" + std::to_string(socketID) + "-" +
-            std::to_string(blobSequence.fetch_add(1))
-        : std::string{};
     if (asBlob) {
+      static std::atomic<uint64_t> blobSequence{0};
+      const auto blobId = "gpui-websocket-" + std::to_string(socketID) + "-" +
+          std::to_string(blobSequence.fetch_add(1));
       storeBlob(blobId, message);
       strongThis->emitDeviceEvent(
           "websocketMessage",
@@ -193,7 +147,7 @@ void WebSocketModule::connect(
             reinterpret_cast<const uint8_t*>(message.data()),
             reinterpret_cast<const uint8_t*>(message.data()) + message.size());
       }
-      auto buffer = std::make_shared<detail::OwnedBytesBuffer>(std::move(bytes));
+      auto buffer = AsyncArrayBuffer::wrap(std::move(bytes)).getMutableBuffer();
       strongThis->emitDeviceEvent(
           "websocketMessage",
           [socketID, buffer = std::move(buffer)](
@@ -318,7 +272,7 @@ void WebSocketModule::sendBinary(
                << "), the socket is not open.";
     return;
   }
-  it->second->sendBinary(decodeBase64(base64String));
+  it->second->sendBinary(base64DecodeLenient(base64String));
 }
 
 void WebSocketModule::ping(jsi::Runtime& /*rt*/, int32_t socketID) {
