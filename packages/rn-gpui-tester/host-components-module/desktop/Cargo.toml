@@ -58,6 +58,6 @@ react-native-gpui = { path = "../../../core/ReactGpui/rn-gpui" }
 rn-gpui-sys = { path = "../../../core/ReactGpui/rn-gpui-sys" }
 rn-gpui-module = { path = "../../../core/ReactGpui/rn-gpui-module" }
 rn-gpui-module-build = { path = "../../../core/ReactGpui/rn-gpui-module-build" }
-gpui = { git = "https://github.com/getpaseo/gpui-fast", rev = "e5249452f8d4ef104b80004a124780500b0df346" }
-gpui_platform = { git = "https://github.com/getpaseo/gpui-fast", rev = "e5249452f8d4ef104b80004a124780500b0df346" }
+gpui = { git = "https://github.com/getpaseo/gpui-fast", rev = "92363ca80d398cbd1a6abf4507bc0842d8b0770f" }
+gpui_platform = { git = "https://github.com/getpaseo/gpui-fast", rev = "92363ca80d398cbd1a6abf4507bc0842d8b0770f" }
 # End managed by autolink.
