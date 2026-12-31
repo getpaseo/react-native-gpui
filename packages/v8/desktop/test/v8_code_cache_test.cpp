@@ -135,14 +135,14 @@ static void triggerJsAllocGcs(jsi::Runtime& runtime, int count) {
 }
 
 // The ways an app behaves once its bundle has run:
-// `quit`                 exits at once.
-// `idle`                 runs no JavaScript, until a cache file appears or is replaced.
-// `busy`                 never stops running JavaScript, until the same.
-// `stale`                is as busy, until it has been asked to make a cache.
-// `moderate-pressure`    triggers moderate memory pressure before timer fires.
-// `native-state-gc`      triggers automatic NativeState external-memory GCs before timer fires.
-// `js-alloc-gc`          triggers automatic pure-JS major GCs before timer fires.
-// `discarded-in-eval`    triggers 6 major GCs during bundle evaluation itself.
+// `quit` exits at once.
+// `idle` runs no JavaScript, until a cache file appears or is replaced.
+// `busy` never stops running JavaScript, until the same.
+// `stale` is as busy, until it has been asked to make a cache.
+// `moderate-pressure` triggers moderate memory pressure before timer fires.
+// `native-state-gc` triggers NativeState external-memory GCs before timer.
+// `js-alloc-gc` triggers pure-JS major GCs before timer fires.
+// `discarded-in-eval` triggers 6 major GCs during bundle evaluation itself.
 // COLLECTIONS is how many major collections it goes through first.
 static int launchApp(
     const fs::path& directory,
@@ -152,8 +152,9 @@ static int launchApp(
   CodeCacheTiming timing;
   if (mode == "idle") {
     timing = {.startupDelayMs = 1, .quietMs = 1};
-  } else if (mode == "moderate-pressure" || mode == "native-state-gc" ||
-             mode == "js-alloc-gc") {
+  } else if (
+      mode == "moderate-pressure" || mode == "native-state-gc" ||
+      mode == "js-alloc-gc") {
     // Keep the timer far out so only pre-GC capture can persist the cache.
     timing = {.startupDelayMs = 60000, .quietMs = 60000, .deadlineMs = 60000};
   } else if (mode != "quit") {
@@ -215,10 +216,10 @@ static int launchApp(
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
   bool asked = false;
-  const bool waitForTimer =
-      mode != "quit" && mode != "moderate-pressure" &&
+  const bool waitForTimer = mode != "quit" && mode != "moderate-pressure" &&
       mode != "native-state-gc" && mode != "js-alloc-gc";
-  while (mode != "quit" && !((mode == "stale" || mode == "discarded-in-eval") && asked) &&
+  const bool stopWhenAsked = mode == "stale" || mode == "discarded-in-eval";
+  while (mode != "quit" && !(stopWhenAsked && asked) &&
          snapshot() == before && std::chrono::steady_clock::now() < deadline) {
     if (waitForTimer && mode != "idle") {
       runtime->evaluateJavaScript(
@@ -397,7 +398,8 @@ static void testBusyStartup(const fs::path& root) {
   // If 6 major GCs already completed during bundle evaluation itself (before
   // the unbound script is available to snapshot), refuse to write a stale file.
   const fs::path evalBundle = root / "eval-discarded.bundle";
-  writeFile(evalBundle, code + "if (globalThis.__collectSix) __collectSix();\n");
+  writeFile(
+      evalBundle, code + "if (globalThis.__collectSix) __collectSix();\n");
   const fs::path stale = root / "stale";
   run = launch(stale, evalBundle, "discarded-in-eval");
   EXPECT(run.status == 0 && run.printed("collections=6"));
