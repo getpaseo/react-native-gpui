@@ -22,13 +22,18 @@ A multiline input wraps its text and moves, selects and measures by the wrapped 
 
 | Action                             | macOS                                      | Windows and Linux                      |
 | ---------------------------------- | ------------------------------------------ | -------------------------------------- |
-| Move by character                  | Left, Right                                | Left, Right                            |
+| Move by character                  | Left, Right, Ctrl+B, Ctrl+F                | Left, Right                            |
 | Move by word, delete by word       | Option+Left/Right, Option+Backspace/Delete | Ctrl+Left/Right, Ctrl+Backspace/Delete |
 | Start or end of the row            | Cmd+Left/Right                             | Home, End                              |
+| Start or end of the current line   | Ctrl+A, Ctrl+E                             |                                        |
 | Delete to the start of the row     | Cmd+Backspace                              |                                        |
+| Delete to the end of the line      | Ctrl+K                                     |                                        |
+| Delete backward or forward         | Backspace, Delete, Ctrl+H, Ctrl+D          | Backspace, Delete                      |
+| Open line without moving caret     | Ctrl+O                                     |                                        |
+| Transpose adjacent characters      | Ctrl+T                                     |                                        |
 | Start or end of the text           | Cmd+Up/Down, Home, End                     | Ctrl+Home, Ctrl+End                    |
 | Start or end of the paragraph      | Option+Up/Down                             |                                        |
-| Row up or down, keeping the column | Up, Down                                   | Up, Down                               |
+| Row up or down, keeping the column | Up, Down, Ctrl+P, Ctrl+N                   | Up, Down                               |
 | Undo, redo                         | Cmd+Z, Cmd+Shift+Z                         | Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y           |
 
 Shift with any movement extends the selection from the end that stays put, and the selection keeps its direction. Characters are whole grapheme clusters, so an emoji sequence or a letter with a combining mark moves and deletes as one.
