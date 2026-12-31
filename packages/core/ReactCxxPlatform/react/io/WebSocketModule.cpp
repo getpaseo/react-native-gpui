@@ -8,11 +8,14 @@
 #include "WebSocketModule.h"
 
 #include <react/io/BlobModule.h>
+#include <react/bridging/ArrayBuffer.h>
+#include <react/utils/Base64Decode.h>
 #include <glog/logging.h>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
-#include <react/utils/Base64.h>
 #include <unordered_map>
+#include <vector>
 
 namespace facebook::react {
 
@@ -113,42 +116,67 @@ void WebSocketModule::connect(
       return;
     }
     const bool asBlob = isBinary && isBlobWebSocketHandler(socketID);
-    static std::atomic<uint64_t> blobSequence{0};
-    const auto blobId = asBlob
-        ? "gpui-websocket-" + std::to_string(socketID) + "-" +
-            std::to_string(blobSequence.fetch_add(1))
-        : std::string{};
     if (asBlob) {
+      static std::atomic<uint64_t> blobSequence{0};
+      const auto blobId = "gpui-websocket-" + std::to_string(socketID) + "-" +
+          std::to_string(blobSequence.fetch_add(1));
       storeBlob(blobId, message);
-    }
-    strongThis->emitDeviceEvent(
-        "websocketMessage",
-        [socketID, message = std::string(message), isBinary, asBlob, blobId](
-            jsi::Runtime& rt, std::vector<jsi::Value>& args) {
-          auto arg = jsi::Object(rt);
-          arg.setProperty(rt, "id", jsi::Value(socketID));
-          arg.setProperty(
-              rt,
-              "type",
-              facebook::jsi::String::createFromAscii(
-                  rt, asBlob ? "blob" : (isBinary ? "binary" : "string")));
-          if (asBlob) {
+      strongThis->emitDeviceEvent(
+          "websocketMessage",
+          [socketID, blobId, blobSize = message.size()](
+              jsi::Runtime& rt, std::vector<jsi::Value>& args) {
+            auto arg = jsi::Object(rt);
+            arg.setProperty(rt, "id", jsi::Value(socketID));
+            arg.setProperty(
+                rt,
+                "type",
+                facebook::jsi::String::createFromAscii(rt, "blob"));
             jsi::Object data(rt);
             data.setProperty(
                 rt, "blobId", jsi::String::createFromUtf8(rt, blobId));
             data.setProperty(rt, "offset", 0);
-            data.setProperty(rt, "size", static_cast<double>(message.size()));
+            data.setProperty(rt, "size", static_cast<double>(blobSize));
             data.setProperty(rt, "type", "application/octet-stream");
             arg.setProperty(rt, "data", std::move(data));
-          } else {
+            args.emplace_back(rt, arg);
+          });
+    } else if (isBinary) {
+      std::vector<uint8_t> bytes;
+      if (!message.empty()) {
+        bytes.assign(
+            reinterpret_cast<const uint8_t*>(message.data()),
+            reinterpret_cast<const uint8_t*>(message.data()) + message.size());
+      }
+      auto buffer = AsyncArrayBuffer::wrap(std::move(bytes)).getMutableBuffer();
+      strongThis->emitDeviceEvent(
+          "websocketMessage",
+          [socketID, buffer = std::move(buffer)](
+              jsi::Runtime& rt, std::vector<jsi::Value>& args) {
+            auto arg = jsi::Object(rt);
+            arg.setProperty(rt, "id", jsi::Value(socketID));
             arg.setProperty(
                 rt,
-                "data",
-                facebook::jsi::String::createFromUtf8(
-                    rt, isBinary ? base64Encode(message) : message));
-          }
-          args.emplace_back(rt, arg);
-        });
+                "type",
+                facebook::jsi::String::createFromAscii(rt, "arraybuffer"));
+            arg.setProperty(rt, "data", rt.createArrayBuffer(buffer));
+            args.emplace_back(rt, arg);
+          });
+    } else {
+      strongThis->emitDeviceEvent(
+          "websocketMessage",
+          [socketID, message = std::string(message)](
+              jsi::Runtime& rt, std::vector<jsi::Value>& args) {
+            auto arg = jsi::Object(rt);
+            arg.setProperty(rt, "id", jsi::Value(socketID));
+            arg.setProperty(
+                rt,
+                "type",
+                facebook::jsi::String::createFromAscii(rt, "string"));
+            arg.setProperty(
+                rt, "data", facebook::jsi::String::createFromUtf8(rt, message));
+            args.emplace_back(rt, arg);
+          });
+    }
   });
   connections_[socketID]->setOnClosedFrameCallback(
       [weakThis = weak_from_this(), socketID](uint16_t code, const std::string& reason) {
@@ -235,7 +263,7 @@ void WebSocketModule::send(
 }
 
 void WebSocketModule::sendBinary(
-    jsi::Runtime& rt,
+    jsi::Runtime& /*rt*/,
     const std::string& base64String,
     int32_t forSocketID) {
   auto it = connections_.find(static_cast<int>(forSocketID));
@@ -244,24 +272,7 @@ void WebSocketModule::sendBinary(
                << "), the socket is not open.";
     return;
   }
-  std::string decoded;
-  decoded.reserve(base64String.size() * 3 / 4);
-  uint32_t value = 0;
-  int bits = -8;
-  for (char ch : base64String) {
-    if (ch == '=') break;
-    const std::string_view alphabet =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const auto index = alphabet.find(ch);
-    if (index == std::string_view::npos) continue;
-    value = (value << 6) | static_cast<uint32_t>(index);
-    bits += 6;
-    if (bits >= 0) {
-      decoded.push_back(static_cast<char>((value >> bits) & 0xff));
-      bits -= 8;
-    }
-  }
-  it->second->sendBinary(decoded);
+  it->second->sendBinary(base64DecodeLenient(base64String));
 }
 
 void WebSocketModule::ping(jsi::Runtime& /*rt*/, int32_t socketID) {

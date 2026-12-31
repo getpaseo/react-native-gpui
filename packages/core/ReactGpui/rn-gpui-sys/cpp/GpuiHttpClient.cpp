@@ -1,5 +1,6 @@
 #include "GpuiHttpClient.h"
 #include <react/io/BlobModule.h>
+#include <react/utils/Base64Decode.h>
 #include "GpuiNetworkConfig.h"
 #include "GpuiNetworkRequest.h"
 
@@ -319,33 +320,6 @@ struct CurlHandle {
   }
 };
 
-std::optional<std::string> decodeBase64(std::string_view input) {
-  static constexpr std::string_view alphabet =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string result;
-  uint32_t value = 0;
-  int bits = -8;
-  for (char ch : input) {
-    if (ch == '=') {
-      break;
-    }
-    if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t') {
-      continue;
-    }
-    const auto index = alphabet.find(ch);
-    if (index == std::string_view::npos) {
-      return std::nullopt;
-    }
-    value = (value << 6) | static_cast<uint32_t>(index);
-    bits += 6;
-    if (bits >= 0) {
-      result.push_back(static_cast<char>((value >> bits) & 0xff));
-      bits -= 8;
-    }
-  }
-  return result;
-}
-
 bool addFormData(curl_mime* mime, const http::FormData& fields) {
   for (const auto& field : fields) {
     auto* part = curl_mime_addpart(mime);
@@ -587,7 +561,7 @@ bool prepareEasyHandle(
     errorOut = "Blob request body is no longer available";
     return false;
   } else if (req.requestBody.base64) {
-    req.requestBodyBuffer = decodeBase64(*req.requestBody.base64);
+    req.requestBodyBuffer = base64DecodeStrict(*req.requestBody.base64);
     if (!req.requestBodyBuffer) {
       req.curl.reset();
       errorOut = "Invalid base64 request body";

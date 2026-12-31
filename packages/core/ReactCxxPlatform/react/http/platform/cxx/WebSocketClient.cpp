@@ -8,6 +8,7 @@
 #include "WebSocketClient.h"
 
 #include <boost/asio/connect.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -43,6 +44,7 @@ namespace facebook::react {
 
 namespace {
 std::atomic<uint64_t> webSocketMessagesInFlight{0};
+constexpr std::size_t kMaxWebSocketMessageBytes = 128 * 1024 * 1024;
 
 using PlainWebSocket =
     boost::beast::websocket::stream<boost::asio::ip::tcp::socket>;
@@ -263,6 +265,7 @@ struct WebSocketClient::Impl final : public std::enable_shared_from_this<Impl> {
   uint16_t closeCode_{1000};
   std::string closeReason_;
   std::atomic<bool> started_{false};
+  std::atomic<int> tcpNoDelay_{-1};
 };
 
 WebSocketClient::WebSocketClient() noexcept : WebSocketClient(Timeouts{}) {}
@@ -318,6 +321,14 @@ void WebSocketClient::setHandshake(
 std::string WebSocketClient::protocol() const {
   std::lock_guard<std::recursive_mutex> lock(impl_->callbacksMutex_);
   return impl_->protocol_;
+}
+
+std::optional<bool> WebSocketClient::tcpNoDelay() const noexcept {
+  const int value = impl_->tcpNoDelay_.load(std::memory_order_acquire);
+  if (value < 0) {
+    return std::nullopt;
+  }
+  return value != 0;
 }
 
 void WebSocketClient::connect(
@@ -478,6 +489,10 @@ void WebSocketClient::Impl::open() {
     ws_.emplace(std::in_place_type<PlainWebSocket>, ioContext_);
   }
 
+  withSocket([](auto& socket) {
+    socket.read_message_max(kMaxWebSocketMessageBytes);
+  });
+
   const auto port = uri_->port() == 0 ? (secure ? 443 : 80) : uri_->port();
   resolver_.async_resolve(
       hostname,
@@ -504,11 +519,20 @@ void WebSocketClient::Impl::open() {
                   self->failed("Failed to connect: " + connectError.message());
                   return;
                 }
-                self->withSocket([](auto& connectedSocket) {
+                self->withSocket([self](auto& connectedSocket) {
                   boost::system::error_code ignored;
-                  boost::beast::get_lowest_layer(connectedSocket)
-                      .set_option(
-                          boost::asio::socket_base::keep_alive(true), ignored);
+                  auto& tcpSocket =
+                      boost::beast::get_lowest_layer(connectedSocket);
+                  tcpSocket.set_option(
+                      boost::asio::socket_base::keep_alive(true), ignored);
+                  tcpSocket.set_option(
+                      boost::asio::ip::tcp::no_delay(true), ignored);
+                  boost::asio::ip::tcp::no_delay noDelay(false);
+                  boost::system::error_code readEc;
+                  tcpSocket.get_option(noDelay, readEc);
+                  self->tcpNoDelay_.store(
+                      readEc ? -1 : (noDelay.value() ? 1 : 0),
+                      std::memory_order_release);
                 });
                 if (!std::holds_alternative<TlsWebSocket>(*self->ws_)) {
                   self->handshake();

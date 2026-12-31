@@ -1966,6 +1966,10 @@ class V8Runtime final : public jsi::Runtime {
     Scope scope(*this);
     void* data = buffer->data();
     size_t size = buffer->size();
+    if (size == 0) {
+      return make<jsi::Object>(pointer(v8::ArrayBuffer::New(isolate_, 0)))
+          .getArrayBuffer(*this);
+    }
     auto* keep = new std::shared_ptr<jsi::MutableBuffer>(std::move(buffer));
     std::unique_ptr<v8::BackingStore> store = v8::ArrayBuffer::NewBackingStore(
         data,

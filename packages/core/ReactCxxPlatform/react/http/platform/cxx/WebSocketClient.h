@@ -10,6 +10,7 @@
 #include <react/http/IWebSocketClient.h>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,6 +52,10 @@ class WebSocketClient : public IWebSocketClient {
   void sendBinary(const std::string &bytes) override;
 
   void ping() override;
+
+  // Reports the connected socket's kernel TCP_NODELAY option, or std::nullopt
+  // before connect or if reading the option failed.
+  std::optional<bool> tcpNoDelay() const noexcept;
 
  private:
   struct Impl;
