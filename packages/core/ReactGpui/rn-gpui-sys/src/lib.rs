@@ -744,6 +744,8 @@ pub mod ffi {
         fn rn_gpui_cpu_profiler_supported() -> bool;
         fn rn_gpui_cpu_profiler_start(title: &str, sampling_interval_us: i32) -> bool;
         fn rn_gpui_cpu_profiler_stop(request_id: u64, title: &str);
+        fn rn_gpui_notify_system_sleep();
+        fn rn_gpui_notify_system_wake();
     }
 }
 

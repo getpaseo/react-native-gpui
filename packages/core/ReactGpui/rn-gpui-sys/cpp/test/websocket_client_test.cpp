@@ -1,4 +1,5 @@
 #include <react/http/platform/cxx/WebSocketClient.h>
+#include <react/http/platform/cxx/WebSocketClientTestAccess.h>
 
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/read.hpp>
@@ -969,6 +970,668 @@ void checkLargeTextAndBinaryFramesRoundTrip() {
   }
 }
 
+struct ScopedPeerServer {
+  enum class Mode { HoldOpen, HungHandshake, Echo };
+
+  explicit ScopedPeerServer(Mode mode) {
+    thread_ = std::thread([this, mode] {
+      try {
+        tcp::socket sock(server_.io);
+        server_.acceptor.accept(sock);
+        if (mode == Mode::HungHandshake) {
+          {
+            std::lock_guard<std::mutex> lock(mutex_);
+            accepted_ = true;
+          }
+          cv_.notify_all();
+          std::unique_lock<std::mutex> lock(mutex_);
+          cv_.wait_for(
+              lock, std::chrono::seconds(10), [&] { return release_; });
+          return;
+        }
+        websocket::stream<tcp::socket> ws(std::move(sock));
+        ws.accept();
+        if (mode == Mode::HoldOpen) {
+          std::unique_lock<std::mutex> lock(mutex_);
+          cv_.wait_for(
+              lock, std::chrono::seconds(10), [&] { return release_; });
+          return;
+        }
+        beast::flat_buffer buf;
+        boost::system::error_code ec;
+        while (ws.read(buf, ec)) {
+          ws.text(ws.got_text());
+          ws.write(buf.data(), ec);
+          buf.consume(buf.size());
+          if (ec) {
+            break;
+          }
+        }
+      } catch (...) {
+      }
+    });
+  }
+
+  ~ScopedPeerServer() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      release_ = true;
+    }
+    cv_.notify_all();
+    boost::system::error_code ec;
+    server_.acceptor.close(ec);
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  std::string url(const std::string& path) const {
+    return server_.url(path);
+  }
+
+  bool waitAccepted(std::chrono::seconds timeout = std::chrono::seconds(5)) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, timeout, [&] { return accepted_; });
+  }
+
+ private:
+  LoopbackServer server_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool accepted_{false};
+  bool release_{false};
+  std::thread thread_;
+};
+
+bool waitForLocalEndpointBound(
+    const facebook::react::WebSocketClient& client,
+    std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+  const auto deadline = Clock::now() + timeout;
+  while (Clock::now() < deadline) {
+    if (client.tcpNoDelay().has_value()) {
+      return true;
+    }
+    std::this_thread::yield();
+  }
+  return client.tcpNoDelay().has_value();
+}
+
+void checkIpNormalizationAndLoopbackClassification() {
+  const auto v4Loopback = facebook::react::parseIpAddress("127.0.0.1");
+  const auto v4LoopbackOther = facebook::react::parseIpAddress("127.42.0.9");
+  const auto v6Loopback = facebook::react::parseIpAddress("::1");
+  const auto v4MappedLoopback =
+      facebook::react::parseIpAddress("::ffff:127.0.0.1");
+  const auto v4MappedLoopbackOther =
+      facebook::react::parseIpAddress("::ffff:127.99.0.1");
+  const auto v4Lan = facebook::react::parseIpAddress("10.0.0.2");
+  const auto v4MappedLan = facebook::react::parseIpAddress("::ffff:10.0.0.2");
+  const auto v6Global = facebook::react::parseIpAddress("2001:db8::1");
+  const auto v4Unspecified = facebook::react::parseIpAddress("0.0.0.0");
+  const auto v6Unspecified = facebook::react::parseIpAddress("::");
+
+  check(v4Loopback.has_value(), "ip: parsed 127.0.0.1");
+  check(v4LoopbackOther.has_value(), "ip: parsed 127.42.0.9");
+  check(v6Loopback.has_value(), "ip: parsed ::1");
+  check(v4MappedLoopback.has_value(), "ip: parsed ::ffff:127.0.0.1");
+  check(v4MappedLoopbackOther.has_value(), "ip: parsed ::ffff:127.99.0.1");
+  check(v4Lan.has_value(), "ip: parsed 10.0.0.2");
+  check(v4MappedLan.has_value(), "ip: parsed ::ffff:10.0.0.2");
+  check(v6Global.has_value(), "ip: parsed 2001:db8::1");
+  check(v4Unspecified.has_value(), "ip: parsed 0.0.0.0");
+  check(v6Unspecified.has_value(), "ip: parsed ::");
+
+  if (v4Loopback && v4MappedLoopback && v4Lan && v4MappedLan) {
+    check(
+        facebook::react::normalizeIpAddress(*v4MappedLoopback) ==
+            facebook::react::normalizeIpAddress(*v4Loopback),
+        "ip: ::ffff:127.0.0.1 normalizes to 127.0.0.1");
+    check(
+        facebook::react::normalizeIpAddress(*v4MappedLan) ==
+            facebook::react::normalizeIpAddress(*v4Lan),
+        "ip: ::ffff:10.0.0.2 normalizes to 10.0.0.2");
+  }
+  if (v4Loopback && v4LoopbackOther && v6Loopback && v4MappedLoopback &&
+      v4MappedLoopbackOther && v4Lan && v4MappedLan && v6Global &&
+      v4Unspecified && v6Unspecified) {
+    check(
+        facebook::react::isLoopbackAddress(*v4Loopback),
+        "ip: 127.0.0.1 is loopback");
+    check(
+        facebook::react::isLoopbackAddress(*v4LoopbackOther),
+        "ip: 127.42.0.9 is loopback");
+    check(
+        facebook::react::isLoopbackAddress(*v6Loopback), "ip: ::1 is loopback");
+    check(
+        facebook::react::isLoopbackAddress(*v4MappedLoopback),
+        "ip: ::ffff:127.0.0.1 is loopback");
+    check(
+        facebook::react::isLoopbackAddress(*v4MappedLoopbackOther),
+        "ip: ::ffff:127.99.0.1 is loopback");
+    check(
+        !facebook::react::isLoopbackAddress(*v4Lan),
+        "ip: 10.0.0.2 is not loopback");
+    check(
+        !facebook::react::isLoopbackAddress(*v4MappedLan),
+        "ip: ::ffff:10.0.0.2 is not loopback");
+    check(
+        !facebook::react::isLoopbackAddress(*v6Global),
+        "ip: 2001:db8::1 is not loopback");
+    check(
+        !facebook::react::isLoopbackAddress(*v4Unspecified),
+        "ip: 0.0.0.0 is not loopback");
+    check(
+        !facebook::react::isLoopbackAddress(*v6Unspecified),
+        "ip: :: is not loopback");
+  }
+
+  // Verify macOS/BSD KAME link-local embedded scope normalization
+  // (fe80:0004::1 with scopeId=0 -> fe80::1 with scopeId=4).
+  facebook::react::IpAddress kameLinkLocal;
+  kameLinkLocal.isV6 = true;
+  kameLinkLocal.bytes = {
+      0xfe, 0x80, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01};
+  kameLinkLocal.scopeId = 0;
+
+  facebook::react::IpAddress standardLinkLocalScope4;
+  standardLinkLocalScope4.isV6 = true;
+  standardLinkLocalScope4.bytes = {
+      0xfe, 0x80, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01};
+  standardLinkLocalScope4.scopeId = 4;
+
+  facebook::react::IpAddress standardLinkLocalScope5 = standardLinkLocalScope4;
+  standardLinkLocalScope5.scopeId = 5;
+
+  const auto normalizedKame =
+      facebook::react::normalizeIpAddress(kameLinkLocal);
+  check(
+      normalizedKame == standardLinkLocalScope4,
+      "ip: KAME link-local fe80:0004::1 normalizes to fe80::1%4");
+  check(
+      normalizedKame != standardLinkLocalScope5,
+      "ip: KAME link-local preserves distinct interface scope ID");
+
+  check(
+      facebook::react::isLoopbackHostname("localhost"),
+      "host: localhost is loopback");
+  check(
+      facebook::react::isLoopbackHostname("LOCALHOST"),
+      "host: LOCALHOST is loopback");
+  check(
+      facebook::react::isLoopbackHostname("localhost."),
+      "host: localhost. is loopback");
+  check(
+      facebook::react::isLoopbackHostname("app.localhost"),
+      "host: app.localhost is loopback");
+  check(
+      facebook::react::isLoopbackHostname("127.0.0.1"),
+      "host: 127.0.0.1 is loopback");
+  check(
+      facebook::react::isLoopbackHostname("127.5.6.7"),
+      "host: 127.5.6.7 is loopback");
+  check(facebook::react::isLoopbackHostname("::1"), "host: ::1 is loopback");
+  check(
+      facebook::react::isLoopbackHostname("[::1]"), "host: [::1] is loopback");
+  check(
+      facebook::react::isLoopbackHostname("::ffff:127.0.0.1"),
+      "host: ::ffff:127.0.0.1 is loopback");
+  check(
+      facebook::react::isLoopbackHostname("[::ffff:127.0.0.1]"),
+      "host: [::ffff:127.0.0.1] is loopback");
+  check(
+      !facebook::react::isLoopbackHostname("relay.paseo.sh"),
+      "host: relay.paseo.sh is not loopback");
+  check(
+      !facebook::react::isLoopbackHostname("localhost.example.com"),
+      "host: localhost.example.com is not loopback");
+  check(
+      !facebook::react::isLoopbackHostname("notlocalhost"),
+      "host: notlocalhost is not loopback");
+  check(
+      !facebook::react::isLoopbackHostname("10.0.0.1"),
+      "host: 10.0.0.1 is not loopback");
+  check(
+      !facebook::react::isLoopbackHostname(""),
+      "host: empty string is not loopback");
+}
+
+void checkPreConnectAndUnsetEndpointTransitions() {
+  // 1. Pre-connect (no local_endpoint yet, !isOpen_) non-loopback hostname ->
+  // fails with "Network changed" / "System suspended".
+  {
+    bool fired = false;
+    bool ok = true;
+    std::string msg;
+    bool closedFired = false;
+    facebook::react::WebSocketClient client;
+    client.setOnClosedFrameCallback(
+        [&](uint16_t, const std::string&) { closedFired = true; });
+    facebook::react::WebSocketClientTestAccess::
+        simulatePhaseAndHandleNetworkChange(
+            client,
+            "wss://relay.paseo.sh/ws",
+            /*isOpen=*/false,
+            /*localEndpoint=*/std::nullopt,
+            [&](bool connected, const std::string& reason) {
+              fired = true;
+              ok = connected;
+              msg = reason;
+            },
+            {});
+    check(
+        fired && !ok && msg == "Network changed" && !closedFired,
+        "pre-connect: non-loopback fails on network change (msg='" + msg +
+            "')");
+  }
+  {
+    bool fired = false;
+    bool ok = true;
+    std::string msg;
+    bool closedFired = false;
+    facebook::react::WebSocketClient client;
+    client.setOnClosedFrameCallback(
+        [&](uint16_t, const std::string&) { closedFired = true; });
+    facebook::react::WebSocketClientTestAccess::
+        simulatePhaseAndHandleSystemSleep(
+            client,
+            "wss://relay.paseo.sh/ws",
+            /*isOpen=*/false,
+            /*localEndpoint=*/std::nullopt,
+            [&](bool connected, const std::string& reason) {
+              fired = true;
+              ok = connected;
+              msg = reason;
+            });
+    check(
+        fired && !ok && msg == "System suspended" && !closedFired,
+        "pre-connect: non-loopback fails on system sleep (msg='" + msg + "')");
+  }
+
+  // 2. Pre-connect loopback hostnames are spared on both network change and
+  // sleep.
+  for (const std::string& url : {
+           std::string("ws://localhost:6768/ws"),
+           std::string("ws://app.localhost:6768/ws"),
+           std::string("ws://[::1]:6768/ws"),
+       }) {
+    bool netFired = false;
+    bool sleepFired = false;
+    facebook::react::WebSocketClient client;
+    facebook::react::WebSocketClientTestAccess::
+        simulatePhaseAndHandleNetworkChange(
+            client,
+            url,
+            /*isOpen=*/false,
+            /*localEndpoint=*/std::nullopt,
+            [&](bool, const std::string&) { netFired = true; },
+            {});
+    facebook::react::WebSocketClientTestAccess::
+        simulatePhaseAndHandleSystemSleep(
+            client,
+            url,
+            /*isOpen=*/false,
+            /*localEndpoint=*/std::nullopt,
+            [&](bool, const std::string&) { sleepFired = true; });
+    check(
+        !netFired && !sleepFired,
+        "pre-connect: loopback URL spared on network change & sleep (" + url +
+            ")");
+  }
+
+  // 3. Already-open socket with unset local_endpoint still delivers
+  // closed(1006, ...) rather than failed(...).
+  {
+    bool connectFired = false;
+    bool closedFired = false;
+    uint16_t closedCode = 0;
+    std::string closedReason;
+    facebook::react::WebSocketClient client;
+    client.setOnClosedFrameCallback(
+        [&](uint16_t code, const std::string& reason) {
+          closedFired = true;
+          closedCode = code;
+          closedReason = reason;
+        });
+    facebook::react::WebSocketClientTestAccess::
+        simulatePhaseAndHandleNetworkChange(
+            client,
+            "wss://relay.paseo.sh/ws",
+            /*isOpen=*/true,
+            /*localEndpoint=*/std::nullopt,
+            [&](bool, const std::string&) { connectFired = true; },
+            {});
+    check(
+        !connectFired && closedFired && closedCode == 1006 &&
+            closedReason == "Network changed",
+        "open-unset-endpoint: delivers closed(1006, 'Network changed')");
+  }
+}
+
+void checkNetworkChangeAbortsOpenSocketWhenLocalIpGone() {
+  ScopedPeerServer server(ScopedPeerServer::Mode::HoldOpen);
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool opened = false;
+  bool gotClosed = false;
+  uint16_t closedCode = 0;
+  std::string closedReason;
+
+  auto client = std::make_unique<facebook::react::WebSocketClient>();
+  client->setOnClosedFrameCallback(
+      [&](uint16_t code, const std::string& reason) {
+        std::lock_guard<std::mutex> lock(mutex);
+        gotClosed = true;
+        closedCode = code;
+        closedReason = reason;
+        cv.notify_all();
+      });
+  client->connect(
+      server.url("/net-gone-open"), [&](bool ok, const std::string&) {
+        std::lock_guard<std::mutex> lock(mutex);
+        opened = ok;
+        cv.notify_all();
+      });
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    check(
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return opened; }),
+        "net-gone-open: connected");
+  }
+
+  std::set<facebook::react::IpAddress> otherAddresses;
+  if (auto other = facebook::react::parseIpAddress("10.0.0.2")) {
+    otherAddresses.insert(*other);
+  }
+  {
+    facebook::react::ScopedWebSocketLoopbackOverride nonLoopback(
+        [](const facebook::react::IpAddress&) { return false; });
+    facebook::react::WebSocketClient::notifyNetworkChanged(otherAddresses);
+
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool closed =
+        cv.wait_for(lock, std::chrono::seconds(2), [&] { return gotClosed; });
+    check(
+        closed,
+        "net-gone-open: open socket closed via websocketClosed (not silent abort)");
+    check(
+        closedCode == 1006,
+        "net-gone-open: close code is 1006, actual=" +
+            std::to_string(closedCode));
+    check(
+        closedReason == "Network changed",
+        "net-gone-open: close reason is 'Network changed', actual='" +
+            closedReason + "'");
+  }
+
+  client.reset();
+}
+
+void checkNetworkChangeFailsConnectingSocketWhenLocalIpGone() {
+  ScopedPeerServer server(ScopedPeerServer::Mode::HungHandshake);
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool connectCallbackFired = false;
+  bool connectSucceeded = true;
+  std::string connectMessage;
+  bool closedCallbackFired = false;
+
+  auto client = std::make_unique<facebook::react::WebSocketClient>();
+  client->setOnClosedFrameCallback([&](uint16_t, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    closedCallbackFired = true;
+  });
+  client->connect(
+      server.url("/net-gone-connecting"), [&](bool ok, const std::string& msg) {
+        std::lock_guard<std::mutex> lock(mutex);
+        connectCallbackFired = true;
+        connectSucceeded = ok;
+        connectMessage = msg;
+        cv.notify_all();
+      });
+
+  check(server.waitAccepted(), "net-gone-connecting: server accepted TCP");
+  check(
+      waitForLocalEndpointBound(*client),
+      "net-gone-connecting: client bound local endpoint before handshake");
+
+  std::set<facebook::react::IpAddress> otherAddresses;
+  if (auto other = facebook::react::parseIpAddress("10.0.0.2")) {
+    otherAddresses.insert(*other);
+  }
+  {
+    facebook::react::ScopedWebSocketLoopbackOverride nonLoopback(
+        [](const facebook::react::IpAddress&) { return false; },
+        [](std::string_view) { return false; });
+    facebook::react::WebSocketClient::notifyNetworkChanged(otherAddresses);
+
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool done = cv.wait_for(
+        lock, std::chrono::seconds(2), [&] { return connectCallbackFired; });
+    check(
+        done && !connectSucceeded,
+        "net-gone-connecting: connecting socket failed via websocketFailed");
+    check(
+        connectMessage == "Network changed",
+        "net-gone-connecting: failure reason is 'Network changed', actual='" +
+            connectMessage + "'");
+    check(
+        !closedCallbackFired,
+        "net-gone-connecting: did not emit websocketClosed for unopened socket");
+  }
+
+  client.reset();
+}
+
+void checkNetworkChangePreservesOpenSocketWhenLocalIpSurvives() {
+  ScopedPeerServer server(ScopedPeerServer::Mode::Echo);
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool opened = false;
+  bool gotClosed = false;
+  std::string lastMessage;
+
+  auto client = std::make_unique<facebook::react::WebSocketClient>();
+  client->setOnMessageFrameCallback([&](const std::string& msg, bool) {
+    std::lock_guard<std::mutex> lock(mutex);
+    lastMessage = msg;
+    cv.notify_all();
+  });
+  client->setOnClosedFrameCallback([&](uint16_t, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    gotClosed = true;
+    cv.notify_all();
+  });
+  client->connect(server.url("/net-survive"), [&](bool ok, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    opened = ok;
+    cv.notify_all();
+  });
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    check(
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return opened; }),
+        "net-survive: connected");
+  }
+
+  // Pass IPv4-mapped IPv6 form to prove normalization matches IPv4
+  // local_endpoint.
+  std::set<facebook::react::IpAddress> survivingAddresses;
+  if (auto mapped = facebook::react::parseIpAddress("::ffff:127.0.0.1")) {
+    survivingAddresses.insert(*mapped);
+  }
+  {
+    facebook::react::ScopedWebSocketLoopbackOverride nonLoopback(
+        [](const facebook::react::IpAddress&) { return false; });
+    facebook::react::WebSocketClient::notifyNetworkChanged(survivingAddresses);
+
+    client->send("still-alive");
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool echoed = cv.wait_for(lock, std::chrono::seconds(2), [&] {
+      return lastMessage == "still-alive" || gotClosed;
+    });
+    check(
+        echoed && !gotClosed && lastMessage == "still-alive",
+        "net-survive: socket stayed open and echoed message (closed=" +
+            std::to_string(gotClosed) + ", msg='" + lastMessage + "')");
+  }
+
+  client->close(1000, "done");
+  client.reset();
+}
+
+void checkLoopbackSocketSparedOnNetworkChangeAndSystemSleep() {
+  ScopedPeerServer server(ScopedPeerServer::Mode::Echo);
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool opened = false;
+  bool gotClosed = false;
+  std::string lastMessage;
+
+  auto client = std::make_unique<facebook::react::WebSocketClient>();
+  client->setOnMessageFrameCallback([&](const std::string& msg, bool) {
+    std::lock_guard<std::mutex> lock(mutex);
+    lastMessage = msg;
+    cv.notify_all();
+  });
+  client->setOnClosedFrameCallback([&](uint16_t, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    gotClosed = true;
+    cv.notify_all();
+  });
+  client->connect(
+      server.url("/loopback-spared"), [&](bool ok, const std::string&) {
+        std::lock_guard<std::mutex> lock(mutex);
+        opened = ok;
+        cv.notify_all();
+      });
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    check(
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return opened; }),
+        "loopback-spared: connected");
+  }
+
+  // Empty live address set with default loopback classifier must spare
+  // 127.0.0.1.
+  facebook::react::WebSocketClient::notifyNetworkChanged({});
+  client->send("after-net-change");
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool echoed = cv.wait_for(lock, std::chrono::seconds(2), [&] {
+      return lastMessage == "after-net-change" || gotClosed;
+    });
+    check(
+        echoed && !gotClosed && lastMessage == "after-net-change",
+        "loopback-spared: survived network change with empty address set");
+  }
+
+  // Default loopback classifier must also spare 127.0.0.1 on system sleep.
+  facebook::react::WebSocketClient::notifySystemSleep();
+  client->send("after-sleep");
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool echoed = cv.wait_for(lock, std::chrono::seconds(2), [&] {
+      return lastMessage == "after-sleep" || gotClosed;
+    });
+    check(
+        echoed && !gotClosed && lastMessage == "after-sleep",
+        "loopback-spared: survived system sleep");
+  }
+
+  client->close(1000, "done");
+  client.reset();
+}
+
+void checkSystemSleepAbortsNonLoopbackOpenAndConnectingSockets() {
+  ScopedPeerServer openServer(ScopedPeerServer::Mode::HoldOpen);
+  ScopedPeerServer connectingServer(ScopedPeerServer::Mode::HungHandshake);
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool openReady = false;
+  bool openClosed = false;
+  uint16_t openClosedCode = 0;
+  std::string openClosedReason;
+  bool connectingDone = false;
+  bool connectingOk = true;
+  std::string connectingMsg;
+
+  auto openClient = std::make_unique<facebook::react::WebSocketClient>();
+  openClient->setOnClosedFrameCallback(
+      [&](uint16_t code, const std::string& reason) {
+        std::lock_guard<std::mutex> lock(mutex);
+        openClosed = true;
+        openClosedCode = code;
+        openClosedReason = reason;
+        cv.notify_all();
+      });
+  openClient->connect(
+      openServer.url("/sleep-open"), [&](bool ok, const std::string&) {
+        std::lock_guard<std::mutex> lock(mutex);
+        openReady = ok;
+        cv.notify_all();
+      });
+
+  auto connectingClient = std::make_unique<facebook::react::WebSocketClient>();
+  connectingClient->connect(
+      connectingServer.url("/sleep-connecting"),
+      [&](bool ok, const std::string& msg) {
+        std::lock_guard<std::mutex> lock(mutex);
+        connectingDone = true;
+        connectingOk = ok;
+        connectingMsg = msg;
+        cv.notify_all();
+      });
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    check(
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return openReady; }),
+        "sleep: open socket connected");
+  }
+  check(
+      connectingServer.waitAccepted(), "sleep: connecting socket TCP accepted");
+  check(
+      waitForLocalEndpointBound(*connectingClient),
+      "sleep: connecting client bound local endpoint before handshake");
+
+  {
+    facebook::react::ScopedWebSocketLoopbackOverride nonLoopback(
+        [](const facebook::react::IpAddress&) { return false; },
+        [](std::string_view) { return false; });
+    facebook::react::WebSocketClient::notifySystemSleep();
+
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool done = cv.wait_for(lock, std::chrono::seconds(2), [&] {
+      return openClosed && connectingDone;
+    });
+    check(done, "sleep: both open and connecting sockets aborted promptly");
+    check(
+        openClosedCode == 1006,
+        "sleep: open socket closed with 1006, actual=" +
+            std::to_string(openClosedCode));
+    check(
+        openClosedReason == "System suspended",
+        "sleep: open socket reason is 'System suspended', actual='" +
+            openClosedReason + "'");
+    check(!connectingOk, "sleep: connecting socket reported connect failure");
+    check(
+        connectingMsg == "System suspended",
+        "sleep: connecting socket reason is 'System suspended', actual='" +
+            connectingMsg + "'");
+  }
+
+  openClient.reset();
+  connectingClient.reset();
+}
+
 } // namespace
 
 int main() {
@@ -999,6 +1662,27 @@ int main() {
   }
   if (!hungDetected) {
     checkLargeTextAndBinaryFramesRoundTrip();
+  }
+  if (!hungDetected) {
+    checkIpNormalizationAndLoopbackClassification();
+  }
+  if (!hungDetected) {
+    checkPreConnectAndUnsetEndpointTransitions();
+  }
+  if (!hungDetected) {
+    checkNetworkChangeAbortsOpenSocketWhenLocalIpGone();
+  }
+  if (!hungDetected) {
+    checkNetworkChangeFailsConnectingSocketWhenLocalIpGone();
+  }
+  if (!hungDetected) {
+    checkNetworkChangePreservesOpenSocketWhenLocalIpSurvives();
+  }
+  if (!hungDetected) {
+    checkLoopbackSocketSparedOnNetworkChangeAndSystemSleep();
+  }
+  if (!hungDetected) {
+    checkSystemSleepAbortsNonLoopbackOpenAndConnectingSockets();
   }
 
   if (failures != 0) {

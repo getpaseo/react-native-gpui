@@ -689,6 +689,32 @@ if(TARGET react_cxx_platform_react_http AND TARGET glog AND TARGET OpenSSL::SSL)
     OpenSSL::SSL
     glog)
   add_test(NAME websocket_client COMMAND websocket_client_test)
+
+  add_executable(network_change_notifier_test
+    test/network_change_notifier_test.cpp
+    GpuiNetworkChangeNotifier.cpp)
+  target_include_directories(network_change_notifier_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${REACT_CXX_PLATFORM_DIR}"
+    "${REACT_COMMON_DIR}")
+  target_link_libraries(network_change_notifier_test PRIVATE
+    react_cxx_platform_react_http
+    folly_runtime
+    OpenSSL::SSL
+    glog)
+  if(APPLE)
+    find_library(RN_GPUI_COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+    find_library(RN_GPUI_SYSTEMCONFIGURATION_FRAMEWORK SystemConfiguration REQUIRED)
+    target_link_libraries(network_change_notifier_test PRIVATE
+      ${RN_GPUI_COREFOUNDATION_FRAMEWORK}
+      ${RN_GPUI_SYSTEMCONFIGURATION_FRAMEWORK})
+  elseif(WIN32)
+    target_link_libraries(network_change_notifier_test PRIVATE
+      iphlpapi
+      ws2_32)
+  endif()
+  set_target_properties(network_change_notifier_test PROPERTIES UNITY_BUILD OFF)
+  add_test(NAME network_change_notifier COMMAND network_change_notifier_test)
 endif()
 
 if(TARGET folly_runtime AND TARGET jsi AND TARGET glog
@@ -766,6 +792,7 @@ add_library(rn_gpui_core STATIC
   GpuiHost.cpp
   GpuiHttpClient.cpp
   GpuiHttpBridge.cpp
+  GpuiNetworkChangeNotifier.cpp
   GpuiNetworkConfig.cpp
   GpuiStartupSignpost.cpp
   GpuiJsEngine.cpp
@@ -792,13 +819,24 @@ add_library(rn_gpui_core STATIC
   builtins/scrollview/GpuiScrollViewProps.cpp
   builtins/textinput/GpuiTextInputProps.cpp
   GpuiModules.cpp)
+# Keep GpuiNetworkChangeNotifier.cpp out of MSVC unity batches: it includes
+# <winsock2.h>/<iphlpapi.h> and keeping it standalone avoids shifting existing
+# rn_gpui_core sources across unity batch boundaries.
+set_source_files_properties(GpuiNetworkChangeNotifier.cpp PROPERTIES
+  SKIP_UNITY_BUILD_INCLUSION ON)
 if(APPLE)
   set_source_files_properties(GpuiAccessibilityMac.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc")
   target_sources(rn_gpui_core PRIVATE GpuiAccessibilityMac.mm)
-  target_link_libraries(rn_gpui_core PUBLIC "-framework AppKit")
+  target_link_libraries(rn_gpui_core PUBLIC
+    "-framework AppKit"
+    "-framework CoreFoundation"
+    "-framework SystemConfiguration")
 elseif(WIN32 OR (UNIX AND NOT ANDROID))
   target_sources(rn_gpui_core PRIVATE GpuiAccessibilityDesktop.cpp)
+  if(WIN32)
+    target_link_libraries(rn_gpui_core PUBLIC iphlpapi ws2_32)
+  endif()
 endif()
 target_include_directories(rn_gpui_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(rn_gpui_core PUBLIC "${REACT_CXX_PLATFORM_DIR}")

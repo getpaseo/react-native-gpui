@@ -6,6 +6,7 @@
  */
 
 #include "WebSocketClient.h"
+#include "WebSocketClientTestAccess.h"
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -23,11 +24,14 @@
 #include <react/debug/react_native_assert.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -173,6 +177,23 @@ std::string truncateCloseReason(const std::string& reason) {
   return reason.substr(0, length);
 }
 
+IpAddress fromBoostAddress(const boost::asio::ip::address& addr) noexcept {
+  IpAddress result;
+  if (addr.is_v4()) {
+    const auto bytes = addr.to_v4().to_bytes();
+    result.isV6 = false;
+    std::memcpy(result.bytes.data(), bytes.data(), 4);
+    result.scopeId = 0;
+  } else {
+    const auto v6 = addr.to_v6();
+    const auto bytes = v6.to_bytes();
+    result.isV6 = true;
+    std::memcpy(result.bytes.data(), bytes.data(), 16);
+    result.scopeId = static_cast<uint32_t>(v6.scope_id());
+  }
+  return normalizeIpAddress(result);
+}
+
 } // namespace
 
 extern "C" uint64_t rn_gpui_websocket_messages_in_flight() noexcept {
@@ -205,6 +226,10 @@ struct WebSocketClient::Impl final : public std::enable_shared_from_this<Impl> {
     return detached_.load(std::memory_order_acquire);
   }
 
+  static void registerLive(const std::shared_ptr<Impl>& impl);
+  static void unregisterLive(const Impl* key);
+  static std::vector<std::shared_ptr<Impl>> snapshotLive();
+
   void send(std::shared_ptr<OutgoingMessage> message);
   void open();
   void handshake();
@@ -215,8 +240,11 @@ struct WebSocketClient::Impl final : public std::enable_shared_from_this<Impl> {
   void startClose(uint16_t code, const std::string& reason);
   void sendClose();
   void abort();
+  void abortWithReason(const std::string& reason);
   void closed(uint16_t code, const std::string& reason);
   void shutDown();
+  void handleNetworkChange(const std::set<IpAddress>& normalizedLiveAddresses);
+  void handleSystemSleep();
 
   // Runs `callback` unless the client is being destroyed. `~WebSocketClient()`
   // locks the same mutex and clears callbacks, so no callback runs after it
@@ -264,9 +292,88 @@ struct WebSocketClient::Impl final : public std::enable_shared_from_this<Impl> {
   bool isClosed_{false};
   uint16_t closeCode_{1000};
   std::string closeReason_;
+  std::optional<IpAddress> localEndpointAddress_;
   std::atomic<bool> started_{false};
   std::atomic<int> tcpNoDelay_{-1};
 };
+
+namespace {
+
+struct LiveRegistryStorage {
+  std::mutex mutex;
+  std::unordered_map<const void*, std::weak_ptr<void>> entries;
+};
+
+LiveRegistryStorage& liveRegistryStorage() {
+  static auto* storage = new LiveRegistryStorage();
+  return *storage;
+}
+
+using LoopbackAddressFn = std::function<bool(const IpAddress&)>;
+using LoopbackHostnameFn = std::function<bool(std::string_view)>;
+
+struct LoopbackPolicyOverrides {
+  std::mutex mutex;
+  LoopbackAddressFn isLoopbackAddr;
+  LoopbackHostnameFn isLoopbackHost;
+};
+
+LoopbackPolicyOverrides& loopbackPolicyOverrides() {
+  static auto* overrides = new LoopbackPolicyOverrides();
+  return *overrides;
+}
+
+bool classifyLoopbackAddress(const IpAddress& address) {
+  LoopbackAddressFn overrideFn;
+  {
+    auto& overrides = loopbackPolicyOverrides();
+    std::lock_guard<std::mutex> lock(overrides.mutex);
+    overrideFn = overrides.isLoopbackAddr;
+  }
+  return overrideFn ? overrideFn(address) : isLoopbackAddress(address);
+}
+
+bool classifyLoopbackHostname(std::string_view hostname) {
+  LoopbackHostnameFn overrideFn;
+  {
+    auto& overrides = loopbackPolicyOverrides();
+    std::lock_guard<std::mutex> lock(overrides.mutex);
+    overrideFn = overrides.isLoopbackHost;
+  }
+  return overrideFn ? overrideFn(hostname) : isLoopbackHostname(hostname);
+}
+
+} // namespace
+
+void WebSocketClient::Impl::registerLive(const std::shared_ptr<Impl>& impl) {
+  auto& storage = liveRegistryStorage();
+  std::lock_guard<std::mutex> lock(storage.mutex);
+  storage.entries.insert_or_assign(
+      impl.get(), std::static_pointer_cast<void>(impl));
+}
+
+void WebSocketClient::Impl::unregisterLive(const Impl* key) {
+  auto& storage = liveRegistryStorage();
+  std::lock_guard<std::mutex> lock(storage.mutex);
+  storage.entries.erase(key);
+}
+
+std::vector<std::shared_ptr<WebSocketClient::Impl>>
+WebSocketClient::Impl::snapshotLive() {
+  auto& storage = liveRegistryStorage();
+  std::vector<std::shared_ptr<Impl>> live;
+  std::lock_guard<std::mutex> lock(storage.mutex);
+  live.reserve(storage.entries.size());
+  for (auto it = storage.entries.begin(); it != storage.entries.end();) {
+    if (auto strong = it->second.lock()) {
+      live.push_back(std::static_pointer_cast<Impl>(std::move(strong)));
+      ++it;
+    } else {
+      it = storage.entries.erase(it);
+    }
+  }
+  return live;
+}
 
 WebSocketClient::WebSocketClient() noexcept : WebSocketClient(Timeouts{}) {}
 
@@ -375,6 +482,7 @@ void WebSocketClient::connect(
     }
   }
 
+  Impl::registerLive(impl_);
   impl_->post([](Impl& impl) { impl.open(); });
   static std::atomic<int32_t> threadCount{0};
   std::thread([impl = impl_, id = threadCount++]() {
@@ -533,6 +641,12 @@ void WebSocketClient::Impl::open() {
                   self->tcpNoDelay_.store(
                       readEc ? -1 : (noDelay.value() ? 1 : 0),
                       std::memory_order_release);
+                  boost::system::error_code localEpEc;
+                  const auto localEp = tcpSocket.local_endpoint(localEpEc);
+                  if (!localEpEc && !localEp.address().is_unspecified()) {
+                    self->localEndpointAddress_ =
+                        fromBoostAddress(localEp.address());
+                  }
                 });
                 if (!std::holds_alternative<TlsWebSocket>(*self->ws_)) {
                   self->handshake();
@@ -755,6 +869,14 @@ void WebSocketClient::Impl::abort() {
   shutDown();
 }
 
+void WebSocketClient::Impl::abortWithReason(const std::string& reason) {
+  if (!isOpen_) {
+    failed(reason);
+  } else {
+    closed(1006, reason);
+  }
+}
+
 void WebSocketClient::Impl::closed(uint16_t code, const std::string& reason) {
   if (isClosed_) {
     return;
@@ -769,6 +891,7 @@ void WebSocketClient::Impl::closed(uint16_t code, const std::string& reason) {
 void WebSocketClient::Impl::shutDown() {
   isClosed_ = true;
   acceptingSends_.store(false, std::memory_order_release);
+  Impl::unregisterLive(this);
   deadline_.cancel();
   resolver_.cancel();
   if (ws_) {
@@ -780,8 +903,220 @@ void WebSocketClient::Impl::shutDown() {
   messagesOut_.clear();
 }
 
+void WebSocketClient::Impl::handleNetworkChange(
+    const std::set<IpAddress>& normalizedLiveAddresses) {
+  if (isClosing_ || isClosed_ || isDetached()) {
+    return;
+  }
+  if (!localEndpointAddress_.has_value()) {
+    const std::string hostname = uri_ ? uri_->hostname() : std::string{};
+    if (!classifyLoopbackHostname(hostname)) {
+      abortWithReason("Network changed");
+    }
+    return;
+  }
+  if (classifyLoopbackAddress(*localEndpointAddress_)) {
+    return;
+  }
+  if (normalizedLiveAddresses.contains(*localEndpointAddress_)) {
+    return;
+  }
+  abortWithReason("Network changed");
+}
+
+void WebSocketClient::Impl::handleSystemSleep() {
+  if (isClosing_ || isClosed_ || isDetached()) {
+    return;
+  }
+  const bool loopback = localEndpointAddress_.has_value()
+      ? classifyLoopbackAddress(*localEndpointAddress_)
+      : classifyLoopbackHostname(uri_ ? uri_->hostname() : std::string{});
+  if (loopback) {
+    return;
+  }
+  abortWithReason("System suspended");
+}
+
+void WebSocketClientTestAccess::setLoopbackOverrides(
+    LoopbackAddressFn isLoopbackAddr,
+    LoopbackHostnameFn isLoopbackHost) {
+  auto& overrides = loopbackPolicyOverrides();
+  std::lock_guard<std::mutex> lock(overrides.mutex);
+  overrides.isLoopbackAddr = std::move(isLoopbackAddr);
+  overrides.isLoopbackHost = std::move(isLoopbackHost);
+}
+
+void WebSocketClientTestAccess::clearLoopbackOverrides() {
+  setLoopbackOverrides(nullptr, nullptr);
+}
+
+void WebSocketClientTestAccess::simulatePhaseAndHandleNetworkChange(
+    WebSocketClient& client,
+    const std::string& url,
+    bool isOpen,
+    std::optional<IpAddress> localEndpoint,
+    WebSocketClient::OnConnectCallback onConnect,
+    const std::set<IpAddress>& liveAddresses) {
+  {
+    std::lock_guard<std::recursive_mutex> lock(client.impl_->callbacksMutex_);
+    client.impl_->onConnectCallback_ = std::move(onConnect);
+  }
+  client.impl_->uri_ = folly::Uri{url};
+  client.impl_->isOpen_ = isOpen;
+  client.impl_->localEndpointAddress_ = localEndpoint.has_value()
+      ? std::optional<IpAddress>(normalizeIpAddress(*localEndpoint))
+      : std::nullopt;
+  std::set<IpAddress> normalized;
+  for (const auto& addr : liveAddresses) {
+    normalized.insert(normalizeIpAddress(addr));
+  }
+  client.impl_->handleNetworkChange(normalized);
+}
+
+void WebSocketClientTestAccess::simulatePhaseAndHandleSystemSleep(
+    WebSocketClient& client,
+    const std::string& url,
+    bool isOpen,
+    std::optional<IpAddress> localEndpoint,
+    WebSocketClient::OnConnectCallback onConnect) {
+  {
+    std::lock_guard<std::recursive_mutex> lock(client.impl_->callbacksMutex_);
+    client.impl_->onConnectCallback_ = std::move(onConnect);
+  }
+  client.impl_->uri_ = folly::Uri{url};
+  client.impl_->isOpen_ = isOpen;
+  client.impl_->localEndpointAddress_ = localEndpoint.has_value()
+      ? std::optional<IpAddress>(normalizeIpAddress(*localEndpoint))
+      : std::nullopt;
+  client.impl_->handleSystemSleep();
+}
+
 WebSocketClientFactory getWebSocketClientFactory() {
   return []() { return std::make_unique<WebSocketClient>(); };
+}
+
+IpAddress normalizeIpAddress(const IpAddress& address) noexcept {
+  IpAddress result;
+  if (!address.isV6) {
+    result.isV6 = false;
+    std::memcpy(result.bytes.data(), address.bytes.data(), 4);
+    result.scopeId = 0;
+    return result;
+  }
+
+  // Collapse IPv4-mapped IPv6 (::ffff:a.b.c.d) to canonical IPv4 (a.b.c.d).
+  bool isV4Mapped = true;
+  for (size_t i = 0; i < 10; ++i) {
+    if (address.bytes[i] != 0) {
+      isV4Mapped = false;
+      break;
+    }
+  }
+  if (isV4Mapped && address.bytes[10] == 0xff && address.bytes[11] == 0xff) {
+    result.isV6 = false;
+    std::memcpy(result.bytes.data(), address.bytes.data() + 12, 4);
+    result.scopeId = 0;
+    return result;
+  }
+
+  result = address;
+  // KAME (macOS/BSD) encodes the interface scope index in bytes 2..3 of
+  // link-local IPv6 addresses (fe80::/10) with sin6_scope_id == 0. Standard
+  // RFC 4291 link-local addresses keep bytes 2..7 zero, so decoding embedded
+  // scope here is safe across platforms and testable everywhere.
+  if (result.bytes[0] == 0xfe && (result.bytes[1] & 0xc0) == 0x80) {
+    const uint32_t embeddedScope =
+        (static_cast<uint32_t>(result.bytes[2]) << 8) |
+        static_cast<uint32_t>(result.bytes[3]);
+    if (embeddedScope != 0) {
+      result.bytes[2] = 0;
+      result.bytes[3] = 0;
+      if (result.scopeId == 0) {
+        result.scopeId = embeddedScope;
+      }
+    }
+  }
+  return result;
+}
+
+std::optional<IpAddress> parseIpAddress(std::string_view text) noexcept {
+  if (text.empty()) {
+    return std::nullopt;
+  }
+  if (text.size() >= 2 && text.front() == '[' && text.back() == ']') {
+    text = text.substr(1, text.size() - 2);
+  }
+  if (text.empty()) {
+    return std::nullopt;
+  }
+  boost::system::error_code ec;
+  const auto addr = boost::asio::ip::make_address(std::string(text), ec);
+  if (ec) {
+    return std::nullopt;
+  }
+  return fromBoostAddress(addr);
+}
+
+bool isLoopbackAddress(const IpAddress& address) noexcept {
+  const auto normalized = normalizeIpAddress(address);
+  if (!normalized.isV6) {
+    return normalized.bytes[0] == 127;
+  }
+  for (size_t i = 0; i < 15; ++i) {
+    if (normalized.bytes[i] != 0) {
+      return false;
+    }
+  }
+  return normalized.bytes[15] == 1;
+}
+
+bool isLoopbackHostname(std::string_view hostname) noexcept {
+  if (hostname.empty()) {
+    return false;
+  }
+  if (hostname.size() >= 2 && hostname.front() == '[' &&
+      hostname.back() == ']') {
+    hostname = hostname.substr(1, hostname.size() - 2);
+  }
+  if (!hostname.empty() && hostname.back() == '.') {
+    hostname.remove_suffix(1);
+  }
+  if (hostname.empty()) {
+    return false;
+  }
+  std::string lower;
+  lower.reserve(hostname.size());
+  for (const unsigned char ch : hostname) {
+    lower.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  if (lower == "localhost" || lower.ends_with(".localhost")) {
+    return true;
+  }
+  if (const auto parsed = parseIpAddress(lower)) {
+    return isLoopbackAddress(*parsed);
+  }
+  return false;
+}
+
+void WebSocketClient::notifyNetworkChanged(
+    const std::set<IpAddress>& liveAddresses) {
+  auto normalized = std::make_shared<std::set<IpAddress>>();
+  for (const auto& addr : liveAddresses) {
+    normalized->insert(normalizeIpAddress(addr));
+  }
+  auto live = Impl::snapshotLive();
+  for (const auto& impl : live) {
+    impl->post([normalized](Impl& self) {
+      self.handleNetworkChange(*normalized);
+    });
+  }
+}
+
+void WebSocketClient::notifySystemSleep() {
+  auto live = Impl::snapshotLive();
+  for (const auto& impl : live) {
+    impl->post([](Impl& self) { self.handleSystemSleep(); });
+  }
 }
 
 } // namespace facebook::react

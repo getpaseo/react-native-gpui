@@ -1335,6 +1335,20 @@ impl Drop for StartupHostGuard {
     }
 }
 
+/// Wires GPUI's OS system sleep and wake callbacks to the shared native
+/// notifier so non-loopback WebSockets abort immediately on suspend and active
+/// hosts receive `networkDidChange` on wake.
+fn attach_system_power_observers(cx: &App) {
+    cx.on_system_sleep(|_cx| {
+        rn_gpui_sys::ffi::rn_gpui_notify_system_sleep();
+    })
+    .detach();
+    cx.on_system_wake(|_cx| {
+        rn_gpui_sys::ffi::rn_gpui_notify_system_wake();
+    })
+    .detach();
+}
+
 pub fn run() {
     run_with(DesktopAppConfig::from_env());
 }
@@ -1740,6 +1754,7 @@ pub fn run_with(mut config: DesktopAppConfig) {
         startup_trace("application run");
         let host = host_guard.host().clone();
         crate::desktop::memory_pressure::attach_app(cx);
+        attach_system_power_observers(cx);
         crate::image_loader::install(cx);
         crate::desktop::icon::install(cx);
         crate::text::install_fonts(cx);
@@ -3648,5 +3663,12 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+    }
+
+    #[gpui::test]
+    fn attach_system_power_observers_registers_cleanly(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            attach_system_power_observers(cx);
+        });
     }
 }
