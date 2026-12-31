@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/getpaseo/react-native-gpui-modules.git",
-  "commit": "0b67650675585bcfc1f1d968233608cd3f553827",
+  "commit": "4cc19b82bec107588c94e6237216aac3a23646c1",
   "packages": [
     "fs",
     "gesture-handler",
