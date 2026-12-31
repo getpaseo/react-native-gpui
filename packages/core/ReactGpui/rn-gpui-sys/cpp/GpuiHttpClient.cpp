@@ -319,21 +319,43 @@ struct CurlHandle {
   }
 };
 
+constexpr uint8_t kBase64Invalid = 0xff;
+
+constexpr std::array<uint8_t, 256> makeBase64DecodeTable() {
+  std::array<uint8_t, 256> table{};
+  for (auto& entry : table) {
+    entry = kBase64Invalid;
+  }
+  for (uint8_t i = 0; i < 26; ++i) {
+    table[static_cast<unsigned char>('A' + i)] = i;
+    table[static_cast<unsigned char>('a' + i)] = static_cast<uint8_t>(26 + i);
+  }
+  for (uint8_t i = 0; i < 10; ++i) {
+    table[static_cast<unsigned char>('0' + i)] = static_cast<uint8_t>(52 + i);
+  }
+  table[static_cast<unsigned char>('+')] = 62;
+  table[static_cast<unsigned char>('/')] = 63;
+  return table;
+}
+
+constexpr auto kBase64DecodeTable = makeBase64DecodeTable();
+
+} // namespace
+
 std::optional<std::string> decodeBase64(std::string_view input) {
-  static constexpr std::string_view alphabet =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   std::string result;
+  result.reserve(input.size() * 3 / 4);
   uint32_t value = 0;
   int bits = -8;
-  for (char ch : input) {
+  for (unsigned char ch : input) {
     if (ch == '=') {
       break;
     }
     if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t') {
       continue;
     }
-    const auto index = alphabet.find(ch);
-    if (index == std::string_view::npos) {
+    const uint8_t index = kBase64DecodeTable[ch];
+    if (index == kBase64Invalid) {
       return std::nullopt;
     }
     value = (value << 6) | static_cast<uint32_t>(index);
@@ -345,6 +367,8 @@ std::optional<std::string> decodeBase64(std::string_view input) {
   }
   return result;
 }
+
+namespace {
 
 bool addFormData(curl_mime* mime, const http::FormData& fields) {
   for (const auto& field : fields) {

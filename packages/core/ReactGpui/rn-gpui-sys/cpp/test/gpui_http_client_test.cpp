@@ -314,6 +314,40 @@ void checkBase64PostBodyArrivesIntact() {
           std::to_string(receivedBody.size()) + " bytes)");
 }
 
+void checkBase64DecodeLutParity() {
+  const auto expectDecoded =
+      [](std::string_view input,
+         const std::optional<std::string>& expected,
+         const std::string& label) {
+        const auto actual = rngpui::decodeBase64(input);
+        check(actual == expected, "http-base64-decode: " + label);
+      };
+
+  expectDecoded("", std::string(""), "empty");
+  expectDecoded("Zg==", std::string("f"), "1 byte with ==");
+  expectDecoded("Zm8=", std::string("fo"), "2 bytes with =");
+  expectDecoded("Zm9v", std::string("foo"), "3 bytes unpadded");
+  expectDecoded("Zm9vYg==", std::string("foob"), "4 bytes with ==");
+  expectDecoded("Zm9vYmE=", std::string("fooba"), "5 bytes with =");
+  expectDecoded("Zm9vYmFy", std::string("foobar"), "6 bytes unpadded");
+  expectDecoded(" Z\tm\r9\nv\nY\tg\t=\r=", std::string("foob"), "whitespace skipped");
+  expectDecoded("Z", std::string(""), "truncated 1 char");
+  expectDecoded("Zm", std::string("f"), "truncated 2 chars without padding");
+  expectDecoded("Zm9", std::string("fo"), "truncated 3 chars without padding");
+  expectDecoded("Zm9v!", std::nullopt, "invalid ASCII char rejected");
+  expectDecoded("Zm-v", std::nullopt, "URL-safe '-' rejected");
+  expectDecoded("Zm_v", std::nullopt, "URL-safe '_' rejected");
+  expectDecoded(std::string("\x80\xff", 2), std::nullopt, "non-ASCII rejected");
+
+  std::string allBytes;
+  allBytes.reserve(256);
+  for (int i = 0; i < 256; ++i) {
+    allBytes.push_back(static_cast<char>(i));
+  }
+  expectDecoded(
+      encodeBase64(allBytes), allBytes, "all 256 byte values round-trip");
+}
+
 // 3. Blob POST body must be read eagerly inside sendRequest() so erasing the
 //    blob immediately after sendRequest() returns still delivers the full body.
 void checkBlobPostBodyEagerReadArrivesIntact() {
@@ -1132,6 +1166,7 @@ void checkCallbackReentrancyDoesNotDeadlock() {
 } // namespace
 
 int main() {
+  checkBase64DecodeLutParity();
   checkTimeoutIsMilliseconds();
   checkBase64PostBodyArrivesIntact();
   checkBlobPostBodyEagerReadArrivesIntact();

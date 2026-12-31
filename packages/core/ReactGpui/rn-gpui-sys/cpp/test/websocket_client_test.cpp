@@ -20,6 +20,7 @@
 #include <vector>
 
 extern "C" uint64_t rn_gpui_websocket_messages_in_flight() noexcept;
+extern "C" int rn_gpui_websocket_last_tcp_nodelay() noexcept;
 
 namespace {
 
@@ -714,6 +715,225 @@ void checkHandshakeHeadersProtocolAndUtf8CloseReason() {
           std::to_string(receivedCloseReason.size()) + ")");
 }
 
+void checkTcpNoDelayEnabledOnConnect() {
+  LoopbackServer server;
+  std::mutex peerMutex;
+  std::condition_variable peerCv;
+  bool releasePeer = false;
+
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(server.io);
+      server.acceptor.accept(sock);
+      websocket::stream<tcp::socket> ws(std::move(sock));
+      ws.accept();
+      std::unique_lock<std::mutex> lock(peerMutex);
+      peerCv.wait_for(
+          lock, std::chrono::seconds(10), [&] { return releasePeer; });
+    } catch (...) {
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool opened = false;
+  bool connectDone = false;
+
+  auto client = std::make_unique<facebook::react::WebSocketClient>();
+  client->connect(server.url("/nodelay"), [&](bool ok, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    opened = ok;
+    connectDone = true;
+    cv.notify_all();
+  });
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    check(
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return connectDone; }),
+        "tcp-nodelay: connect completed");
+    check(opened, "tcp-nodelay: connected");
+  }
+
+  const int noDelay = rn_gpui_websocket_last_tcp_nodelay();
+  check(
+      noDelay == 1,
+      "tcp-nodelay: TCP_NODELAY enabled on connected client socket (actual=" +
+          std::to_string(noDelay) + ")");
+
+  {
+    std::lock_guard<std::mutex> lock(peerMutex);
+    releasePeer = true;
+  }
+  peerCv.notify_all();
+  client->close(1000, "done");
+  client.reset();
+  serverThread.join();
+}
+
+void checkLargeTextAndBinaryFramesRoundTrip() {
+  constexpr std::size_t kPayloadSize = 20 * 1024 * 1024;
+  std::string textPayload(kPayloadSize, 'x');
+  for (std::size_t i = 0; i < kPayloadSize; i += 4096) {
+    textPayload[i] = static_cast<char>('a' + ((i / 4096) % 26));
+  }
+  std::string binaryPayload(kPayloadSize, '\0');
+  for (std::size_t i = 0; i < kPayloadSize; ++i) {
+    binaryPayload[i] = static_cast<char>(i & 0xFF);
+  }
+
+  LoopbackServer server;
+  std::string serverReceivedText;
+  std::string serverReceivedBinary;
+  std::string serverError;
+
+  std::thread serverThread([&] {
+    try {
+      tcp::socket sock(server.io);
+      server.acceptor.accept(sock);
+      websocket::stream<tcp::socket> ws(std::move(sock));
+      ws.read_message_max(128 * 1024 * 1024);
+      ws.accept();
+
+      ws.text(true);
+      ws.write(boost::asio::buffer(textPayload));
+      {
+        beast::flat_buffer buf;
+        ws.read(buf);
+        serverReceivedText = beast::buffers_to_string(buf.data());
+      }
+
+      ws.binary(true);
+      ws.write(boost::asio::buffer(binaryPayload));
+      {
+        beast::flat_buffer buf;
+        ws.read(buf);
+        serverReceivedBinary = beast::buffers_to_string(buf.data());
+      }
+
+      ws.close(websocket::close_code::normal);
+    } catch (const std::exception& error) {
+      serverError = error.what();
+    }
+  });
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool opened = false;
+  bool connectDone = false;
+  bool gotText = false;
+  bool gotBinary = false;
+  bool gotClosed = false;
+  uint16_t closedCode = 0;
+  std::string closedReason;
+  bool textWasBinary = true;
+  bool binaryWasBinary = false;
+  std::string clientReceivedText;
+  std::string clientReceivedBinary;
+
+  auto client = std::make_unique<facebook::react::WebSocketClient>();
+  client->setOnMessageFrameCallback(
+      [&](const std::string& msg, bool isBinary) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!gotText) {
+          gotText = true;
+          textWasBinary = isBinary;
+          clientReceivedText = msg;
+          cv.notify_all();
+        } else if (!gotBinary) {
+          gotBinary = true;
+          binaryWasBinary = isBinary;
+          clientReceivedBinary = msg;
+          cv.notify_all();
+        }
+      });
+  client->setOnClosedFrameCallback(
+      [&](uint16_t code, const std::string& reason) {
+        std::lock_guard<std::mutex> lock(mutex);
+        gotClosed = true;
+        closedCode = code;
+        closedReason = reason;
+        cv.notify_all();
+      });
+
+  client->connect(server.url("/large"), [&](bool ok, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    opened = ok;
+    connectDone = true;
+    cv.notify_all();
+  });
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    check(
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return connectDone; }),
+        "large-ws: connect completed");
+    check(opened, "large-ws: connected");
+  }
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool done = cv.wait_for(
+        lock, std::chrono::seconds(30), [&] { return gotText || gotClosed; });
+    check(
+        done && gotText,
+        "large-ws: received 20 MiB text frame without close (closed=" +
+            std::to_string(gotClosed) + ", code=" + std::to_string(closedCode) +
+            ", reason=" + closedReason + ")");
+  }
+  if (gotText) {
+    check(!textWasBinary, "large-ws: 20 MiB text frame had isBinary=false");
+    check(
+        clientReceivedText == textPayload,
+        "large-ws: client received exact 20 MiB text payload (size=" +
+            std::to_string(clientReceivedText.size()) + ")");
+    client->send(clientReceivedText);
+
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool done = cv.wait_for(
+        lock, std::chrono::seconds(30), [&] { return gotBinary || gotClosed; });
+    check(
+        done && gotBinary,
+        "large-ws: received 20 MiB binary frame without close (closed=" +
+            std::to_string(gotClosed) + ", code=" + std::to_string(closedCode) +
+            ", reason=" + closedReason + ")");
+    if (gotBinary) {
+      check(
+          binaryWasBinary, "large-ws: 20 MiB binary frame had isBinary=true");
+      check(
+          clientReceivedBinary == binaryPayload,
+          "large-ws: client received exact 20 MiB binary payload (size=" +
+              std::to_string(clientReceivedBinary.size()) + ")");
+      client->sendBinary(clientReceivedBinary);
+    }
+  }
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool done =
+        cv.wait_for(lock, std::chrono::seconds(30), [&] { return gotClosed; });
+    check(done, "large-ws: closed cleanly after round-trip");
+  }
+  client.reset();
+  serverThread.join();
+
+  check(
+      serverError.empty(),
+      "large-ws: server completed without error (" + serverError + ")");
+  if (gotText) {
+    check(
+        serverReceivedText == textPayload,
+        "large-ws: server received exact 20 MiB text echo (size=" +
+            std::to_string(serverReceivedText.size()) + ")");
+  }
+  if (gotBinary) {
+    check(
+        serverReceivedBinary == binaryPayload,
+        "large-ws: server received exact 20 MiB binary echo (size=" +
+            std::to_string(serverReceivedBinary.size()) + ")");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -738,6 +958,12 @@ int main() {
   }
   if (!hungDetected) {
     checkHandshakeHeadersProtocolAndUtf8CloseReason();
+  }
+  if (!hungDetected) {
+    checkTcpNoDelayEnabledOnConnect();
+  }
+  if (!hungDetected) {
+    checkLargeTextAndBinaryFramesRoundTrip();
   }
 
   if (failures != 0) {
