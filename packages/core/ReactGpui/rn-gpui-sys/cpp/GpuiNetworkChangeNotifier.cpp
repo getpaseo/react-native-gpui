@@ -259,10 +259,8 @@ class LinuxOsNetworkWatcher final : public OsNetworkWatcher {
     sockaddr_nl addr{};
     addr.nl_family = AF_NETLINK;
     addr.nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_LINK;
-    if (::bind(
-            netlinkFd_,
-            reinterpret_cast<sockaddr*>(&addr),
-            sizeof(addr)) < 0) {
+    const auto* bindAddr = reinterpret_cast<const sockaddr*>(&addr);
+    if (::bind(netlinkFd_, bindAddr, sizeof(addr)) < 0) {
       LOG(WARNING) << "[gpui-net] netlink bind failed: "
                    << std::strerror(errno);
       closeFds();

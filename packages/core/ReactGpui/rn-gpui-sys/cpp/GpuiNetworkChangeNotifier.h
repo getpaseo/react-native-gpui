@@ -59,8 +59,7 @@ class NetworkChangeRegistration {
 // zero native debounce timer.
 class NetworkChangeNotifier {
  public:
-  using AddressProvider =
-      std::function<std::set<facebook::react::IpAddress>()>;
+  using AddressProvider = std::function<std::set<facebook::react::IpAddress>()>;
   using WatcherFactory = std::function<std::unique_ptr<OsNetworkWatcher>()>;
   using SocketChangeHandler =
       std::function<void(const std::set<facebook::react::IpAddress>&)>;

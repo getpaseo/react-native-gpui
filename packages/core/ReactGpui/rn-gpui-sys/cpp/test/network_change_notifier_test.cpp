@@ -166,8 +166,7 @@ void checkUnregisterWaitsForInFlightCallbackWithZeroUaf() {
     }
     gateCv.notify_all();
     std::unique_lock<std::mutex> lock(gateMutex);
-    gateCv.wait_for(
-        lock, std::chrono::seconds(5), [&] { return allowExit; });
+    gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return allowExit; });
     if (hostDestroyed.load(std::memory_order_acquire)) {
       sawDestroyedHost.store(true, std::memory_order_release);
     }
@@ -308,8 +307,7 @@ void checkRealOsWatcherStartsStopsAndQueriesAddresses() {
   const auto addresses = rngpui::queryOsUpRunningInterfaceAddresses();
   const auto v4Loopback = facebook::react::parseIpAddress("127.0.0.1");
   const auto v6Loopback = facebook::react::parseIpAddress("::1");
-  const bool hasLoopback =
-      (v4Loopback && addresses.contains(*v4Loopback)) ||
+  const bool hasLoopback = (v4Loopback && addresses.contains(*v4Loopback)) ||
       (v6Loopback && addresses.contains(*v6Loopback));
   check(
       !addresses.empty() && hasLoopback,

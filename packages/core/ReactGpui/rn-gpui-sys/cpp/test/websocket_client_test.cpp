@@ -1203,8 +1203,7 @@ void checkNetworkChangeFailsConnectingSocketWhenLocalIpGone() {
     closedCallbackFired = true;
   });
   client->connect(
-      server.url("/net-gone-connecting"),
-      [&](bool ok, const std::string& msg) {
+      server.url("/net-gone-connecting"), [&](bool ok, const std::string& msg) {
         std::lock_guard<std::mutex> lock(mutex);
         connectCallbackFired = true;
         connectSucceeded = ok;
@@ -1295,12 +1294,11 @@ void checkNetworkChangePreservesOpenSocketWhenLocalIpSurvives() {
     gotClosed = true;
     cv.notify_all();
   });
-  client->connect(
-      server.url("/net-survive"), [&](bool ok, const std::string&) {
-        std::lock_guard<std::mutex> lock(mutex);
-        opened = ok;
-        cv.notify_all();
-      });
+  client->connect(server.url("/net-survive"), [&](bool ok, const std::string&) {
+    std::lock_guard<std::mutex> lock(mutex);
+    opened = ok;
+    cv.notify_all();
+  });
 
   {
     std::unique_lock<std::mutex> lock(mutex);

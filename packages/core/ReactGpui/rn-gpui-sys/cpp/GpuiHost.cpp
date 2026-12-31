@@ -738,9 +738,8 @@ GpuiHost::GpuiHost(
 #endif
   );
   activeGpuiHost.store(this, std::memory_order_release);
-  networkChangeRegistration_ =
-      NetworkChangeNotifier::shared().registerHost(
-          [this]() { emit_network_did_change(); });
+  networkChangeRegistration_ = NetworkChangeNotifier::shared().registerHost(
+      [this]() { emit_network_did_change(); });
 }
 
 void GpuiHost::start_accessibility_observing() const {
