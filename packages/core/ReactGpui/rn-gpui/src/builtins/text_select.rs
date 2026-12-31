@@ -278,7 +278,10 @@ pub(crate) fn copy(tag: i32, cx: &mut gpui::App) -> bool {
     };
     let text = {
         let tree = store.read(cx).tree.borrow();
-        tree.nodes.get(&tag).and_then(selected_text)
+        tree.nodes
+            .get(&tag)
+            .map(Box::as_ref)
+            .and_then(selected_text)
     };
     match text {
         Some(text) => {

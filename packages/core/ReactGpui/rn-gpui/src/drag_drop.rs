@@ -101,7 +101,7 @@ fn node_flag(cx: &App, tag: i32, flag: impl Fn(&crate::node_view::RNNode) -> boo
             .borrow()
             .nodes
             .get(&tag)
-            .is_some_and(flag)
+            .is_some_and(|node| flag(node))
     })
 }
 

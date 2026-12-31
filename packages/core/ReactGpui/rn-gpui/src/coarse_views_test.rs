@@ -1204,7 +1204,7 @@ fn transition_flag_propagates_past_clipping_ancestor_on_recompute(cx: &mut TestA
     cx.update(|cx| {
         let tree = store.read(cx).tree.clone();
         let mut tree_mut = tree.borrow_mut();
-        tree_mut.nodes.get_mut(&11).unwrap().transition = Some((
+        tree_mut.nodes.get_mut(&11).unwrap().transition = Some(Box::new((
             crate::extensions::Transition {
                 from: crate::extensions::Pose {
                     offset_x: 1.0,
@@ -1217,7 +1217,7 @@ fn transition_flag_propagates_past_clipping_ancestor_on_recompute(cx: &mut TestA
                 duration: std::time::Duration::from_millis(300),
             },
             std::time::Instant::now(),
-        ));
+        )));
         tree_mut.recompute_subtree_bounds_for_tag(11);
     });
 
@@ -1374,7 +1374,7 @@ fn portal_boundary_preserves_frame_origin_and_transition_offset(cx: &mut TestApp
                 w: 200.0,
                 h: 150.0,
             };
-            node.transition = Some((
+            node.transition = Some(Box::new((
                 crate::extensions::Transition {
                     from: crate::extensions::Pose {
                         offset_x: 0.5,
@@ -1387,7 +1387,7 @@ fn portal_boundary_preserves_frame_origin_and_transition_offset(cx: &mut TestApp
                     duration: std::time::Duration::from_secs(10),
                 },
                 std::time::Instant::now(),
-            ));
+            )));
         }
         crate::node_tree::notify_tag(&tree, 10, cx);
     });

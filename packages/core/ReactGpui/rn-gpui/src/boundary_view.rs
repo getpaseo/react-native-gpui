@@ -560,7 +560,7 @@ fn prepare_node_render(
         let transition = if cx.reduce_motion() || crate::animation_policy::animations_disabled() {
             None
         } else {
-            node.transition
+            node.transition.as_deref().copied()
         };
         let transition_started_at = transition.map(|(_, started_at)| started_at);
         let transition_progress = transition.map(|(t, started_at)| t.progress_now(started_at));
@@ -847,7 +847,7 @@ fn finish_node_render(
                 .borrow()
                 .nodes
                 .get(&tag)
-                .map(RNNode::component_node_shallow)
+                .map(|node| node.component_node_shallow())
             {
                 if let Some(declared) = renderer.key_context(&cnode) {
                     match gpui::KeyContext::parse(&declared) {
@@ -888,7 +888,7 @@ fn finish_node_render(
             .borrow()
             .nodes
             .get(&tag)
-            .map(RNNode::component_node_shallow)
+            .map(|node| node.component_node_shallow())
         {
             let scope = crate::builtins::shortcut_scope::scope_name(&cnode);
             element = element.on_action(
@@ -1290,7 +1290,7 @@ fn finish_node_render(
             );
 
         let mut text_overlay = None;
-        if let Some(paragraph) = node.paragraph.clone() {
+        if let Some(paragraph) = node.paragraph.as_deref().cloned() {
             let mut scaled_paragraph = paragraph;
             scaled_paragraph.shadow_dx *= scale_x;
             scaled_paragraph.shadow_dy *= scale_y;
@@ -1316,7 +1316,7 @@ fn finish_node_render(
                     frame,
                 );
             } else {
-                let prepared = node.prepared_paragraph.as_ref().filter(|_| {
+                let prepared = node.prepared_paragraph.as_deref().filter(|_| {
                     scale_x == 1.0
                         && scale_y == 1.0
                         && node.animated_text_color.or(node.state_text_color).is_none()
@@ -1995,7 +1995,7 @@ fn active_transition_offset_x(node: &RNNode, frame_w: f32, cx: &App) -> f32 {
     if cx.reduce_motion() || crate::animation_policy::animations_disabled() {
         return 0.0;
     }
-    let Some((transition, started_at)) = node.transition else {
+    let Some((transition, started_at)) = node.transition.as_deref().copied() else {
         return 0.0;
     };
     let progress = transition.progress_now(started_at);

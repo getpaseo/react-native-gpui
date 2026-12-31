@@ -3057,7 +3057,7 @@ fn paragraph_text(node: &RNNode) -> String {
         return node.input().text.clone();
     }
     node.paragraph
-        .as_ref()
+        .as_deref()
         .map(crate::text::paragraph_plain_text)
         .unwrap_or_default()
 }
