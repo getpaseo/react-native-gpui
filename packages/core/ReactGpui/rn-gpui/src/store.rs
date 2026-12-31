@@ -204,7 +204,7 @@ impl ViewStore {
             .borrow()
             .nodes
             .get(&tag)
-            .map_or(0, RNNode::render_count_val)
+            .map_or(0, |node| node.render_count_val())
     }
 
     #[cfg(test)]
@@ -220,7 +220,7 @@ impl ViewStore {
             .borrow()
             .nodes
             .get(&tag)
-            .map_or_else(Point::default, RNNode::scroll_offset)
+            .map_or_else(Point::default, |node| node.scroll_offset())
     }
 
     #[cfg(test)]
@@ -364,16 +364,30 @@ impl ViewStore {
         entity
     }
 
+    fn shrink_maps_if_oversized(&mut self) {
+        self.tree.borrow_mut().shrink_maps_if_oversized();
+        crate::node_tree::shrink_hash_map_if_oversized(&mut self.snapshots);
+        crate::node_tree::shrink_hash_map_if_oversized(&mut self.retained_subtrees);
+        crate::node_tree::shrink_hash_set_if_oversized(&mut self.transitioning.borrow_mut());
+    }
+
     pub fn surface_stopped(&mut self, surface_id: i32, cx: &mut Context<Self>) {
         if surface_id == rn_gpui_sys::ALL_SURFACES {
-            let removed_nodes: Vec<RNNode> = {
+            let removed_nodes: Vec<Box<RNNode>> = {
                 let mut tree = self.tree.borrow_mut();
                 let removed = tree.nodes.drain().map(|(_, node)| node).collect();
+                tree.nodes.shrink_to(0);
                 tree.boundaries.clear();
+                tree.boundaries.shrink_to(0);
                 tree.root_tags.clear();
                 tree.portal_tags.clear();
+                tree.portal_tags.shrink_to(0);
                 tree.scrollbars.clear();
+                tree.scrollbars.shrink_to(0);
+                tree.pinned_scrolls.clear();
+                tree.pinned_scrolls.shrink_to(0);
                 tree.enclosing_boundary.clear();
+                tree.enclosing_boundary.shrink_to(0);
                 tree.focused_tag.set(None);
                 removed
             };
@@ -391,6 +405,7 @@ impl ViewStore {
                 crate::text::trim_caches();
             }
             self.snapshots.clear();
+            self.snapshots.shrink_to(0);
             self.accessibility_modal_tags.clear();
             crate::focus_restore::clear_all_focused(cx);
             self.hovered.borrow_mut().clear();
@@ -443,6 +458,7 @@ impl ViewStore {
                 tree.enclosing_boundary.remove(&tag);
                 tree.portal_tags.remove(&tag);
                 tree.scrollbars.remove(&tag);
+                tree.pinned_scrolls.remove(&tag);
                 if tree.focused_tag.get() == Some(tag) {
                     tree.focused_tag.set(None);
                 }
@@ -465,6 +481,7 @@ impl ViewStore {
             });
         }
         if dropped > 0 {
+            self.shrink_maps_if_oversized();
             crate::text::trim_caches();
         }
         let live: HashSet<i32> = self.tree.borrow().nodes.keys().copied().collect();
@@ -948,7 +965,7 @@ impl ViewStore {
                         (!observers.is_empty()).then(|| node.component_node_shallow());
                     {
                         let mut tree = self.tree.borrow_mut();
-                        tree.nodes.insert(op.tag, node);
+                        tree.nodes.insert(op.tag, Box::new(node));
                         if is_scrollbar {
                             tree.scrollbars.insert(op.tag);
                         }
@@ -1496,6 +1513,9 @@ impl ViewStore {
         dirty.flush(cx);
 
         self.deliver_own_host_reports(cx);
+        if deleted_count > 0 {
+            self.shrink_maps_if_oversized();
+        }
         if deleted_count >= BULK_UNMOUNT_DELETE_THRESHOLD
             || (deleted_count >= BULK_UNMOUNT_RATIO_MIN_DELETES
                 && deleted_count.saturating_mul(4) >= nodes_before)
@@ -1557,7 +1577,7 @@ impl ViewStore {
                 .borrow()
                 .nodes
                 .get(&anchor.scroll)
-                .is_some_and(RNNode::is_end_pin_active)
+                .is_some_and(|node| node.is_end_pin_active())
             {
                 continue;
             }
@@ -1681,7 +1701,7 @@ impl ViewStore {
         let mut stack: Vec<i32> = tree
             .nodes
             .get(&tag)
-            .map(RNNode::child_tags)
+            .map(|node| node.child_tags())
             .unwrap_or_default();
         let mut seen = HashSet::new();
         while let Some(child) = stack.pop() {
@@ -1955,7 +1975,7 @@ fn start_component_transition_here(
         let mut tree = store.tree.borrow_mut();
         if let Some(node) = tree.nodes.get_mut(&tag) {
             let forward = transition.to.opacity >= transition.from.opacity;
-            node.transition = Some((transition, Instant::now()));
+            node.transition = Some(Box::new((transition, Instant::now())));
             node.transition_forward = forward;
             tree.recompute_subtree_bounds_for_tag(tag);
             true
@@ -6274,7 +6294,7 @@ mod test_app_context_tests {
                     .borrow()
                     .nodes
                     .get(&1)
-                    .and_then(crate::node_view::RNNode::gradient_image_id)
+                    .and_then(|node| node.gradient_image_id())
             })
             .expect("gradient image cached after draw");
         let mut first_probe =
@@ -6312,7 +6332,7 @@ mod test_app_context_tests {
                     .borrow()
                     .nodes
                     .get(&1)
-                    .and_then(crate::node_view::RNNode::gradient_image_id)
+                    .and_then(|node| node.gradient_image_id())
             })
             .expect("new gradient image cached after resize");
         assert_ne!(
@@ -6444,6 +6464,155 @@ mod test_app_context_tests {
             at_count,
             crate::desktop::memory_pressure::BULK_UNMOUNT_DELETE_THRESHOLD
         );
+    }
+
+    #[gpui::test]
+    fn node_tree_bucket_entry_size_stays_compact(cx: &mut TestAppContext) {
+        fn entry_size_of<K, V>(_: &std::collections::HashMap<K, V>) -> usize {
+            std::mem::size_of::<(K, V)>()
+        }
+
+        let (store, _root) = store_with_root(cx);
+        let entry_size =
+            cx.read_entity(&store, |store, _| entry_size_of(&store.tree.borrow().nodes));
+        let rn_node_size = std::mem::size_of::<crate::node_view::RNNode>();
+        assert!(
+            entry_size <= 32,
+            "NodeTree::nodes entry size should be <= 32B (boxed RNNode), got {entry_size}B (RNNode={rn_node_size}B)"
+        );
+    }
+
+    #[gpui::test]
+    fn bulk_unmount_and_surface_stopped_shrink_oversized_maps(cx: &mut TestAppContext) {
+        let (store, _root) = store_with_root(cx);
+
+        let mut mount_ops = vec![create(1, "View"), insert(1, -1)];
+        for tag in 2..=2000 {
+            mount_ops.push(create(tag, "View"));
+            mount_ops.push(insert(tag, 1));
+        }
+        apply(cx, &store, mount_ops);
+
+        let (nodes_cap_peak, enclosing_cap_peak, snapshots_cap_peak) =
+            cx.read_entity(&store, |store, _| {
+                let tree = store.tree.borrow();
+                (
+                    tree.nodes.capacity(),
+                    tree.enclosing_boundary.capacity(),
+                    store.snapshots.capacity(),
+                )
+            });
+        assert!(nodes_cap_peak >= 2000);
+        assert!(enclosing_cap_peak >= 2000);
+        assert!(snapshots_cap_peak >= 2000);
+
+        // Unmount 1,900 nodes, leaving 100 live nodes (root + 99 children).
+        let mut delete_ops = Vec::new();
+        for tag in 101..=2000 {
+            delete_ops.push(remove(tag, 1));
+            delete_ops.push(delete(tag));
+        }
+        apply(cx, &store, delete_ops);
+
+        let (nodes_len, nodes_cap, enclosing_cap, snapshots_cap) =
+            cx.read_entity(&store, |store, _| {
+                let tree = store.tree.borrow();
+                (
+                    tree.nodes.len(),
+                    tree.nodes.capacity(),
+                    tree.enclosing_boundary.capacity(),
+                    store.snapshots.capacity(),
+                )
+            });
+        assert_eq!(nodes_len, 100);
+        assert!(
+            nodes_cap <= 512,
+            "expected tree.nodes.capacity() to shrink from {nodes_cap_peak} after bulk unmount, got {nodes_cap}"
+        );
+        assert!(
+            enclosing_cap <= 512,
+            "expected enclosing_boundary.capacity() to shrink from {enclosing_cap_peak} after bulk unmount, got {enclosing_cap}"
+        );
+        assert!(
+            snapshots_cap <= 512,
+            "expected snapshots.capacity() to shrink from {snapshots_cap_peak} after bulk unmount, got {snapshots_cap}"
+        );
+
+        // Mount another 2,000 nodes on surface 2 and stop surface 2.
+        let mut s2_mount = vec![create(10_000, "View"), insert(10_000, -1)];
+        for tag in 10_001..12_000 {
+            s2_mount.push(create(tag, "View"));
+            s2_mount.push(insert(tag, 10_000));
+        }
+        store.update(cx, |store, cx| {
+            store.apply_batch(
+                MountBatch {
+                    surface_id: 2,
+                    ops: s2_mount,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        store.update(cx, |store, cx| {
+            store.surface_stopped(2, cx);
+        });
+        let (nodes_cap_s2, enclosing_cap_s2, snapshots_cap_s2) =
+            cx.read_entity(&store, |store, _| {
+                let tree = store.tree.borrow();
+                (
+                    tree.nodes.capacity(),
+                    tree.enclosing_boundary.capacity(),
+                    store.snapshots.capacity(),
+                )
+            });
+        assert!(
+            nodes_cap_s2 <= 512,
+            "expected tree.nodes.capacity() to shrink after surface_stopped(2), got {nodes_cap_s2}"
+        );
+        assert!(
+            enclosing_cap_s2 <= 512,
+            "expected enclosing_boundary.capacity() to shrink after surface_stopped(2), got {enclosing_cap_s2}"
+        );
+        assert!(
+            snapshots_cap_s2 <= 512,
+            "expected snapshots.capacity() to shrink after surface_stopped(2), got {snapshots_cap_s2}"
+        );
+
+        // Full teardown releases table capacity completely.
+        store.update(cx, |store, cx| {
+            store.surface_stopped(rn_gpui_sys::ALL_SURFACES, cx);
+        });
+        let (nodes_cap_all, enclosing_cap_all, snapshots_cap_all) =
+            cx.read_entity(&store, |store, _| {
+                let tree = store.tree.borrow();
+                (
+                    tree.nodes.capacity(),
+                    tree.enclosing_boundary.capacity(),
+                    store.snapshots.capacity(),
+                )
+            });
+        assert_eq!(nodes_cap_all, 0);
+        assert_eq!(enclosing_cap_all, 0);
+        assert_eq!(snapshots_cap_all, 0);
+
+        // Hysteresis: maps below SHRINK_MIN_CAPACITY or >= 25% full keep their capacity.
+        let mut small_map: std::collections::HashMap<i32, i32> =
+            std::collections::HashMap::with_capacity(200);
+        small_map.insert(1, 1);
+        let small_cap = small_map.capacity();
+        crate::node_tree::shrink_hash_map_if_oversized(&mut small_map);
+        assert_eq!(small_map.capacity(), small_cap);
+
+        let mut warm_map: std::collections::HashMap<i32, i32> =
+            std::collections::HashMap::with_capacity(1000);
+        let warm_cap = warm_map.capacity();
+        for i in 0..(warm_cap / 4) as i32 {
+            warm_map.insert(i, i);
+        }
+        crate::node_tree::shrink_hash_map_if_oversized(&mut warm_map);
+        assert_eq!(warm_map.capacity(), warm_cap);
     }
 
     #[gpui::test]

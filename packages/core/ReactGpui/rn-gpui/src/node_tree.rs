@@ -108,7 +108,7 @@ impl FocusRegistry {
                 if tree
                     .nodes
                     .get(&tag)
-                    .is_some_and(crate::node_view::RNNode::has_state_transform)
+                    .is_some_and(|node| node.has_state_transform())
                 {
                     tree.recompute_subtree_bounds_for_tag(tag);
                 }
@@ -210,7 +210,7 @@ impl FocusRegistry {
                 if tree
                     .nodes
                     .get(&tag)
-                    .is_some_and(crate::node_view::RNNode::has_state_transform)
+                    .is_some_and(|node| node.has_state_transform())
                 {
                     tree.recompute_subtree_bounds_for_tag(tag);
                 }
@@ -260,7 +260,7 @@ impl FocusRegistry {
 /// and every `RNBoundaryView`. Mutating nodes here touches zero GPUI entity
 /// generations.
 pub(crate) struct NodeTree {
-    pub(crate) nodes: HashMap<i32, RNNode>,
+    pub(crate) nodes: HashMap<i32, Box<RNNode>>,
     /// Coarse GPUI boundary entities, keyed by the Fabric tag at the boundary root.
     pub(crate) boundaries: HashMap<i32, Entity<RNBoundaryView>>,
     /// Per-surface root tags (ordered).
@@ -288,6 +288,37 @@ pub(crate) struct NodeTree {
     pub(crate) frame_hook: FrameHook,
 }
 
+/// Minimum table capacity before shrinking is considered, avoiding churn on
+/// small steady-state trees.
+const SHRINK_MIN_CAPACITY: usize = 256;
+
+/// Releases excess backing table capacity once a map falls below a 25% load
+/// ratio, keeping 2x headroom above `len` (or 0 when empty) to avoid rehashing
+/// on small oscillations.
+pub(crate) fn shrink_hash_map_if_oversized<K, V, S>(map: &mut HashMap<K, V, S>)
+where
+    K: Eq + std::hash::Hash,
+    S: std::hash::BuildHasher,
+{
+    let cap = map.capacity();
+    let len = map.len();
+    if cap > SHRINK_MIN_CAPACITY && len.saturating_mul(4) < cap {
+        map.shrink_to(len.saturating_mul(2));
+    }
+}
+
+pub(crate) fn shrink_hash_set_if_oversized<T, S>(set: &mut HashSet<T, S>)
+where
+    T: Eq + std::hash::Hash,
+    S: std::hash::BuildHasher,
+{
+    let cap = set.capacity();
+    let len = set.len();
+    if cap > SHRINK_MIN_CAPACITY && len.saturating_mul(4) < cap {
+        set.shrink_to(len.saturating_mul(2));
+    }
+}
+
 impl NodeTree {
     pub(crate) fn new(host: Host, frame_hook: FrameHook) -> Self {
         Self {
@@ -304,6 +335,16 @@ impl NodeTree {
             host,
             frame_hook,
         }
+    }
+
+    /// Shrinks backing hash tables that grew far beyond their live entry count.
+    pub(crate) fn shrink_maps_if_oversized(&mut self) {
+        shrink_hash_map_if_oversized(&mut self.nodes);
+        shrink_hash_map_if_oversized(&mut self.enclosing_boundary);
+        shrink_hash_map_if_oversized(&mut self.boundaries);
+        shrink_hash_set_if_oversized(&mut self.portal_tags);
+        shrink_hash_set_if_oversized(&mut self.scrollbars);
+        shrink_hash_set_if_oversized(&mut self.pinned_scrolls);
     }
 
     /// Coarse GPUI `Entity<RNBoundaryView>` boundary predicate.
@@ -458,7 +499,7 @@ impl NodeTree {
             // A clipping ancestor's own bounds already cap its children's
             // visual extent, so stop at a clipping parent unless `subtree_flags`
             // (e.g. `HAS_TRANSITION`) changed and must continue propagating up.
-            if !flags_changed && self.nodes.get(&p).is_some_and(clips_children) {
+            if !flags_changed && self.nodes.get(&p).is_some_and(|node| clips_children(node)) {
                 break;
             }
             current = Some(p);
@@ -653,7 +694,9 @@ impl NodeTree {
         if renderer.reads_children() {
             self.component_node(tag)
         } else {
-            self.nodes.get(&tag).map(RNNode::component_node_shallow)
+            self.nodes
+                .get(&tag)
+                .map(|node| node.component_node_shallow())
         }
     }
 

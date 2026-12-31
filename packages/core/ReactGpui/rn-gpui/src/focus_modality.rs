@@ -103,7 +103,7 @@ fn focused_is_text_input(window: &Window, cx: &App) -> bool {
     tree.nodes
         .values()
         .find(|node| node.focus_handle.as_ref() == Some(&focused))
-        .is_some_and(is_text)
+        .is_some_and(|node| is_text(node))
 }
 
 fn state_for<'a>(cx: &'a mut App, window_id: WindowId) -> &'a mut WindowFocusState {

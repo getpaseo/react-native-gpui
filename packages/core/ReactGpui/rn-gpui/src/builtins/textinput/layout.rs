@@ -22,7 +22,7 @@ impl InputLayout {
     /// width of its content box; a single-line input does not wrap.
     pub(crate) fn of(node: &RNNode) -> Option<Self> {
         let input = node.input();
-        let mut paragraph = node.paragraph.clone()?;
+        let mut paragraph = node.paragraph.as_deref().cloned()?;
         paragraph.fragments.truncate(1);
         paragraph.max_lines = 0;
         paragraph.ellipsize = 0;

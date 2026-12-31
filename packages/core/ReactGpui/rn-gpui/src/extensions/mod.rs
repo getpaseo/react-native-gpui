@@ -1127,7 +1127,7 @@ pub(crate) fn run_builtin_command(
         .borrow()
         .nodes
         .get(&tag)
-        .map(crate::node_view::RNNode::component_node_shallow)
+        .map(|node| node.component_node_shallow())
     else {
         return;
     };

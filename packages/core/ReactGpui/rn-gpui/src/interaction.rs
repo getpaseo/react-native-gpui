@@ -171,7 +171,7 @@ fn update(kind: Kind, chain: &[i32], force: bool, cx: &mut App) {
             if tree
                 .nodes
                 .get(&tag)
-                .is_some_and(crate::node_view::RNNode::has_state_transform)
+                .is_some_and(|node| node.has_state_transform())
             {
                 tree.recompute_subtree_bounds_for_tag(tag);
             }

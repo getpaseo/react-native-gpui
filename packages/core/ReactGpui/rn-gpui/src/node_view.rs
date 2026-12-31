@@ -187,15 +187,15 @@ pub struct RNNode {
     pub(crate) state_text_color: Option<u32>,
     own_state_color: Option<u32>,
     pub(crate) state_styles: Option<Rc<style::StateStyles>>,
-    pub paragraph: Option<ParagraphFlat>,
+    pub paragraph: Option<Box<ParagraphFlat>>,
     /// A `TextInput`'s own state; other nodes have none.
     text_input: Option<Box<crate::builtins::textinput::input::TextInputState>>,
     /// The paragraph shaped off the main thread, valid while the paragraph is
     /// the one it was shaped from.
-    pub(crate) prepared_paragraph: Option<crate::text::PreparedParagraph>,
+    pub(crate) prepared_paragraph: Option<Box<crate::text::PreparedParagraph>>,
     pub(crate) text_selection: std::ops::Range<usize>,
     pub(crate) text_selection_anchor: Option<usize>,
-    pub(crate) transition: Option<(crate::extensions::Transition, Instant)>,
+    pub(crate) transition: Option<Box<(crate::extensions::Transition, Instant)>>,
     pub(crate) transition_forward: bool,
     pub(crate) transition_progress_sent: Option<(Instant, f32)>,
     pub(crate) transition_end_refreshed: Option<Instant>,
@@ -1538,13 +1538,14 @@ impl RNNode {
             state_text_color: None,
             own_state_color: None,
             state_styles: None,
-            paragraph: op.has_paragraph.then(|| paragraph_of(op)),
+            paragraph: op.has_paragraph.then(|| Box::new(paragraph_of(op))),
             prepared_paragraph: op
                 .has_paragraph
                 .then(|| {
                     crate::text::take_prepared(op.paragraph.prepared, op.paragraph.prepared_width)
                 })
-                .flatten(),
+                .flatten()
+                .map(Box::new),
             text_input: (op.component == "TextInput").then(|| {
                 Box::new(crate::builtins::textinput::input::TextInputState {
                     text: text_input.text.clone(),
@@ -1836,8 +1837,9 @@ impl RNNode {
         }
         if op.has_paragraph {
             self.prepared_paragraph =
-                crate::text::take_prepared(op.paragraph.prepared, op.paragraph.prepared_width);
-            self.paragraph = Some(paragraph_of(op));
+                crate::text::take_prepared(op.paragraph.prepared, op.paragraph.prepared_width)
+                    .map(Box::new);
+            self.paragraph = Some(Box::new(paragraph_of(op)));
             if let (Some(fragment), Some(input)) = (
                 op.paragraph.fragments.first(),
                 self.text_input.as_deref_mut(),
@@ -2198,7 +2200,7 @@ impl RNNode {
     }
 
     pub(crate) fn transition_state(&self) -> Option<crate::extensions::TransitionState> {
-        let (transition, started_at) = self.transition?;
+        let (transition, started_at) = *self.transition.as_deref()?;
         Some(crate::extensions::TransitionState {
             transition,
             started_at,
@@ -2211,7 +2213,8 @@ impl RNNode {
             return false;
         }
         self.transition
-            .is_some_and(|(transition, started_at)| transition.progress_now(started_at) < 1.0)
+            .as_deref()
+            .is_some_and(|(transition, started_at)| transition.progress_now(*started_at) < 1.0)
     }
 
     pub(crate) fn decoration(&self, cx: &App) -> crate::extensions::Decoration {
@@ -4057,7 +4060,7 @@ fn mounted_scroll_view<'a>(
     tag: i32,
     position: &Rc<Cell<Point<f32>>>,
 ) -> Option<&'a RNNode> {
-    tree.nodes.get(&tag).filter(|node| {
+    tree.nodes.get(&tag).map(Box::as_ref).filter(|node| {
         node.scroll_parts
             .as_ref()
             .is_some_and(|parts| Rc::ptr_eq(&parts.position, position))
