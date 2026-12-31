@@ -6,8 +6,14 @@
 #include "V8RuntimeInternal.h"
 
 #include <libplatform/libplatform.h>
+#include <v8-external-memory-accounter.h>
 #include <v8.h>
 
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#endif
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -15,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -126,6 +133,44 @@ int kHostObjectMarker;
 // growing committed heap toward its 4 GiB default on large-RAM machines while
 // preserving ample headroom for large active workspaces.
 constexpr size_t kDefaultMaxOldGenerationBytes = 384ULL * 1024 * 1024;
+
+// Default external-memory estimate for a JSI NativeState attachment when no
+// explicit `setExternalMemoryPressure` has been reported on the object.
+// Fabric attaches `ShadowNodeWrapper` (~4-8+ KiB incl. cloned Yoga/child
+// subtrees and Props) via `setNativeState` without calling
+// `setExternalMemoryPressure`, so 8 KiB makes V8's 64 MiB external soft limit
+// engage around ~8,192 wrappers without thrashing on a single workspace.
+constexpr size_t kDefaultNativeStateExternalBytes = 8ULL * 1024;
+
+// Single-turn JS allocation threshold for `drainMicrotasks()` alone to reset
+// the idle compaction timer, keeping lightweight periodic timers from starving
+// idle compaction indefinitely.
+constexpr uint64_t kMinSubstantiveDrainAllocBytes = 64ULL * 1024;
+
+// Cumulative JS + tracked external footprint growth since the last major GC
+// that wakes a clean idle watchdog once without extending `lastActivityMs` on
+// subsequent lightweight ticks.
+constexpr size_t kIdleWakeupGrowthBytes = 4ULL * 1024 * 1024;
+
+// Minimum interval between non-critical platform malloc pressure-relief passes
+// (`malloc_zone_pressure_relief(nullptr, 0)` on macOS).
+constexpr int64_t kMallocReliefCooldownMs = 15000;
+
+// Cumulative finalized external bytes freed via GC that schedules a throttled
+// off-thread malloc relief pass even without an explicit pressure notification.
+constexpr size_t kMallocReliefFreedExternalBytes = 8ULL * 1024 * 1024;
+
+size_t saturatingAdd(size_t a, size_t b) {
+  return (std::numeric_limits<size_t>::max() - a < b)
+      ? std::numeric_limits<size_t>::max()
+      : a + b;
+}
+
+void relievePlatformMallocPressure() {
+#ifdef __APPLE__
+  ::malloc_zone_pressure_relief(nullptr, 0);
+#endif
+}
 
 bool hasExplicitHeapLimitFlag(const char* flags) {
   if (!flags) {
@@ -558,10 +603,95 @@ struct HostObjectData final : FinalizedNode {
   std::shared_ptr<jsi::HostObject> object;
 };
 
+struct ExternalMemoryTotals {
+  std::atomic<size_t> trackedBytes{0};
+  size_t freedSinceRelief = 0;
+};
+
+struct MallocReliefState {
+  std::mutex mutex;
+  bool hasRun = false;
+  int64_t lastReliefMs = 0;
+  std::atomic<uint64_t> count{0};
+
+  void run(bool force) {
+    std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      return;
+    }
+    const int64_t now = steadyNowMs();
+    if (!force && hasRun && (now - lastReliefMs) < kMallocReliefCooldownMs) {
+      return;
+    }
+    hasRun = true;
+    lastReliefMs = now;
+    relievePlatformMallocPressure();
+    count.fetch_add(1, std::memory_order_relaxed);
+  }
+};
+
 struct NativeStateData final : FinalizedNode {
-  explicit NativeStateData(std::shared_ptr<jsi::NativeState> st)
-      : state(std::move(st)) {}
+  NativeStateData(v8::Isolate* isolate, ExternalMemoryTotals* totals)
+      : isolate_(isolate), totals_(totals) {}
+
+  ~NativeStateData() override {
+    const size_t released = externalBytes_;
+    setTrackedBytes(0);
+    if (released > 0 && totals_ != nullptr) {
+      totals_->freedSinceRelief =
+          saturatingAdd(totals_->freedSinceRelief, released);
+    }
+  }
+
+  void setState(std::shared_ptr<jsi::NativeState> nextState) {
+    state = std::move(nextState);
+    if (!hasExplicitExternalMemory_) {
+      setTrackedBytes(state ? kDefaultNativeStateExternalBytes : 0);
+    }
+  }
+
+  void setExplicitExternalMemory(size_t bytes) {
+    hasExplicitExternalMemory_ = true;
+    constexpr size_t kMaxExternalBytes =
+        static_cast<size_t>(std::numeric_limits<int64_t>::max());
+    setTrackedBytes(std::min(bytes, kMaxExternalBytes));
+  }
+
+  size_t externalBytes() const {
+    return externalBytes_;
+  }
+
   std::shared_ptr<jsi::NativeState> state;
+
+ private:
+  void setTrackedBytes(size_t nextBytes) {
+    if (nextBytes == externalBytes_) {
+      return;
+    }
+    if (nextBytes > externalBytes_) {
+      const size_t delta = nextBytes - externalBytes_;
+      externalMemory_.Increase(isolate_, delta);
+      if (totals_ != nullptr) {
+        totals_->trackedBytes.fetch_add(delta, std::memory_order_relaxed);
+      }
+    } else {
+      const size_t delta = externalBytes_ - nextBytes;
+      externalMemory_.Decrease(isolate_, delta);
+      if (totals_ != nullptr) {
+        const size_t current =
+            totals_->trackedBytes.load(std::memory_order_relaxed);
+        totals_->trackedBytes.store(
+            current >= delta ? current - delta : 0, std::memory_order_relaxed);
+      }
+    }
+    externalBytes_ = nextBytes;
+  }
+
+  v8::Isolate* isolate_;
+  ExternalMemoryTotals* totals_;
+  v8::ExternalMemoryAccounter externalMemory_;
+  size_t externalBytes_ = 0;
+  bool hasExplicitExternalMemory_ = false;
 };
 
 class V8Runtime final : public jsi::Runtime {
@@ -637,9 +767,11 @@ class V8Runtime final : public jsi::Runtime {
     hostObjectTemplate_.Reset(isolate_, hostObjectTemplate);
     isolate_->AddGCEpilogueCallback(
         [](v8::Isolate*, v8::GCType, v8::GCCallbackFlags flags, void* data) {
+          auto* self = static_cast<V8Runtime*>(data);
+          self->totalMajorCollections_++;
           // V8 does not age functions in a forced one, such as DevTools'.
           if (!(flags & v8::kGCCallbackFlagForced)) {
-            static_cast<V8Runtime*>(data)->majorCollections_++;
+            self->majorCollections_++;
           }
         },
         this,
@@ -717,45 +849,81 @@ class V8Runtime final : public jsi::Runtime {
   }
 
   void pumpForegroundTasks() {
-    Scope scope(*this);
-    freeReleasedValues();
-    for (int i = 0;
-         i < 16 && v8::platform::PumpMessageLoop(platform_, isolate_);
-         i++) {
+    bool runReliefInline = false;
+    {
+      Scope scope(*this);
+      freeReleasedValues();
+      for (int i = 0;
+           i < 16 && v8::platform::PumpMessageLoop(platform_, isolate_);
+           i++) {
+      }
+      updateLastCompactedFootprint();
+      runReliefInline = maybeScheduleMallocRelief(/*force=*/false);
+    }
+    if (runReliefInline) {
+      mallocRelief_->run(/*force=*/false);
     }
   }
 
   void notifyMemoryPressure(bool critical) {
-    Scope scope(*this);
-    freeReleasedValues();
-    activePressurePolicy_.recordNotification(steadyNowMs());
-    isolate_->MemoryPressureNotification(
-        critical ? v8::MemoryPressureLevel::kCritical
-                 : v8::MemoryPressureLevel::kModerate);
-    for (int i = 0;
-         i < 16 && v8::platform::PumpMessageLoop(platform_, isolate_);
-         i++) {
+    bool runReliefInline = false;
+    {
+      Scope scope(*this);
+      freeReleasedValues();
+      activePressurePolicy_.recordNotification(steadyNowMs());
+      armMallocReliefAfterNextMajorGc();
+      isolate_->MemoryPressureNotification(
+          critical ? v8::MemoryPressureLevel::kCritical
+                   : v8::MemoryPressureLevel::kModerate);
+      for (int i = 0;
+           i < 16 && v8::platform::PumpMessageLoop(platform_, isolate_);
+           i++) {
+      }
+      updateLastCompactedFootprint();
+      runReliefInline = maybeScheduleMallocRelief(/*force=*/critical);
+    }
+    if (runReliefInline) {
+      mallocRelief_->run(critical);
     }
   }
 
   void checkActiveHeapPressure() {
-    Scope scope(*this);
-    freeReleasedValues();
-    v8::HeapStatistics stats{};
-    isolate_->GetHeapStatistics(&stats);
-    const ActiveHeapSample sample{
-        .totalHeapSize = stats.total_heap_size(),
-        .usedHeapSize = stats.used_heap_size(),
-        .totalPhysicalSize = stats.total_physical_size(),
-    };
-    if (!activePressurePolicy_.shouldNotify(sample, steadyNowMs())) {
-      return;
+    bool runReliefInline = false;
+    {
+      Scope scope(*this);
+      freeReleasedValues();
+      v8::HeapStatistics stats{};
+      isolate_->GetHeapStatistics(&stats);
+      const ActiveHeapSample sample{
+          .totalHeapSize = stats.total_heap_size(),
+          .usedHeapSize = stats.used_heap_size(),
+          .totalPhysicalSize = stats.total_physical_size(),
+          .externalMemory =
+              externalTotals_.trackedBytes.load(std::memory_order_relaxed),
+      };
+      if (!activePressurePolicy_.shouldNotify(sample, steadyNowMs())) {
+        return;
+      }
+      armMallocReliefAfterNextMajorGc();
+      isolate_->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
+      for (int i = 0;
+           i < 16 && v8::platform::PumpMessageLoop(platform_, isolate_);
+           i++) {
+      }
+      updateLastCompactedFootprint();
+      runReliefInline = maybeScheduleMallocRelief(/*force=*/false);
     }
-    isolate_->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
-    for (int i = 0;
-         i < 16 && v8::platform::PumpMessageLoop(platform_, isolate_);
-         i++) {
+    if (runReliefInline) {
+      mallocRelief_->run(/*force=*/false);
     }
+  }
+
+  size_t trackedExternalMemoryBytes() const {
+    return externalTotals_.trackedBytes.load(std::memory_order_relaxed);
+  }
+
+  uint64_t mallocPressureReliefCount() const {
+    return mallocRelief_->count.load(std::memory_order_relaxed);
   }
 
   void enableIdleCompaction(
@@ -775,6 +943,7 @@ class V8Runtime final : public jsi::Runtime {
     state->dispatch = std::move(dispatch);
     state->idleDelayMs = idleDelayMs;
     state->activePressure = activePressure;
+    state->mallocRelief = mallocRelief_;
     idleState_ = state;
     std::weak_ptr<IdleCompactionState> weak = state;
     foregroundHookRegistry().setRuntime(isolate_, [weak] {
@@ -1300,15 +1469,23 @@ class V8Runtime final : public jsi::Runtime {
   }
 
   bool drainMicrotasks(int /*maxMicrotasksHint*/) override {
-    Scope scope(*this);
-    freeReleasedValues();
-    // Foreground tasks the platform posted (GC finalization, compile jobs)
-    // run here, between JS tasks, since there is no other loop to run them.
-    for (int i = 0; i < 4 && v8::platform::PumpMessageLoop(platform_, isolate_);
-         i++) {
+    bool runReliefInline = false;
+    {
+      Scope scope(*this);
+      freeReleasedValues();
+      // Foreground tasks the platform posted (GC finalization, compile jobs)
+      // run here, between JS tasks, since there is no other loop to run them.
+      for (int i = 0;
+           i < 4 && v8::platform::PumpMessageLoop(platform_, isolate_);
+           i++) {
+      }
+      isolate_->PerformMicrotaskCheckpoint();
+      noteDrainActivity();
+      runReliefInline = maybeScheduleMallocRelief(/*force=*/false);
     }
-    isolate_->PerformMicrotaskCheckpoint();
-    markJsActivity();
+    if (runReliefInline) {
+      mallocRelief_->run(/*force=*/false);
+    }
     return true;
   }
 
@@ -1555,7 +1732,8 @@ class V8Runtime final : public jsi::Runtime {
 
   bool hasNativeState(const jsi::Object& o) override {
     Scope scope(*this);
-    return nativeStateData(object(o)) != nullptr;
+    NativeStateData* data = nativeStateData(object(o));
+    return data != nullptr && data->state != nullptr;
   }
 
   NativeStateData* nativeStateData(v8::Local<v8::Object> obj) {
@@ -1567,6 +1745,23 @@ class V8Runtime final : public jsi::Runtime {
     }
     return static_cast<NativeStateData*>(
         value.As<v8::External>()->Value(kExternalTag));
+  }
+
+  NativeStateData* ensureNativeStateData(v8::Local<v8::Object> obj) {
+    if (NativeStateData* existing = nativeStateData(obj)) {
+      return existing;
+    }
+    auto* data = new NativeStateData(isolate_, &externalTotals_);
+    v8::Maybe<bool> set = obj->SetPrivate(
+        context(),
+        nativeStateKey_.Get(isolate_),
+        v8::External::New(isolate_, data, kExternalTag));
+    if (set.IsNothing() || !set.FromJust()) {
+      delete data;
+      return nullptr;
+    }
+    Finalized<NativeStateData>::attach(isolate_, obj, data, finalizedHead_);
+    return data;
   }
 
   std::shared_ptr<jsi::NativeState> getNativeState(
@@ -1581,17 +1776,19 @@ class V8Runtime final : public jsi::Runtime {
       std::shared_ptr<jsi::NativeState> state) override {
     Scope scope(*this);
     v8::Local<v8::Object> obj = object(o);
-    if (NativeStateData* existing = nativeStateData(obj)) {
-      existing->state = std::move(state);
+    NativeStateData* existing = nativeStateData(obj);
+    if (!existing && !state) {
       return;
     }
-    auto* data = new NativeStateData(std::move(state));
-    obj->SetPrivate(
-           context(),
-           nativeStateKey_.Get(isolate_),
-           v8::External::New(isolate_, data, kExternalTag))
-        .Check();
-    Finalized<NativeStateData>::attach(isolate_, obj, data, finalizedHead_);
+    NativeStateData* data = existing ? existing : ensureNativeStateData(obj);
+    if (!data) {
+      return;
+    }
+    const bool attached = state != nullptr;
+    data->setState(std::move(state));
+    if (attached) {
+      noteNativeStateActivity();
+    }
   }
 
   jsi::Object createObjectWithPrototype(const jsi::Value& prototype) override {
@@ -1895,9 +2092,114 @@ class V8Runtime final : public jsi::Runtime {
     return result.FromJust();
   }
 
-  void setExternalMemoryPressure(const jsi::Object&, size_t) override {}
+  void setExternalMemoryPressure(const jsi::Object& o, size_t amount) override {
+    Scope scope(*this);
+    v8::Local<v8::Object> obj = object(o);
+    NativeStateData* existing = nativeStateData(obj);
+    if (!existing && amount == 0) {
+      return;
+    }
+    NativeStateData* data = existing ? existing : ensureNativeStateData(obj);
+    if (!data) {
+      return;
+    }
+    const size_t previous = data->externalBytes();
+    data->setExplicitExternalMemory(amount);
+    if (data->externalBytes() > previous) {
+      noteNativeStateActivity();
+    }
+  }
 
  private:
+  void noteNativeStateActivity() {
+    pendingSubstantiveActivity_ = true;
+    const auto& state = idleState_;
+    if (state && !state->dirty.load(std::memory_order_relaxed)) {
+      markJsActivity();
+    }
+  }
+
+  void noteDrainActivity() {
+    const bool hadNativeActivity = pendingSubstantiveActivity_;
+    pendingSubstantiveActivity_ = false;
+
+    v8::HeapStatistics stats{};
+    isolate_->GetHeapStatistics(&stats);
+    const uint64_t allocated = stats.total_allocated_bytes();
+    const uint64_t turnAllocated = allocated >= lastDrainAllocatedBytes_
+        ? (allocated - lastDrainAllocatedBytes_)
+        : 0;
+    lastDrainAllocatedBytes_ = allocated;
+
+    if (hadNativeActivity || turnAllocated >= kMinSubstantiveDrainAllocBytes) {
+      markJsActivity();
+      return;
+    }
+
+    const auto& state = idleState_;
+    if (!state || state->dirty.load(std::memory_order_relaxed) ||
+        state->idleCompactionPending.load(std::memory_order_relaxed)) {
+      return;
+    }
+    const size_t currentFootprint = saturatingAdd(
+        stats.used_heap_size(),
+        externalTotals_.trackedBytes.load(std::memory_order_relaxed));
+    if (currentFootprint >=
+        saturatingAdd(lastCompactedFootprintBytes_, kIdleWakeupGrowthBytes)) {
+      markJsActivity();
+    }
+  }
+
+  void updateLastCompactedFootprint() {
+    v8::HeapStatistics stats{};
+    isolate_->GetHeapStatistics(&stats);
+    lastCompactedFootprintBytes_ = saturatingAdd(
+        stats.used_heap_size(),
+        externalTotals_.trackedBytes.load(std::memory_order_relaxed));
+  }
+
+  void armMallocReliefAfterNextMajorGc() {
+    mallocReliefPending_ = true;
+    mallocReliefTargetGc_ = totalMajorCollections_ + 1;
+  }
+
+  // Must be called while holding `Scope` right after `PumpMessageLoop`.
+  // Returns true only if relief should run inline after leaving `Scope`.
+  bool maybeScheduleMallocRelief(bool force) {
+    if (totalMajorCollections_ != lastObservedMajorGc_) {
+      lastObservedMajorGc_ = totalMajorCollections_;
+      updateLastCompactedFootprint();
+    }
+
+    const bool compactionDone =
+        mallocReliefPending_ && totalMajorCollections_ >= mallocReliefTargetGc_;
+    const bool freedEnoughExternal =
+        externalTotals_.freedSinceRelief >= kMallocReliefFreedExternalBytes;
+
+    if (!force && !compactionDone && !freedEnoughExternal) {
+      return false;
+    }
+
+    if (compactionDone || force) {
+      mallocReliefPending_ = false;
+    }
+    externalTotals_.freedSinceRelief = 0;
+
+    const auto& state = idleState_;
+    if (state) {
+      if (force) {
+        state->mallocReliefForce.store(true, std::memory_order_relaxed);
+      }
+      if (!state->mallocReliefRequested.exchange(
+              true, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->cv.notify_one();
+      }
+      return false;
+    }
+    return true;
+  }
+
   struct IdleCompactionState {
     std::mutex mutex;
     std::condition_variable cv;
@@ -1905,9 +2207,13 @@ class V8Runtime final : public jsi::Runtime {
     std::function<void(std::function<void()>)> dispatch;
     int64_t idleDelayMs = 15000;
     ActivePressureConfig activePressure;
+    std::shared_ptr<MallocReliefState> mallocRelief;
     std::atomic<bool> dirty{false};
     std::atomic<bool> pumpScheduled{false};
     std::atomic<bool> activeCheckPending{false};
+    std::atomic<bool> idleCompactionPending{false};
+    std::atomic<bool> mallocReliefRequested{false};
+    std::atomic<bool> mallocReliefForce{false};
     std::atomic<int64_t> lastActivityMs{0};
     // Serializes runtime callbacks against ~V8Runtime() teardown without ever
     // holding `mutex` across V8 calls.
@@ -1917,19 +2223,43 @@ class V8Runtime final : public jsi::Runtime {
 
   static void idleWatchdogLoop(
       const std::shared_ptr<IdleCompactionState>& state) {
+    auto drainMallocRelief = [&](std::unique_lock<std::mutex>& lock) {
+      if (!state->mallocReliefRequested.exchange(
+              false, std::memory_order_acq_rel)) {
+        return false;
+      }
+      const bool force =
+          state->mallocReliefForce.exchange(false, std::memory_order_acq_rel);
+      auto relief = state->mallocRelief;
+      lock.unlock();
+      if (relief) {
+        relief->run(force);
+      }
+      lock.lock();
+      return true;
+    };
+
     for (;;) {
       std::function<void(std::function<void()>)> dispatch;
       {
         std::unique_lock<std::mutex> lock(state->mutex);
         state->cv.wait(lock, [&] {
-          return !state->alive || state->dirty.load(std::memory_order_acquire);
+          return !state->alive ||
+              state->dirty.load(std::memory_order_acquire) ||
+              state->mallocReliefRequested.load(std::memory_order_acquire);
         });
         if (!state->alive) {
           return;
         }
+        if (drainMallocRelief(lock)) {
+          continue;
+        }
         int64_t lastActiveCheckMs = steadyNowMs();
         const int64_t activeIntervalMs = state->activePressure.checkIntervalMs;
         while (state->alive && state->dirty.load(std::memory_order_acquire)) {
+          if (drainMallocRelief(lock)) {
+            continue;
+          }
           const int64_t last =
               state->lastActivityMs.load(std::memory_order_relaxed);
           const int64_t now = steadyNowMs();
@@ -1975,18 +2305,26 @@ class V8Runtime final : public jsi::Runtime {
             }
           }
           const auto timeout = std::chrono::milliseconds(waitMs);
-          state->cv.wait_for(lock, timeout, [&] { return !state->alive; });
+          state->cv.wait_for(lock, timeout, [&] {
+            return !state->alive ||
+                state->mallocReliefRequested.load(std::memory_order_acquire);
+          });
         }
         if (!state->alive) {
           return;
         }
+        if (drainMallocRelief(lock)) {
+          continue;
+        }
         if (!state->dirty.load(std::memory_order_acquire)) {
           continue;
         }
+        state->idleCompactionPending.store(true, std::memory_order_release);
         state->dirty.store(false, std::memory_order_release);
         dispatch = state->dispatch;
       }
       if (!dispatch) {
+        state->idleCompactionPending.store(false, std::memory_order_release);
         return;
       }
       std::weak_ptr<IdleCompactionState> weak = state;
@@ -1995,6 +2333,7 @@ class V8Runtime final : public jsi::Runtime {
         if (!locked) {
           return;
         }
+        locked->idleCompactionPending.store(false, std::memory_order_release);
         std::lock_guard<std::mutex> runLock(locked->callbackMutex);
         if (locked->runtime == nullptr ||
             locked->dirty.load(std::memory_order_acquire)) {
@@ -2015,6 +2354,9 @@ class V8Runtime final : public jsi::Runtime {
   v8::Global<v8::Private> hostFunctionKey_;
   v8::Global<v8::Private> nativeStateKey_;
   v8::Global<v8::ObjectTemplate> hostObjectTemplate_;
+  ExternalMemoryTotals externalTotals_;
+  std::shared_ptr<MallocReliefState> mallocRelief_ =
+      std::make_shared<MallocReliefState>();
   FinalizedNode* finalizedHead_ = nullptr;
   std::function<void(v8::Isolate*, v8::Local<v8::Context>)> beforeDisposeHook_;
   std::shared_ptr<V8InterruptHandle::State> interruptState_;
@@ -2028,6 +2370,13 @@ class V8Runtime final : public jsi::Runtime {
   v8::Global<v8::UnboundScript> codeCacheScript_;
   std::unique_ptr<CodeCacheWriter> codeCacheWriter_;
   int majorCollections_ = 0;
+  uint64_t totalMajorCollections_ = 0;
+  uint64_t lastObservedMajorGc_ = 0;
+  uint64_t mallocReliefTargetGc_ = 0;
+  bool mallocReliefPending_ = false;
+  bool pendingSubstantiveActivity_ = false;
+  uint64_t lastDrainAllocatedBytes_ = 0;
+  size_t lastCompactedFootprintBytes_ = 0;
 };
 
 } // namespace
@@ -2072,6 +2421,14 @@ void notifyMemoryPressure(jsi::Runtime& runtime, bool critical) {
   static_cast<V8Runtime&>(runtime).notifyMemoryPressure(critical);
 }
 
+size_t trackedExternalMemoryBytes(jsi::Runtime& runtime) {
+  return static_cast<V8Runtime&>(runtime).trackedExternalMemoryBytes();
+}
+
+uint64_t mallocPressureReliefCount(jsi::Runtime& runtime) {
+  return static_cast<V8Runtime&>(runtime).mallocPressureReliefCount();
+}
+
 ActivePressurePolicy::ActivePressurePolicy(ActivePressureConfig config)
     : config_(config) {}
 
@@ -2085,9 +2442,12 @@ bool ActivePressurePolicy::shouldNotify(
   const bool bloated = sample.totalHeapSize > config_.minCommittedBytes &&
       sample.totalHeapSize > sample.usedHeapSize &&
       (sample.totalHeapSize - sample.usedHeapSize) > (sample.usedHeapSize / 2);
-  const bool highPhysical =
-      sample.totalPhysicalSize > config_.physicalPressureBytes;
-  if (!bloated && !highPhysical) {
+  const size_t combinedPhysical =
+      saturatingAdd(sample.totalPhysicalSize, sample.externalMemory);
+  const bool highPhysical = combinedPhysical > config_.physicalPressureBytes;
+  const bool highExternal = config_.externalPressureBytes > 0 &&
+      sample.externalMemory > config_.externalPressureBytes;
+  if (!bloated && !highPhysical && !highExternal) {
     return false;
   }
   lastNotificationMs_ = nowMs;
