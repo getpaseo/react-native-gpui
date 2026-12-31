@@ -96,7 +96,7 @@ pub(crate) fn dev_server_asset_url(uri: &str) -> Cow<'_, str> {
     ))
 }
 
-const IMAGE_CACHE_LIMIT: usize = 16 * 1024 * 1024;
+const IMAGE_CACHE_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct ImageByteCache {
@@ -763,8 +763,8 @@ mod tests {
     }
 
     #[test]
-    fn image_byte_cache_is_bounded_to_16mb() {
-        assert_eq!(super::IMAGE_CACHE_LIMIT, 16 * 1024 * 1024);
+    fn image_byte_cache_is_bounded_to_4mb() {
+        assert_eq!(super::IMAGE_CACHE_LIMIT, 4 * 1024 * 1024);
     }
 
     #[gpui::test]

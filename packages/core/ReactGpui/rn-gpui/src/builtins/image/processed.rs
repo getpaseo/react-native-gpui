@@ -10,8 +10,8 @@ use image::{imageops, Frame, RgbaImage};
 
 use super::render_image_bytes;
 
-const MAX_PROCESSED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PROCESSED_IMAGE_ENTRIES: usize = 256;
+const MAX_PROCESSED_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROCESSED_IMAGE_ENTRIES: usize = 64;
 
 enum Entry {
     Loading,
@@ -170,6 +170,30 @@ impl ProcessedImageCache {
         }
     }
 
+    fn trim_unpinned(&mut self) {
+        let pinned: HashSet<&str> = self.mounted.values().map(String::as_str).collect();
+        let keys: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(key, item)| {
+                !pinned.contains(key.as_str()) && !matches!(item.entry, Entry::Loading)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                if matches!(removed.entry, Entry::Failed(_)) {
+                    self.failed_count = self.failed_count.saturating_sub(1);
+                }
+                self.queue_if_unreferenced(removed.entry, None);
+            }
+        }
+        if self.entries.is_empty() {
+            self.entries.shrink_to_fit();
+        }
+    }
+
     fn clear_settled(&mut self) {
         let keys: Vec<String> = self
             .entries
@@ -224,6 +248,15 @@ pub(crate) fn clear_cache() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear_settled();
+    }
+}
+
+pub(crate) fn trim_unpinned() {
+    if let Some(cache) = CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .trim_unpinned();
     }
 }
 
@@ -352,27 +385,27 @@ mod tests {
     }
 
     #[test]
-    fn processed_image_cache_evicts_oldest_entries_past_16mb_limit() {
+    fn processed_image_cache_evicts_oldest_entries_past_4mb_limit() {
         let mut local = ProcessedImageCache::default();
 
-        // Six 1024x1024 RGBA images = 24 MiB total, exceeding the 16 MiB cap.
+        // Six 512x512 RGBA images = 6 MiB total, exceeding the 4 MiB cap.
         for i in 0..6 {
             let key = format!("test-img-{i}");
-            local.insert(key, Entry::Ready(synthetic_render_image(1024, 1024)));
+            local.insert(key, Entry::Ready(synthetic_render_image(512, 512)));
         }
 
         assert!(
             local.total_bytes() <= MAX_PROCESSED_IMAGE_BYTES,
-            "total bytes {} exceeded 16 MiB cap",
+            "total bytes {} exceeded 4 MiB cap",
             local.total_bytes()
         );
         assert!(
             !local.contains_key("test-img-0"),
-            "oldest processed image should have been evicted once cache exceeded 16 MiB"
+            "oldest processed image should have been evicted once cache exceeded 4 MiB"
         );
         assert!(
             !local.contains_key("test-img-1"),
-            "second oldest processed image should have been evicted once cache exceeded 16 MiB"
+            "second oldest processed image should have been evicted once cache exceeded 4 MiB"
         );
         assert!(
             local.contains_key("test-img-5"),
@@ -386,14 +419,14 @@ mod tests {
         for i in 0..4 {
             local.insert(
                 format!("img-{i}"),
-                Entry::Ready(synthetic_render_image(1024, 1024)),
+                Entry::Ready(synthetic_render_image(512, 512)),
             );
         }
         // Touch img-0 so img-1 becomes the least recently used entry.
         assert!(matches!(local.get("img-0"), Some(Entry::Ready(_))));
         local.insert(
             "img-4".to_owned(),
-            Entry::Ready(synthetic_render_image(1024, 1024)),
+            Entry::Ready(synthetic_render_image(512, 512)),
         );
         assert!(local.contains_key("img-0"));
         assert!(!local.contains_key("img-1"));
@@ -468,7 +501,7 @@ mod tests {
             }
         }
 
-        let first = synthetic_render_image(1024, 1024);
+        let first = synthetic_render_image(512, 512);
         let first_id = first.id;
         let weak_first = Arc::downgrade(&first);
 
@@ -496,7 +529,7 @@ mod tests {
         for i in 1..6 {
             local.insert(
                 format!("atlas-evict-{i}|0|0"),
-                Entry::Ready(synthetic_render_image(1024, 1024)),
+                Entry::Ready(synthetic_render_image(512, 512)),
             );
         }
 
@@ -553,5 +586,29 @@ mod tests {
             "unmounting the last node showing a failed processed image must prune the error"
         );
         assert_eq!(local.failed_count, 0);
+    }
+
+    #[test]
+    fn processed_image_trim_unpinned_keeps_mounted_and_drops_unpinned() {
+        let mut local = ProcessedImageCache::default();
+        let mounted_key = "https://images.test/visible.png|0|4".to_owned();
+        let cold_key = "https://images.test/cold.png|0|4".to_owned();
+        local.show(1, Some(mounted_key.clone()));
+        local.insert(
+            mounted_key.clone(),
+            Entry::Ready(synthetic_render_image(64, 64)),
+        );
+        let cold_img = synthetic_render_image(64, 64);
+        let weak_cold = Arc::downgrade(&cold_img);
+        local.insert(cold_key.clone(), Entry::Ready(cold_img));
+
+        local.trim_unpinned();
+        let dropped = local.take_dropped();
+
+        assert!(local.contains_key(&mounted_key));
+        assert!(!local.contains_key(&cold_key));
+        assert_eq!(dropped.len(), 1);
+        drop(dropped);
+        assert!(weak_cold.upgrade().is_none());
     }
 }

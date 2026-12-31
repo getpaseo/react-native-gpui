@@ -2207,6 +2207,7 @@ pub struct SurfaceRootView {
     pub menu_bar: Option<Entity<crate::desktop::gpui_menu::MenuBar>>,
     pub menu_bar_activation_subscription: Option<Subscription>,
     focus_restore: Option<Subscription>,
+    image_cache_release: Option<Subscription>,
     #[cfg(all(target_os = "macos", feature = "visual-capture"))]
     native_view_probe: Option<Entity<crate::native_view_probe::NativeViewCompositionProbeView>>,
 }
@@ -2230,6 +2231,7 @@ impl SurfaceRootView {
             menu_bar: None,
             menu_bar_activation_subscription: None,
             focus_restore: None,
+            image_cache_release: None,
             #[cfg(all(target_os = "macos", feature = "visual-capture"))]
             native_view_probe: None,
         }
@@ -2483,12 +2485,19 @@ impl Render for SurfaceRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::focus_modality::ensure_installed(cx);
         self.render_count.set(self.render_count.get() + 1);
+        let root_id = cx.entity_id();
+        if self.image_cache_release.is_none() {
+            self.image_cache_release = Some(cx.on_release(move |_, cx| {
+                crate::builtins::image::release_view(root_id, cx);
+            }));
+        }
+        crate::builtins::image::begin_view_render(root_id, cx);
         if self.kind == SurfaceKind::Window && self.focus_restore.is_none() {
             self.focus_restore = Some(crate::focus_restore::restore_on_focus_lost(window, cx));
         }
         let child_elements = self.render_root_children(window, &mut **cx);
         if self.kind == SurfaceKind::Embedded {
-            return div()
+            let embedded = div()
                 .size_full()
                 .relative()
                 .capture_any_mouse_down(|_, window, cx| {
@@ -2498,6 +2507,7 @@ impl Render for SurfaceRootView {
                 .capture_any_mouse_up(|_, _, _| crate::events::begin_press_dispatch())
                 .children(child_elements)
                 .into_any_element();
+            return crate::builtins::image::scope(root_id, embedded, cx);
         }
         let mut root = div()
             .size_full()
@@ -2667,14 +2677,15 @@ impl Render for SurfaceRootView {
         #[cfg(target_os = "linux")]
         if crate::desktop::window_frame::is_framed(self.surface_id) {
             if let gpui::Decorations::Client { tiling } = window.window_decorations() {
-                return framed(window_root, tiling, self.surface_id, window);
+                let framed_root = framed(window_root, tiling, self.surface_id, window);
+                return crate::builtins::image::scope(root_id, framed_root, cx);
             }
         }
         #[cfg(target_os = "linux")]
         if let Some(border) = resize_border(window) {
             window_root = window_root.child(border);
         }
-        window_root.into_any_element()
+        crate::builtins::image::scope(root_id, window_root.into_any_element(), cx)
     }
 }
 

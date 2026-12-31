@@ -9,8 +9,8 @@ use gpui::{App, RenderImage, SvgRenderer, Window};
 
 use super::render_image_bytes;
 
-const MAX_DATA_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DATA_IMAGE_ENTRIES: usize = 256;
+const MAX_DATA_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DATA_IMAGE_ENTRIES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct DataImageKey {

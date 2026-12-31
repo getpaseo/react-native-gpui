@@ -65,6 +65,7 @@ fn apply(cx: &mut App) {
         store.read(cx).host.set_app_state(state);
     }
     if state == "background" {
+        crate::builtins::image::trim_caches(cx);
         let _ = super::memory_pressure::maybe_relieve_malloc_on_idle(cx.background_executor());
     }
 }

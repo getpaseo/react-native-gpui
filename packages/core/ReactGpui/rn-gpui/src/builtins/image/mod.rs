@@ -39,6 +39,29 @@ pub(crate) fn clear_processed_cache() {
     data_uri::clear_cache();
 }
 
+pub(crate) fn scope(scope_id: gpui::EntityId, child: AnyElement, cx: &mut App) -> AnyElement {
+    cache::scope(scope_id, child, cx)
+}
+
+pub(crate) fn begin_view_render(view_id: gpui::EntityId, cx: &mut App) {
+    cache::begin_view_render(view_id, cx);
+}
+
+pub(crate) fn release_view(view_id: gpui::EntityId, cx: &mut App) {
+    cache::release_view(view_id, cx);
+}
+
+/// Drops unpinned cached images and raw encoded HTTP bytes across all image
+/// caches and flushes `cx.drop_image(...)` immediately on the GPUI main thread
+/// without evicting currently visible or mounted images.
+pub(crate) fn trim_caches(cx: &mut App) {
+    cache::trim_shared_unpinned(cx);
+    processed::trim_unpinned();
+    data_uri::clear_cache();
+    flush_dropped(None, cx);
+    crate::image_loader::clear_cache();
+}
+
 pub(crate) fn on_node_removed(tag: i32, cx: &mut App) {
     data_uri::release_node(tag, None, cx);
     processed::release_node(tag);
@@ -111,32 +134,22 @@ fn shared_resource(uri: &str) -> Option<Resource> {
     }
 }
 
-fn plain(
-    uri: &str,
-    tag: Option<i32>,
-    image_cache: &gpui::Entity<cache::BoundedImageCache>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<gpui::Img> {
+fn plain(uri: &str, tag: Option<i32>, window: &mut Window, cx: &mut App) -> Option<gpui::Img> {
     if let Some(data) = uri.strip_prefix("data:") {
         data_uri::image_for(data, tag, window, cx).map(gpui::img)
     } else {
         if let Some(tag) = tag {
             data_uri::release_node(tag, Some(window), cx);
         }
-        Some(gpui::img(uri_source(uri)).image_cache(image_cache))
+        Some(gpui::img(uri_source(uri)))
     }
 }
 
-fn plain_placeholder(
-    uri: &str,
-    image_cache: &gpui::Entity<cache::BoundedImageCache>,
-    renderer: gpui::SvgRenderer,
-) -> Option<gpui::Img> {
+fn plain_placeholder(uri: &str, renderer: gpui::SvgRenderer) -> Option<gpui::Img> {
     if let Some(data) = uri.strip_prefix("data:") {
         data_uri::image_cached(data, renderer).map(gpui::img)
     } else {
-        Some(gpui::img(uri_source(uri)).image_cache(image_cache))
+        Some(gpui::img(uri_source(uri)))
     }
 }
 
@@ -225,7 +238,6 @@ fn element(
         return Some(tiled(uri.to_owned(), tint, blur, tag));
     }
     let fit = fit_for(resize_mode);
-    let image_cache = cache::BoundedImageCache::shared(cx);
     let mut image = if tint >> 24 != 0 || blur > 0.0 {
         if let Some(tag) = tag {
             data_uri::release_node(tag, Some(window), cx);
@@ -239,7 +251,7 @@ fn element(
             processed::release_node(tag);
         }
         shown.extend(shared_resource(uri));
-        plain(uri, tag, &image_cache, window, cx)?
+        plain(uri, tag, window, cx)?
     };
     if let Some(default) = props
         .get("defaultSource")
@@ -248,11 +260,10 @@ fn element(
     {
         shown.extend(shared_resource(&default));
         let mode = resize_mode.map(str::to_owned);
-        let placeholder_cache = image_cache.clone();
         let renderer = cx.svg_renderer();
         image = image.with_loading(move || {
             let fit = fit_for(mode.as_deref());
-            plain_placeholder(&default, &placeholder_cache, renderer.clone())
+            plain_placeholder(&default, renderer.clone())
                 .map(|placeholder| placeholder.size_full().object_fit(fit).into_any_element())
                 .unwrap_or_else(|| gpui::Empty.into_any_element())
         });
@@ -440,9 +451,11 @@ mod atlas_leak_tests {
             window: &mut Window,
             cx: &mut gpui::Context<Self>,
         ) -> impl IntoElement {
-            div()
+            let content = div()
                 .size_full()
                 .children(paint(Some(1), &self.0, (40.0, 40.0), window, cx))
+                .into_any_element();
+            super::scope(cx.entity_id(), content, cx)
         }
     }
 
@@ -575,7 +588,11 @@ mod atlas_leak_tests {
                     paint(Some(*tag), &json!({ "uri": uri }), (32.0, 32.0), window, cx)
                 })
                 .collect();
-            div().size_full().children(images)
+            super::scope(
+                cx.entity_id(),
+                div().size_full().children(images).into_any_element(),
+                cx,
+            )
         }
     }
 
@@ -667,5 +684,444 @@ mod atlas_leak_tests {
         for path in &paths {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    struct BareImgProbeRenderer;
+
+    impl crate::extensions::ComponentRenderer for BareImgProbeRenderer {
+        fn content(
+            &self,
+            node: &crate::extensions::ComponentNode,
+            _window: &mut Window,
+            _cx: &mut gpui::App,
+        ) -> Option<gpui::AnyElement> {
+            let path = node.props.get("path")?.as_str()?;
+            Some(
+                gpui::img(std::path::PathBuf::from(path))
+                    .w(px(64.0))
+                    .h(px(64.0))
+                    .into_any_element(),
+            )
+        }
+
+        fn render(
+            &self,
+            _node: &crate::extensions::ComponentNode,
+            _window: &mut Window,
+            _cx: &mut gpui::App,
+        ) -> Option<gpui::AnyElement> {
+            None
+        }
+    }
+
+    fn ensure_bare_img_probe_registered() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            crate::extensions::register_component_renderer(
+                "BareImgProbe",
+                std::sync::Arc::new(BareImgProbeRenderer),
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn bare_gpui_img_in_cached_scrollview_uses_bounded_cache_and_evicts(cx: &mut TestAppContext) {
+        use crate::mount_harness::{apply_ops, op, store_with_root};
+        use crate::store::APP_SURFACE_ID;
+        use rn_gpui_sys::ffi::{MountKind, RectF};
+
+        ensure_bare_img_probe_registered();
+        // Each 64x64 RGBA image is 16,384 B; a 20,000 B budget holds one.
+        const BUDGET: usize = 20_000;
+        let cache = cx.update(|cx| super::cache::BoundedImageCache::install_shared(BUDGET, 16, cx));
+        let store = store_with_root(cx);
+        let window = store.read_with(cx, |s, _| s.window);
+
+        let p1 = std::env::temp_dir().join(format!("rn-gpui-bare-1-{}.png", std::process::id()));
+        let p2 = std::env::temp_dir().join(format!("rn-gpui-bare-2-{}.png", std::process::id()));
+        std::fs::write(&p1, png_bytes(64, 64, [255, 0, 0, 255])).unwrap();
+        std::fs::write(&p2, png_bytes(64, 64, [0, 255, 0, 255])).unwrap();
+        let r1 = Resource::Path(p1.clone().into());
+        let r2 = Resource::Path(p2.clone().into());
+
+        // Mount ScrollView (cached RNBoundaryView) -> BareImgProbe (bare gpui::img, like enriched-markdown).
+        let mut scroll_create = op(MountKind::Create, 10, -1, "ScrollView");
+        scroll_create.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        scroll_create.extension_props_json =
+            r#"{"contentWidth":200,"contentHeight":200,"enabled":true}"#.to_owned();
+        let scroll_insert = op(MountKind::Insert, 10, APP_SURFACE_ID, "ScrollView");
+
+        let mut probe_create = op(MountKind::Create, 12, -1, "BareImgProbe");
+        probe_create.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+        };
+        probe_create.extension_props_json = json!({ "path": p1.to_string_lossy() }).to_string();
+        let probe_insert = op(MountKind::Insert, 12, 10, "BareImgProbe");
+        apply_ops(
+            cx,
+            &store,
+            vec![scroll_create, scroll_insert, probe_create, probe_insert],
+        );
+
+        let draw = |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                window
+                    .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+                super::cache::settle(cx);
+            }
+        };
+        let in_atlas = |cx: &mut TestAppContext, id: gpui::ImageId| {
+            let mut probe =
+                gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]);
+            probe.id = id;
+            window
+                .update(cx, |_, window, _| window.has_image_atlas_entry(&probe))
+                .unwrap()
+        };
+
+        draw(cx);
+        let id1 = cache.read_with(cx, |c, _| c.image_id(&r1));
+        let leaked_r1 = cx.update(|cx| ImageSource::Resource(r1.clone()).is_asset_cached(cx));
+        assert!(
+            !leaked_r1,
+            "bare gpui::img inside cached ScrollView must not leak into unbounded App::assets"
+        );
+        let id1 = id1.expect("bare gpui::img must load through window-root BoundedImageCache");
+        assert!(in_atlas(cx, id1), "first image should be uploaded to atlas");
+
+        // Replace with p2: p1 becomes unpinned and must evict past BUDGET and drop its atlas tile.
+        let mut probe_update = op(MountKind::Update, 12, -1, "BareImgProbe");
+        probe_update.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+        };
+        probe_update.extension_props_json = json!({ "path": p2.to_string_lossy() }).to_string();
+        apply_ops(cx, &store, vec![probe_update]);
+        draw(cx);
+
+        let leaked_r2 = cx.update(|cx| ImageSource::Resource(r2.clone()).is_asset_cached(cx));
+        assert!(
+            !leaked_r2,
+            "second bare gpui::img must not leak into unbounded App::assets"
+        );
+        let (has_r1, id2, total) = cache.read_with(cx, |c, _| {
+            (c.image_id(&r1).is_some(), c.image_id(&r2), c.total_bytes())
+        });
+        assert!(!has_r1, "replaced bare image must evict past budget");
+        assert!(id2.is_some(), "new bare image must remain cached");
+        assert!(total <= BUDGET, "cache bytes {total} exceeded {BUDGET}");
+        assert!(
+            !in_atlas(cx, id1),
+            "evicted bare image must drop its sprite atlas entry via cx.drop_image"
+        );
+
+        // Reload p1 after eviction: must reload cleanly and re-upload to atlas.
+        let mut probe_reload = op(MountKind::Update, 12, -1, "BareImgProbe");
+        probe_reload.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+        };
+        probe_reload.extension_props_json = json!({ "path": p1.to_string_lossy() }).to_string();
+        apply_ops(cx, &store, vec![probe_reload]);
+        draw(cx);
+
+        let reloaded_id1 = cache
+            .read_with(cx, |c, _| c.image_id(&r1))
+            .expect("evicted bare image must reload cleanly");
+        assert!(
+            in_atlas(cx, reloaded_id1),
+            "reloaded image must be uploaded to atlas"
+        );
+
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+    }
+
+    #[gpui::test]
+    fn visible_bare_gpui_images_stay_pinned_across_reused_boundaries_and_reclaim_on_unmount(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::mount_harness::{apply_ops, op, store_with_root};
+        use crate::store::APP_SURFACE_ID;
+        use rn_gpui_sys::ffi::{MountKind, RectF};
+
+        ensure_bare_img_probe_registered();
+        const BUDGET: usize = 20_000;
+        let cache = cx.update(|cx| super::cache::BoundedImageCache::install_shared(BUDGET, 16, cx));
+        let store = store_with_root(cx);
+        let window = store.read_with(cx, |s, _| s.window);
+
+        let paths: Vec<std::path::PathBuf> = (0..3u8)
+            .map(|i| {
+                let path = std::env::temp_dir()
+                    .join(format!("rn-gpui-bare-pin-{}-{i}.png", std::process::id()));
+                std::fs::write(&path, png_bytes(64, 64, [i * 80, 40, 200, 255])).unwrap();
+                path
+            })
+            .collect();
+        let res = |i: usize| Resource::Path(paths[i].clone().into());
+
+        // Mount ScrollView (tag 20, cached RNBoundaryView) holding two visible BareImgProbes (22, 24)
+        // whose combined size (32,768 B) exceeds BUDGET (20,000 B).
+        let mut scroll_create = op(MountKind::Create, 20, -1, "ScrollView");
+        scroll_create.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        scroll_create.extension_props_json =
+            r#"{"contentWidth":200,"contentHeight":200,"enabled":true}"#.to_owned();
+        let scroll_insert = op(MountKind::Insert, 20, APP_SURFACE_ID, "ScrollView");
+
+        let mut p0_create = op(MountKind::Create, 22, -1, "BareImgProbe");
+        p0_create.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+        };
+        p0_create.extension_props_json = json!({ "path": paths[0].to_string_lossy() }).to_string();
+        let p0_insert = op(MountKind::Insert, 22, 20, "BareImgProbe");
+
+        let mut p1_create = op(MountKind::Create, 24, -1, "BareImgProbe");
+        p1_create.frame = RectF {
+            x: 70.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+        };
+        p1_create.extension_props_json = json!({ "path": paths[1].to_string_lossy() }).to_string();
+        let mut p1_insert = op(MountKind::Insert, 24, 20, "BareImgProbe");
+        p1_insert.index = 1;
+
+        apply_ops(
+            cx,
+            &store,
+            vec![
+                scroll_create,
+                scroll_insert,
+                p0_create,
+                p0_insert,
+                p1_create,
+                p1_insert,
+            ],
+        );
+
+        let draw = |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                window
+                    .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+                super::cache::settle(cx);
+            }
+        };
+        let in_atlas = |cx: &mut TestAppContext, id: gpui::ImageId| {
+            let mut probe =
+                gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]);
+            probe.id = id;
+            window
+                .update(cx, |_, window, _| window.has_image_atlas_entry(&probe))
+                .unwrap()
+        };
+
+        draw(cx);
+        let id0 = cache
+            .read_with(cx, |c, _| c.image_id(&res(0)))
+            .expect("first visible bare image cached");
+        let id1 = cache
+            .read_with(cx, |c, _| c.image_id(&res(1)))
+            .expect("second visible bare image cached");
+        assert!(in_atlas(cx, id0));
+        assert!(in_atlas(cx, id1));
+
+        // Mount a sibling BareImgProbe directly on SurfaceRootView showing paths[2].
+        // ScrollView (tag 20) is unchanged and reused; its visible images must stay pinned!
+        let mut p2_create = op(MountKind::Create, 26, -1, "BareImgProbe");
+        p2_create.frame = RectF {
+            x: 136.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+        };
+        p2_create.extension_props_json = json!({ "path": paths[2].to_string_lossy() }).to_string();
+        let mut p2_insert = op(MountKind::Insert, 26, APP_SURFACE_ID, "BareImgProbe");
+        p2_insert.index = 1;
+        apply_ops(cx, &store, vec![p2_create, p2_insert]);
+        draw(cx);
+
+        assert_eq!(
+            cache.read_with(cx, |c, _| c.image_id(&res(0))),
+            Some(id0),
+            "reused boundary's first visible image must not be evicted"
+        );
+        assert_eq!(
+            cache.read_with(cx, |c, _| c.image_id(&res(1))),
+            Some(id1),
+            "reused boundary's second visible image must not be evicted"
+        );
+        assert!(in_atlas(cx, id0));
+        assert!(in_atlas(cx, id1));
+        let id2 = cache
+            .read_with(cx, |c, _| c.image_id(&res(2)))
+            .expect("sibling bare image cached");
+        assert!(in_atlas(cx, id2));
+
+        // Unmount the ScrollView (tag 20) and its children: its RNBoundaryView is released,
+        // so its previously pinned images must be evicted back within BUDGET!
+        apply_ops(
+            cx,
+            &store,
+            vec![
+                op(MountKind::Remove, 22, 20, "BareImgProbe"),
+                op(MountKind::Remove, 24, 20, "BareImgProbe"),
+                op(MountKind::Delete, 22, -1, "BareImgProbe"),
+                op(MountKind::Delete, 24, -1, "BareImgProbe"),
+                op(MountKind::Remove, 20, APP_SURFACE_ID, "ScrollView"),
+                op(MountKind::Delete, 20, -1, "ScrollView"),
+            ],
+        );
+        draw(cx);
+
+        let total = cache.read_with(cx, |c, _| c.total_bytes());
+        assert!(
+            total <= BUDGET,
+            "after unmounting ScrollView boundary, total_bytes {total} must drop within {BUDGET}"
+        );
+        assert!(
+            cache.read_with(cx, |c, _| c.image_id(&res(0))).is_none()
+                && cache.read_with(cx, |c, _| c.image_id(&res(1))).is_none(),
+            "unmounted ScrollView's images must be evicted"
+        );
+        assert!(!in_atlas(cx, id0), "evicted id0 must be dropped from atlas");
+        assert!(!in_atlas(cx, id1), "evicted id1 must be dropped from atlas");
+        assert_eq!(
+            cache.read_with(cx, |c, _| c.image_id(&res(2))),
+            Some(id2),
+            "still-visible sibling image must remain cached"
+        );
+
+        for path in &paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[gpui::test]
+    fn trim_caches_evicts_unpinned_images_and_keeps_visible_images_in_atlas(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::mount_harness::{apply_ops, op, store_with_root};
+        use crate::store::APP_SURFACE_ID;
+        use rn_gpui_sys::ffi::{MountKind, RectF};
+
+        ensure_bare_img_probe_registered();
+        // Large budget so LRU does not evict on its own; trim_caches must reclaim unpinned entries.
+        let cache = cx
+            .update(|cx| super::cache::BoundedImageCache::install_shared(4 * 1024 * 1024, 64, cx));
+        let store = store_with_root(cx);
+        let window = store.read_with(cx, |s, _| s.window);
+
+        let p1 = std::env::temp_dir().join(format!("rn-gpui-trim-1-{}.png", std::process::id()));
+        let p2 = std::env::temp_dir().join(format!("rn-gpui-trim-2-{}.png", std::process::id()));
+        std::fs::write(&p1, png_bytes(64, 64, [255, 0, 0, 255])).unwrap();
+        std::fs::write(&p2, png_bytes(64, 64, [0, 0, 255, 255])).unwrap();
+        let r1 = Resource::Path(p1.clone().into());
+        let r2 = Resource::Path(p2.clone().into());
+
+        let mut probe_create = op(MountKind::Create, 30, -1, "BareImgProbe");
+        probe_create.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+        };
+        probe_create.extension_props_json = json!({ "path": p1.to_string_lossy() }).to_string();
+        let probe_insert = op(MountKind::Insert, 30, APP_SURFACE_ID, "BareImgProbe");
+        apply_ops(cx, &store, vec![probe_create, probe_insert]);
+
+        let draw = |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                window
+                    .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+                super::cache::settle(cx);
+            }
+        };
+        let in_atlas = |cx: &mut TestAppContext, id: gpui::ImageId| {
+            let mut probe =
+                gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(1, 1))]);
+            probe.id = id;
+            window
+                .update(cx, |_, window, _| window.has_image_atlas_entry(&probe))
+                .unwrap()
+        };
+
+        draw(cx);
+        let id1 = cache
+            .read_with(cx, |c, _| c.image_id(&r1))
+            .expect("p1 loaded");
+
+        // Switch to p2: both stay within the 4 MiB budget, with p1 unpinned and p2 visible.
+        let mut probe_update = op(MountKind::Update, 30, -1, "BareImgProbe");
+        probe_update.frame = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+        };
+        probe_update.extension_props_json = json!({ "path": p2.to_string_lossy() }).to_string();
+        apply_ops(cx, &store, vec![probe_update]);
+        draw(cx);
+
+        let id2 = cache
+            .read_with(cx, |c, _| c.image_id(&r2))
+            .expect("p2 loaded");
+        assert!(cache.read_with(cx, |c, _| c.image_id(&r1)).is_some());
+        assert!(in_atlas(cx, id1));
+        assert!(in_atlas(cx, id2));
+
+        crate::image_loader::cache_bytes("https://trim.test/cold.png".to_owned(), vec![1, 2, 3, 4]);
+        assert!(crate::image_loader::cached_bytes("https://trim.test/cold.png").is_some());
+
+        // Trigger trim_caches (background / window close / OS memory pressure).
+        cx.update(super::trim_caches);
+
+        assert!(
+            cache.read_with(cx, |c, _| c.image_id(&r1)).is_none(),
+            "trim_caches must evict unpinned off-screen image"
+        );
+        assert!(
+            !in_atlas(cx, id1),
+            "trim_caches must drop unpinned image from sprite atlas"
+        );
+        assert_eq!(
+            cache.read_with(cx, |c, _| c.image_id(&r2)),
+            Some(id2),
+            "trim_caches must keep currently visible image cached without flicker"
+        );
+        assert!(
+            in_atlas(cx, id2),
+            "trim_caches must keep currently visible image in sprite atlas"
+        );
+        assert!(
+            crate::image_loader::cached_bytes("https://trim.test/cold.png").is_none(),
+            "trim_caches must clear cold encoded byte cache"
+        );
+
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
     }
 }
