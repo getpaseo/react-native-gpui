@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -12,12 +13,14 @@ namespace rngpui {
 
 // Queries the OS for all IPv4/IPv6 addresses currently assigned to up and
 // running interfaces (IFF_UP && IFF_RUNNING on macOS/Linux; IfOperStatusUp on
-// Windows), normalized via facebook::react::normalizeIpAddress().
-std::set<facebook::react::IpAddress> queryOsUpRunningInterfaceAddresses();
+// Windows), normalized via facebook::react::normalizeIpAddress(). Returns
+// std::nullopt if the OS query fails so callers avoid false socket aborts.
+std::optional<std::set<facebook::react::IpAddress>>
+queryOsUpRunningInterfaceAddresses();
 
 // Platform OS watcher that invokes `onChange` whenever the OS reports an IP or
-// interface change. `stop()` must stop and join any background thread before
-// returning.
+// interface change. `stop()` must stop and join any background thread or drain
+// in-flight OS callbacks before returning.
 class OsNetworkWatcher {
  public:
   virtual ~OsNetworkWatcher() = default;
@@ -34,9 +37,6 @@ class NetworkChangeNotifier;
 class NetworkChangeRegistration {
  public:
   NetworkChangeRegistration() = default;
-  NetworkChangeRegistration(
-      NetworkChangeNotifier* notifier,
-      uint64_t id) noexcept;
   ~NetworkChangeRegistration();
 
   NetworkChangeRegistration(const NetworkChangeRegistration&) = delete;
@@ -49,32 +49,42 @@ class NetworkChangeRegistration {
   void reset();
 
  private:
+  friend class NetworkChangeNotifier;
+
+  NetworkChangeRegistration(
+      NetworkChangeNotifier* notifier,
+      uint64_t id) noexcept;
+
   NetworkChangeNotifier* notifier_{nullptr};
   uint64_t id_{0};
 };
 
-// Reference-counted, host-managed OS network change coordinator.
-// First registered host starts the OS watcher thread; last host unregistration
-// stops and joins it cleanly. Zero anti-churn filtering, zero snapshot diff,
-// zero native debounce timer.
+// Reference-counted, host-managed OS network change and sleep/wake coordinator.
+// First registered host starts the OS watcher; last host unregistration stops
+// and joins it cleanly. Zero anti-churn filtering, zero snapshot diff, zero
+// native debounce timer.
 class NetworkChangeNotifier {
  public:
-  using AddressProvider = std::function<std::set<facebook::react::IpAddress>()>;
+  using AddressProvider =
+      std::function<std::optional<std::set<facebook::react::IpAddress>>()>;
   using WatcherFactory = std::function<std::unique_ptr<OsNetworkWatcher>()>;
   using SocketChangeHandler =
       std::function<void(const std::set<facebook::react::IpAddress>&)>;
+  using SleepHandler = std::function<void()>;
 
   NetworkChangeNotifier();
   NetworkChangeNotifier(
       AddressProvider addressProvider,
       WatcherFactory watcherFactory,
-      SocketChangeHandler socketChangeHandler);
+      SocketChangeHandler socketChangeHandler = nullptr,
+      SleepHandler sleepHandler = nullptr);
   ~NetworkChangeNotifier();
 
   NetworkChangeNotifier(const NetworkChangeNotifier&) = delete;
   NetworkChangeNotifier& operator=(const NetworkChangeNotifier&) = delete;
 
-  // Process-wide shared notifier used by GpuiHost instances.
+  // Process-wide shared notifier used by GpuiHost instances and system
+  // sleep/wake FFI hooks.
   static NetworkChangeNotifier& shared();
 
   // Registers a host callback to emit "networkDidChange". Starts the OS
@@ -82,10 +92,11 @@ class NetworkChangeNotifier {
   std::unique_ptr<NetworkChangeRegistration> registerHost(
       std::function<void()> onNetworkDidChange);
 
-  // Handles a raw OS network-change notification: queries current up/running
-  // interface addresses, forwards them to the WebSocket registry handler, and
-  // notifies every active registered host.
-  void handleRawNetworkChange();
+  // Aborts all live non-loopback WebSockets with "System suspended".
+  void notifySystemSleep();
+
+  // Emits "networkDidChange" to every active registered host after wake.
+  void notifySystemWake();
 
  private:
   friend class NetworkChangeRegistration;
@@ -97,11 +108,14 @@ class NetworkChangeNotifier {
     std::function<void()> onNetworkDidChange;
   };
 
+  void handleRawNetworkChange();
+  void notifyAllHosts();
   void unregisterHost(uint64_t id);
 
   AddressProvider addressProvider_;
   WatcherFactory watcherFactory_;
   SocketChangeHandler socketChangeHandler_;
+  SleepHandler sleepHandler_;
 
   std::mutex watcherMutex_;
   std::unique_ptr<OsNetworkWatcher> watcher_;

@@ -40,9 +40,6 @@ bool isLoopbackHostname(std::string_view hostname) noexcept;
 
 class WebSocketClient : public IWebSocketClient {
  public:
-  using LoopbackAddressPredicate = std::function<bool(const IpAddress &)>;
-  using LoopbackHostnamePredicate = std::function<bool(std::string_view)>;
-
   struct Timeouts {
     std::chrono::milliseconds connect{std::chrono::seconds{30}};
     std::chrono::milliseconds close{std::chrono::seconds{3}};
@@ -85,18 +82,14 @@ class WebSocketClient : public IWebSocketClient {
   // `liveAddresses`. Non-loopback sockets whose local endpoint is absent from
   // `liveAddresses` (or that have no local endpoint yet) abort with
   // "Network changed" (`failed` if not yet open, `closed(1006, ...)` if open).
-  static void notifyNetworkChanged(
-      const std::set<IpAddress> &liveAddresses,
-      LoopbackAddressPredicate isLoopbackAddr = nullptr,
-      LoopbackHostnamePredicate isLoopbackHost = nullptr);
+  static void notifyNetworkChanged(const std::set<IpAddress> &liveAddresses);
 
   // Aborts every live non-loopback socket on its own io_context thread with
   // "System suspended" (`failed` if not yet open, `closed(1006, ...)` if open).
-  static void notifySystemSleep(
-      LoopbackAddressPredicate isLoopbackAddr = nullptr,
-      LoopbackHostnamePredicate isLoopbackHost = nullptr);
+  static void notifySystemSleep();
 
  private:
+  friend struct WebSocketClientTestAccess;
   struct Impl;
 
   // Shared with the detached I/O thread, which can outlive the client while a

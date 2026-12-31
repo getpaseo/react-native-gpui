@@ -701,8 +701,6 @@ pub mod ffi {
         fn set_app_state(self: Pin<&mut GpuiHost>, state: &str);
         fn start_accessibility_observing(self: &GpuiHost);
         fn emit_memory_warning(self: &GpuiHost);
-        fn notify_system_sleep(self: &GpuiHost);
-        fn notify_system_wake(self: &GpuiHost);
         fn set_window_metrics(self: Pin<&mut GpuiHost>, width: f32, height: f32, scale: f32);
         fn set_display_metrics(
             self: Pin<&mut GpuiHost>,
@@ -746,6 +744,8 @@ pub mod ffi {
         fn rn_gpui_cpu_profiler_supported() -> bool;
         fn rn_gpui_cpu_profiler_start(title: &str, sampling_interval_us: i32) -> bool;
         fn rn_gpui_cpu_profiler_stop(request_id: u64, title: &str);
+        fn rn_gpui_notify_system_sleep();
+        fn rn_gpui_notify_system_wake();
     }
 }
 

@@ -1106,12 +1106,12 @@ void GpuiHost::emit_network_did_change() const {
   reactHost_->emitDeviceEvent(folly::dynamic::array("networkDidChange"));
 }
 
-void GpuiHost::notify_system_sleep() const {
-  facebook::react::WebSocketClient::notifySystemSleep();
+void rn_gpui_notify_system_sleep() {
+  NetworkChangeNotifier::shared().notifySystemSleep();
 }
 
-void GpuiHost::notify_system_wake() const {
-  emit_network_did_change();
+void rn_gpui_notify_system_wake() {
+  NetworkChangeNotifier::shared().notifySystemWake();
 }
 
 void GpuiHost::notify_engine_memory_pressure(bool critical) const {

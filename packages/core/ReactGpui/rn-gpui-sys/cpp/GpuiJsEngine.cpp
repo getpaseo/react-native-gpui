@@ -9,7 +9,7 @@ std::mutex& registryMutex() {
   return mutex;
 }
 
-std::vector<GpuiJsEngine>& registry() {
+std::vector<GpuiJsEngine>& engineRegistry() {
   static std::vector<GpuiJsEngine> engines;
   return engines;
 }
@@ -73,11 +73,11 @@ void registerJsEngine(GpuiJsEngine engine) {
         "JS engine '" + engine.info.name + "' has no runtime factory");
   }
   std::lock_guard<std::mutex> lock(registryMutex());
-  if (findEngine(registry(), engine.info.name) != nullptr) {
+  if (findEngine(engineRegistry(), engine.info.name) != nullptr) {
     throw std::invalid_argument(
         "duplicate JS engine '" + engine.info.name + "'");
   }
-  registry().push_back(std::move(engine));
+  engineRegistry().push_back(std::move(engine));
 }
 
 void selectJsEngine(std::string_view name) {
@@ -86,15 +86,15 @@ void selectJsEngine(std::string_view name) {
     selection().clear();
     return;
   }
-  if (findEngine(registry(), name) == nullptr) {
-    throwUnknownEngine(std::string(name), registry());
+  if (findEngine(engineRegistry(), name) == nullptr) {
+    throwUnknownEngine(std::string(name), engineRegistry());
   }
   selection() = std::string(name);
 }
 
 const GpuiJsEngine& activeJsEngine() {
   std::lock_guard<std::mutex> lock(registryMutex());
-  const auto& engines = registry();
+  const auto& engines = engineRegistry();
   if (engines.empty()) {
     throwNoEngine();
   }
@@ -115,8 +115,8 @@ const GpuiJsEngine& activeJsEngine() {
 std::vector<GpuiJsEngineInfo> registeredJsEngines() {
   std::lock_guard<std::mutex> lock(registryMutex());
   std::vector<GpuiJsEngineInfo> infos;
-  infos.reserve(registry().size());
-  for (const auto& engine : registry()) {
+  infos.reserve(engineRegistry().size());
+  for (const auto& engine : engineRegistry()) {
     infos.push_back(engine.info);
   }
   return infos;

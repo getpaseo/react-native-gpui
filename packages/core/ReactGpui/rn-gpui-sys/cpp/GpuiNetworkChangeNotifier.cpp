@@ -2,10 +2,11 @@
 
 #if defined(_WIN32)
 // clang-format off
-// winsock2.h must precede windows.h, iphlpapi.h, and glog/logging.h on Windows.
+// winsock2.h must precede windows.h, iphlpapi.h, netioapi.h, and glog/logging.h.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 #include <windows.h>
 // clang-format on
 #elif defined(__APPLE__)
@@ -140,9 +141,10 @@ class MacOsNetworkWatcher final : public OsNetworkWatcher {
         kCFAllocatorDefault, keyValues, 2, &kCFTypeArrayCallBacks);
     const void* patternValues[] = {
         CFSTR("State:/Network/Interface/[^/]+/IPv[46]"),
+        CFSTR("State:/Network/Interface/[^/]+/Link"),
     };
     CFArrayRef patterns = CFArrayCreate(
-        kCFAllocatorDefault, patternValues, 1, &kCFTypeArrayCallBacks);
+        kCFAllocatorDefault, patternValues, 2, &kCFTypeArrayCallBacks);
     const Boolean subscribed =
         SCDynamicStoreSetNotificationKeys(store, keys, patterns);
     CFRelease(keys);
@@ -318,14 +320,18 @@ class LinuxOsNetworkWatcher final : public OsNetworkWatcher {
           (fds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0) {
         break;
       }
-      if ((fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      if ((fds[0].revents & (POLLHUP | POLLNVAL)) != 0) {
+        LOG(WARNING) << "[gpui-net] netlink socket closed or invalid";
         break;
       }
-      if ((fds[0].revents & POLLIN) == 0) {
+      // Netlink overrun (ENOBUFS) surfaces as POLLERR on Linux; enter recv()
+      // to clear the error and report a network change rather than exiting.
+      if ((fds[0].revents & (POLLIN | POLLERR)) == 0) {
         continue;
       }
 
       bool relevantChange = false;
+      bool fatalError = false;
       for (;;) {
         const ssize_t bytesRead =
             ::recv(netlinkFd_, buffer, sizeof(buffer), MSG_DONTWAIT);
@@ -340,6 +346,9 @@ class LinuxOsNetworkWatcher final : public OsNetworkWatcher {
             relevantChange = true;
             continue;
           }
+          LOG(WARNING) << "[gpui-net] netlink recv failed: "
+                       << std::strerror(errno);
+          fatalError = true;
           break;
         }
         if (bytesRead == 0) {
@@ -362,6 +371,9 @@ class LinuxOsNetworkWatcher final : public OsNetworkWatcher {
           onChange_) {
         onChange_();
       }
+      if (fatalError) {
+        break;
+      }
     }
   }
 
@@ -383,84 +395,46 @@ class WindowsOsNetworkWatcher final : public OsNetworkWatcher {
   void start(std::function<void()> onChange) override {
     onChange_ = std::move(onChange);
     stopRequested_.store(false, std::memory_order_release);
-    stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (stopEvent_ == nullptr) {
-      LOG(WARNING) << "[gpui-net] CreateEventW(stop) failed: "
-                   << GetLastError();
-      return;
+    // NotifyUnicastIpAddressChange(AF_UNSPEC) watches both IPv4 and IPv6
+    // unicast address additions, removals, and updates; CancelMibChangeNotify2
+    // synchronously drains any in-flight callback on stop().
+    const NETIO_STATUS status = NotifyUnicastIpAddressChange(
+        AF_UNSPEC,
+        &WindowsOsNetworkWatcher::onUnicastIpChange,
+        this,
+        FALSE,
+        &notifyHandle_);
+    if (status != ERROR_SUCCESS) {
+      LOG(WARNING) << "[gpui-net] NotifyUnicastIpAddressChange failed: "
+                   << status;
+      notifyHandle_ = nullptr;
     }
-    thread_ = std::thread([this] { run(); });
   }
 
   void stop() override {
     stopRequested_.store(true, std::memory_order_release);
-    if (stopEvent_ != nullptr) {
-      SetEvent(stopEvent_);
-    }
-    if (thread_.joinable()) {
-      thread_.join();
-    }
-    if (stopEvent_ != nullptr) {
-      CloseHandle(stopEvent_);
-      stopEvent_ = nullptr;
+    if (notifyHandle_ != nullptr) {
+      CancelMibChangeNotify2(notifyHandle_);
+      notifyHandle_ = nullptr;
     }
   }
 
  private:
-  void run() {
-    HANDLE changeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (changeEvent == nullptr) {
-      LOG(WARNING) << "[gpui-net] CreateEventW(change) failed: "
-                   << GetLastError();
-      return;
+  static VOID NETIOAPI_API_ onUnicastIpChange(
+      PVOID callerContext,
+      PMIB_UNICASTIPADDRESS_ROW /*row*/,
+      MIB_NOTIFICATION_TYPE /*notificationType*/) {
+    auto* self = static_cast<WindowsOsNetworkWatcher*>(callerContext);
+    if (self != nullptr &&
+        !self->stopRequested_.load(std::memory_order_acquire) &&
+        self->onChange_) {
+      self->onChange_();
     }
-
-    OVERLAPPED overlapped{};
-    overlapped.hEvent = changeEvent;
-
-    while (!stopRequested_.load(std::memory_order_acquire)) {
-      ResetEvent(changeEvent);
-      HANDLE notifyHandle = nullptr;
-      const DWORD status = NotifyAddrChange(&notifyHandle, &overlapped);
-      if (status == ERROR_SUCCESS) {
-        if (!stopRequested_.load(std::memory_order_acquire) && onChange_) {
-          onChange_();
-        }
-        continue;
-      }
-      if (status != ERROR_IO_PENDING) {
-        LOG(WARNING) << "[gpui-net] NotifyAddrChange failed: " << status;
-        break;
-      }
-
-      HANDLE waitHandles[2] = {stopEvent_, changeEvent};
-      const DWORD waitResult =
-          WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
-      if (waitResult == WAIT_OBJECT_0) {
-        CancelIPChangeNotify(&overlapped);
-        break;
-      }
-      if (waitResult == WAIT_OBJECT_0 + 1) {
-        if (stopRequested_.load(std::memory_order_acquire) ||
-            WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) {
-          break;
-        }
-        if (onChange_) {
-          onChange_();
-        }
-        continue;
-      }
-      CancelIPChangeNotify(&overlapped);
-      break;
-    }
-
-    CloseHandle(changeEvent);
   }
 
   std::function<void()> onChange_;
   std::atomic<bool> stopRequested_{false};
-  HANDLE stopEvent_{nullptr};
-  std::thread thread_;
+  HANDLE notifyHandle_{nullptr};
 };
 
 #else
@@ -473,15 +447,27 @@ class NoopOsNetworkWatcher final : public OsNetworkWatcher {
 
 #endif
 
+NetworkChangeNotifier::SocketChangeHandler defaultSocketChangeHandler() {
+  return [](const std::set<IpAddress>& addresses) {
+    facebook::react::WebSocketClient::notifyNetworkChanged(addresses);
+  };
+}
+
+NetworkChangeNotifier::SleepHandler defaultSleepHandler() {
+  return [] { facebook::react::WebSocketClient::notifySystemSleep(); };
+}
+
 } // namespace
 
-std::set<facebook::react::IpAddress> queryOsUpRunningInterfaceAddresses() {
+std::optional<std::set<facebook::react::IpAddress>>
+queryOsUpRunningInterfaceAddresses() {
   std::set<facebook::react::IpAddress> addresses;
 
 #if defined(__APPLE__) || defined(__linux__)
   ifaddrs* head = nullptr;
-  if (::getifaddrs(&head) != 0 || head == nullptr) {
-    return addresses;
+  if (::getifaddrs(&head) != 0) {
+    LOG(WARNING) << "[gpui-net] getifaddrs failed: " << std::strerror(errno);
+    return std::nullopt;
   }
   for (const ifaddrs* cursor = head; cursor != nullptr;
        cursor = cursor->ifa_next) {
@@ -514,8 +500,12 @@ std::set<facebook::react::IpAddress> queryOsUpRunningInterfaceAddresses() {
         reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()),
         &bufferSize);
   }
-  if (status != ERROR_SUCCESS) {
+  if (status == ERROR_NO_DATA) {
     return addresses;
+  }
+  if (status != ERROR_SUCCESS) {
+    LOG(WARNING) << "[gpui-net] GetAdaptersAddresses failed: " << status;
+    return std::nullopt;
   }
   const auto* adapter =
       reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buffer.data());
@@ -591,20 +581,35 @@ void NetworkChangeRegistration::reset() {
 NetworkChangeNotifier::NetworkChangeNotifier()
     : NetworkChangeNotifier(
           &queryOsUpRunningInterfaceAddresses,
-          &createOsNetworkWatcher,
-          [](const std::set<facebook::react::IpAddress>& addresses) {
-            facebook::react::WebSocketClient::notifyNetworkChanged(addresses);
-          }) {}
+          &createOsNetworkWatcher) {}
 
 NetworkChangeNotifier::NetworkChangeNotifier(
     AddressProvider addressProvider,
     WatcherFactory watcherFactory,
-    SocketChangeHandler socketChangeHandler)
+    SocketChangeHandler socketChangeHandler,
+    SleepHandler sleepHandler)
     : addressProvider_(std::move(addressProvider)),
       watcherFactory_(std::move(watcherFactory)),
-      socketChangeHandler_(std::move(socketChangeHandler)) {}
+      socketChangeHandler_(std::move(socketChangeHandler)),
+      sleepHandler_(std::move(sleepHandler)) {
+  if (!socketChangeHandler_) {
+    socketChangeHandler_ = defaultSocketChangeHandler();
+  }
+  if (!sleepHandler_) {
+    sleepHandler_ = defaultSleepHandler();
+  }
+}
 
 NetworkChangeNotifier::~NetworkChangeNotifier() {
+  // Stop the watcher first so no new OS callbacks arrive while listeners are
+  // being torn down.
+  {
+    std::lock_guard<std::mutex> watcherLock(watcherMutex_);
+    if (watcher_) {
+      watcher_->stop();
+      watcher_.reset();
+    }
+  }
   std::vector<std::shared_ptr<ListenerEntry>> remaining;
   {
     std::lock_guard<std::mutex> lock(listenersMutex_);
@@ -614,11 +619,6 @@ NetworkChangeNotifier::~NetworkChangeNotifier() {
     std::lock_guard<std::mutex> callLock(entry->callMutex);
     entry->active = false;
     entry->onNetworkDidChange = nullptr;
-  }
-  std::lock_guard<std::mutex> watcherLock(watcherMutex_);
-  if (watcher_) {
-    watcher_->stop();
-    watcher_.reset();
   }
 }
 
@@ -645,7 +645,8 @@ std::unique_ptr<NetworkChangeRegistration> NetworkChangeNotifier::registerHost(
       watcher_->start([this] { handleRawNetworkChange(); });
     }
   }
-  return std::make_unique<NetworkChangeRegistration>(this, assignedId);
+  return std::unique_ptr<NetworkChangeRegistration>(
+      new NetworkChangeRegistration(this, assignedId));
 }
 
 void NetworkChangeNotifier::unregisterHost(uint64_t id) {
@@ -683,14 +684,7 @@ void NetworkChangeNotifier::unregisterHost(uint64_t id) {
   }
 }
 
-void NetworkChangeNotifier::handleRawNetworkChange() {
-  const auto liveAddresses = addressProvider_
-      ? addressProvider_()
-      : queryOsUpRunningInterfaceAddresses();
-  if (socketChangeHandler_) {
-    socketChangeHandler_(liveAddresses);
-  }
-
+void NetworkChangeNotifier::notifyAllHosts() {
   std::vector<std::shared_ptr<ListenerEntry>> snapshot;
   {
     std::lock_guard<std::mutex> listenersLock(listenersMutex_);
@@ -702,6 +696,26 @@ void NetworkChangeNotifier::handleRawNetworkChange() {
       entry->onNetworkDidChange();
     }
   }
+}
+
+void NetworkChangeNotifier::handleRawNetworkChange() {
+  const auto liveAddresses = addressProvider_
+      ? addressProvider_()
+      : queryOsUpRunningInterfaceAddresses();
+  if (liveAddresses.has_value() && socketChangeHandler_) {
+    socketChangeHandler_(*liveAddresses);
+  }
+  notifyAllHosts();
+}
+
+void NetworkChangeNotifier::notifySystemSleep() {
+  if (sleepHandler_) {
+    sleepHandler_();
+  }
+}
+
+void NetworkChangeNotifier::notifySystemWake() {
+  notifyAllHosts();
 }
 
 } // namespace rngpui

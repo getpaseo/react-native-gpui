@@ -6,6 +6,7 @@
  */
 
 #include "WebSocketClient.h"
+#include "WebSocketClientTestAccess.h"
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -239,15 +240,11 @@ struct WebSocketClient::Impl final : public std::enable_shared_from_this<Impl> {
   void startClose(uint16_t code, const std::string& reason);
   void sendClose();
   void abort();
+  void abortWithReason(const std::string& reason);
   void closed(uint16_t code, const std::string& reason);
   void shutDown();
-  void handleNetworkChange(
-      const std::set<IpAddress>& normalizedLiveAddresses,
-      const LoopbackAddressPredicate& isLoopbackAddr,
-      const LoopbackHostnamePredicate& isLoopbackHost);
-  void handleSystemSleep(
-      const LoopbackAddressPredicate& isLoopbackAddr,
-      const LoopbackHostnamePredicate& isLoopbackHost);
+  void handleNetworkChange(const std::set<IpAddress>& normalizedLiveAddresses);
+  void handleSystemSleep();
 
   // Runs `callback` unless the client is being destroyed. `~WebSocketClient()`
   // locks the same mutex and clears callbacks, so no callback runs after it
@@ -310,6 +307,40 @@ struct LiveRegistryStorage {
 LiveRegistryStorage& liveRegistryStorage() {
   static auto* storage = new LiveRegistryStorage();
   return *storage;
+}
+
+using LoopbackAddressFn = std::function<bool(const IpAddress&)>;
+using LoopbackHostnameFn = std::function<bool(std::string_view)>;
+
+struct LoopbackPolicyOverrides {
+  std::mutex mutex;
+  LoopbackAddressFn isLoopbackAddr;
+  LoopbackHostnameFn isLoopbackHost;
+};
+
+LoopbackPolicyOverrides& loopbackPolicyOverrides() {
+  static auto* overrides = new LoopbackPolicyOverrides();
+  return *overrides;
+}
+
+bool classifyLoopbackAddress(const IpAddress& address) {
+  LoopbackAddressFn overrideFn;
+  {
+    auto& overrides = loopbackPolicyOverrides();
+    std::lock_guard<std::mutex> lock(overrides.mutex);
+    overrideFn = overrides.isLoopbackAddr;
+  }
+  return overrideFn ? overrideFn(address) : isLoopbackAddress(address);
+}
+
+bool classifyLoopbackHostname(std::string_view hostname) {
+  LoopbackHostnameFn overrideFn;
+  {
+    auto& overrides = loopbackPolicyOverrides();
+    std::lock_guard<std::mutex> lock(overrides.mutex);
+    overrideFn = overrides.isLoopbackHost;
+  }
+  return overrideFn ? overrideFn(hostname) : isLoopbackHostname(hostname);
 }
 
 } // namespace
@@ -838,6 +869,14 @@ void WebSocketClient::Impl::abort() {
   shutDown();
 }
 
+void WebSocketClient::Impl::abortWithReason(const std::string& reason) {
+  if (!isOpen_) {
+    failed(reason);
+  } else {
+    closed(1006, reason);
+  }
+}
+
 void WebSocketClient::Impl::closed(uint16_t code, const std::string& reason) {
   if (isClosed_) {
     return;
@@ -865,63 +904,91 @@ void WebSocketClient::Impl::shutDown() {
 }
 
 void WebSocketClient::Impl::handleNetworkChange(
-    const std::set<IpAddress>& normalizedLiveAddresses,
-    const LoopbackAddressPredicate& isLoopbackAddr,
-    const LoopbackHostnamePredicate& isLoopbackHost) {
+    const std::set<IpAddress>& normalizedLiveAddresses) {
   if (isClosing_ || isClosed_ || isDetached()) {
     return;
   }
   if (!localEndpointAddress_.has_value()) {
     const std::string hostname = uri_ ? uri_->hostname() : std::string{};
-    const bool loopback = isLoopbackHost
-        ? isLoopbackHost(hostname)
-        : isLoopbackHostname(hostname);
-    if (!loopback) {
-      failed("Network changed");
+    if (!classifyLoopbackHostname(hostname)) {
+      abortWithReason("Network changed");
     }
     return;
   }
-  const bool loopback = isLoopbackAddr
-      ? isLoopbackAddr(*localEndpointAddress_)
-      : isLoopbackAddress(*localEndpointAddress_);
-  if (loopback) {
+  if (classifyLoopbackAddress(*localEndpointAddress_)) {
     return;
   }
   if (normalizedLiveAddresses.contains(*localEndpointAddress_)) {
     return;
   }
-  if (!isOpen_) {
-    failed("Network changed");
-  } else {
-    closed(1006, "Network changed");
-  }
+  abortWithReason("Network changed");
 }
 
-void WebSocketClient::Impl::handleSystemSleep(
-    const LoopbackAddressPredicate& isLoopbackAddr,
-    const LoopbackHostnamePredicate& isLoopbackHost) {
+void WebSocketClient::Impl::handleSystemSleep() {
   if (isClosing_ || isClosed_ || isDetached()) {
     return;
   }
-  bool loopback = false;
-  if (localEndpointAddress_.has_value()) {
-    loopback = isLoopbackAddr
-        ? isLoopbackAddr(*localEndpointAddress_)
-        : isLoopbackAddress(*localEndpointAddress_);
-  } else {
-    const std::string hostname = uri_ ? uri_->hostname() : std::string{};
-    loopback = isLoopbackHost
-        ? isLoopbackHost(hostname)
-        : isLoopbackHostname(hostname);
-  }
+  const bool loopback = localEndpointAddress_.has_value()
+      ? classifyLoopbackAddress(*localEndpointAddress_)
+      : classifyLoopbackHostname(uri_ ? uri_->hostname() : std::string{});
   if (loopback) {
     return;
   }
-  if (!isOpen_) {
-    failed("System suspended");
-  } else {
-    closed(1006, "System suspended");
+  abortWithReason("System suspended");
+}
+
+void WebSocketClientTestAccess::setLoopbackOverrides(
+    LoopbackAddressFn isLoopbackAddr,
+    LoopbackHostnameFn isLoopbackHost) {
+  auto& overrides = loopbackPolicyOverrides();
+  std::lock_guard<std::mutex> lock(overrides.mutex);
+  overrides.isLoopbackAddr = std::move(isLoopbackAddr);
+  overrides.isLoopbackHost = std::move(isLoopbackHost);
+}
+
+void WebSocketClientTestAccess::clearLoopbackOverrides() {
+  setLoopbackOverrides(nullptr, nullptr);
+}
+
+void WebSocketClientTestAccess::simulatePhaseAndHandleNetworkChange(
+    WebSocketClient& client,
+    const std::string& url,
+    bool isOpen,
+    std::optional<IpAddress> localEndpoint,
+    WebSocketClient::OnConnectCallback onConnect,
+    const std::set<IpAddress>& liveAddresses) {
+  {
+    std::lock_guard<std::recursive_mutex> lock(client.impl_->callbacksMutex_);
+    client.impl_->onConnectCallback_ = std::move(onConnect);
   }
+  client.impl_->uri_ = folly::Uri{url};
+  client.impl_->isOpen_ = isOpen;
+  client.impl_->localEndpointAddress_ = localEndpoint.has_value()
+      ? std::optional<IpAddress>(normalizeIpAddress(*localEndpoint))
+      : std::nullopt;
+  std::set<IpAddress> normalized;
+  for (const auto& addr : liveAddresses) {
+    normalized.insert(normalizeIpAddress(addr));
+  }
+  client.impl_->handleNetworkChange(normalized);
+}
+
+void WebSocketClientTestAccess::simulatePhaseAndHandleSystemSleep(
+    WebSocketClient& client,
+    const std::string& url,
+    bool isOpen,
+    std::optional<IpAddress> localEndpoint,
+    WebSocketClient::OnConnectCallback onConnect) {
+  {
+    std::lock_guard<std::recursive_mutex> lock(client.impl_->callbacksMutex_);
+    client.impl_->onConnectCallback_ = std::move(onConnect);
+  }
+  client.impl_->uri_ = folly::Uri{url};
+  client.impl_->isOpen_ = isOpen;
+  client.impl_->localEndpointAddress_ = localEndpoint.has_value()
+      ? std::optional<IpAddress>(normalizeIpAddress(*localEndpoint))
+      : std::nullopt;
+  client.impl_->handleSystemSleep();
 }
 
 WebSocketClientFactory getWebSocketClientFactory() {
@@ -953,20 +1020,22 @@ IpAddress normalizeIpAddress(const IpAddress& address) noexcept {
   }
 
   result = address;
-#if defined(__APPLE__)
-  // On macOS, KAME encodes the interface scope index in bytes 2..3 of
-  // link-local IPv6 addresses (fe80::/10) with sin6_scope_id == 0.
+  // KAME (macOS/BSD) encodes the interface scope index in bytes 2..3 of
+  // link-local IPv6 addresses (fe80::/10) with sin6_scope_id == 0. Standard
+  // RFC 4291 link-local addresses keep bytes 2..7 zero, so decoding embedded
+  // scope here is safe across platforms and testable everywhere.
   if (result.bytes[0] == 0xfe && (result.bytes[1] & 0xc0) == 0x80) {
     const uint32_t embeddedScope =
         (static_cast<uint32_t>(result.bytes[2]) << 8) |
         static_cast<uint32_t>(result.bytes[3]);
-    result.bytes[2] = 0;
-    result.bytes[3] = 0;
-    if (result.scopeId == 0 && embeddedScope != 0) {
-      result.scopeId = embeddedScope;
+    if (embeddedScope != 0) {
+      result.bytes[2] = 0;
+      result.bytes[3] = 0;
+      if (result.scopeId == 0) {
+        result.scopeId = embeddedScope;
+      }
     }
   }
-#endif
   return result;
 }
 
@@ -1030,29 +1099,23 @@ bool isLoopbackHostname(std::string_view hostname) noexcept {
 }
 
 void WebSocketClient::notifyNetworkChanged(
-    const std::set<IpAddress>& liveAddresses,
-    LoopbackAddressPredicate isLoopbackAddr,
-    LoopbackHostnamePredicate isLoopbackHost) {
+    const std::set<IpAddress>& liveAddresses) {
   auto normalized = std::make_shared<std::set<IpAddress>>();
   for (const auto& addr : liveAddresses) {
     normalized->insert(normalizeIpAddress(addr));
   }
   auto live = Impl::snapshotLive();
   for (const auto& impl : live) {
-    impl->post([normalized, isLoopbackAddr, isLoopbackHost](Impl& self) {
-      self.handleNetworkChange(*normalized, isLoopbackAddr, isLoopbackHost);
+    impl->post([normalized](Impl& self) {
+      self.handleNetworkChange(*normalized);
     });
   }
 }
 
-void WebSocketClient::notifySystemSleep(
-    LoopbackAddressPredicate isLoopbackAddr,
-    LoopbackHostnamePredicate isLoopbackHost) {
+void WebSocketClient::notifySystemSleep() {
   auto live = Impl::snapshotLive();
   for (const auto& impl : live) {
-    impl->post([isLoopbackAddr, isLoopbackHost](Impl& self) {
-      self.handleSystemSleep(isLoopbackAddr, isLoopbackHost);
-    });
+    impl->post([](Impl& self) { self.handleSystemSleep(); });
   }
 }
 

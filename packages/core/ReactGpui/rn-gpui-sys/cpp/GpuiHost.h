@@ -97,8 +97,6 @@ class GpuiHost {
   void start_accessibility_observing() const;
   void emit_memory_warning() const;
   void emit_network_did_change() const;
-  void notify_system_sleep() const;
-  void notify_system_wake() const;
   void notify_engine_memory_pressure(bool critical) const;
   void set_window_top_inset(float top);
   void set_system_appearance(rust::Str appearance);
@@ -194,4 +192,8 @@ void rn_gpui_cdp_inspector_disconnect(uint64_t clientId);
 bool rn_gpui_cpu_profiler_supported();
 bool rn_gpui_cpu_profiler_start(rust::Str title, int32_t samplingIntervalUs);
 void rn_gpui_cpu_profiler_stop(uint64_t requestId, rust::Str title);
+/// Process-level system sleep and wake notifications forwarded from GPUI to
+/// the shared NetworkChangeNotifier and live WebSocket registry.
+void rn_gpui_notify_system_sleep();
+void rn_gpui_notify_system_wake();
 } // namespace rngpui
