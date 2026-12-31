@@ -221,7 +221,7 @@ static void testWorkletRuntime(jsi::Runtime& mainRuntime) {
   std::unique_ptr<jsi::Runtime> workletRt;
   std::thread([&] {
     workletRt =
-        rngpui::v8engine::makeV8WorkletRuntime(/*enableMicrotaskQueue=*/true);
+        rngpui::v8engine::makeV8SecondaryRuntime(/*enableMicrotaskQueue=*/true);
   }).join();
   EXPECT(workletRt != nullptr);
   EXPECT(!workletRt->isInspectable());
@@ -431,8 +431,8 @@ static void testWorkletRuntime(jsi::Runtime& mainRuntime) {
   // enableMicrotaskQueue = false: Promises auto-drain at script exit without
   // needing explicit drainMicrotasks(), and drainMicrotasks() remains safe.
   {
-    auto autoRt =
-        rngpui::v8engine::makeV8WorkletRuntime(/*enableMicrotaskQueue=*/false);
+    auto autoRt = rngpui::v8engine::makeV8SecondaryRuntime(
+        /*enableMicrotaskQueue=*/false);
     EXPECT(!autoRt->isInspectable());
     eval(
         *autoRt,
@@ -450,8 +450,8 @@ static void testWorkletRuntime(jsi::Runtime& mainRuntime) {
     auto stateDone = std::make_shared<std::atomic<int>>(0);
     auto dataDone = std::make_shared<std::atomic<int>>(0);
     {
-      auto rt =
-          rngpui::v8engine::makeV8WorkletRuntime(/*enableMicrotaskQueue=*/true);
+      auto rt = rngpui::v8engine::makeV8SecondaryRuntime(
+          /*enableMicrotaskQueue=*/true);
       rt->setRuntimeData(
           sharedKey, std::make_shared<TrackedRuntimeData>(cycle, dataDone));
       rt->global().setProperty(

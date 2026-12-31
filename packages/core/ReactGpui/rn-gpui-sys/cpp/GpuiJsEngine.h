@@ -71,10 +71,10 @@ struct GpuiJsEngineInfo {
   std::string version;
 };
 
-struct WorkletRuntimeOptions {
-  // When true, microtasks queue until `drainMicrotasks()` is called (used by
-  // UI and event-loop worklet runtimes). When false, the engine may drain
-  // microtasks automatically when script execution returns.
+struct SecondaryRuntimeOptions {
+  // When true, microtasks queue until `drainMicrotasks()` is called. When
+  // false, the engine may drain microtasks automatically when script execution
+  // returns.
   bool enableMicrotaskQueue = true;
 };
 
@@ -87,13 +87,13 @@ struct GpuiJsEngine {
   std::function<std::shared_ptr<facebook::react::JSRuntimeFactory>()>
       makeRuntimeFactory;
 
-  // Optional. Creates a lightweight secondary `jsi::Runtime` for worklets
-  // (such as `react-native-worklets`), sharing the engine's process-wide
-  // platform without inspector, code cache, or full main-bundle heap sizing.
-  // When unset, callers fall back to their own runtime creation.
+  // Optional. Creates a lightweight secondary `jsi::Runtime` sharing the
+  // engine's process-wide platform without inspector, code cache, or full
+  // main-bundle heap sizing. When unset, callers fall back to their own
+  // runtime creation.
   std::function<std::unique_ptr<facebook::jsi::Runtime>(
-      const WorkletRuntimeOptions&)>
-      makeWorkletRuntime;
+      const SecondaryRuntimeOptions&)>
+      makeSecondaryRuntime;
 
   // Optional. Loading stock Node-API `.node` addons. Creating a napi_env for a
   // runtime and loading a shared library into it are VM-specific, so the

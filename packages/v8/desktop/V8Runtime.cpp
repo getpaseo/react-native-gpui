@@ -134,11 +134,11 @@ int kHostObjectMarker;
 // preserving ample headroom for large active workspaces.
 constexpr size_t kDefaultMaxOldGenerationBytes = 384ULL * 1024 * 1024;
 
-// Compact heap limits for secondary worklet isolates (e.g.
-// react-native-worklets), keeping worklet RSS small while leaving headroom for
-// animations, gestures, and debug unpackers.
-constexpr size_t kWorkletMaxOldGenerationBytes = 24ULL * 1024 * 1024;
-constexpr size_t kWorkletMaxYoungGenerationBytes = 2ULL * 1024 * 1024;
+// Compact heap limits for secondary isolates (such as background or UI
+// auxiliary runtimes), keeping RSS small while leaving headroom for animations,
+// gestures, and debug unpackers.
+constexpr size_t kSecondaryMaxOldGenerationBytes = 24ULL * 1024 * 1024;
+constexpr size_t kSecondaryMaxYoungGenerationBytes = 2ULL * 1024 * 1024;
 
 // Default external-memory estimate for a JSI NativeState attachment when no
 // explicit `setExternalMemoryPressure` has been reported on the object.
@@ -2464,10 +2464,11 @@ std::unique_ptr<jsi::Runtime> makeV8Runtime(const V8RuntimeOptions& options) {
   return std::make_unique<V8Runtime>(options);
 }
 
-std::unique_ptr<jsi::Runtime> makeV8WorkletRuntime(bool enableMicrotaskQueue) {
+std::unique_ptr<jsi::Runtime> makeV8SecondaryRuntime(
+    bool enableMicrotaskQueue) {
   return makeV8Runtime({
-      .maxOldGenerationBytes = kWorkletMaxOldGenerationBytes,
-      .maxYoungGenerationBytes = kWorkletMaxYoungGenerationBytes,
+      .maxOldGenerationBytes = kSecondaryMaxOldGenerationBytes,
+      .maxYoungGenerationBytes = kSecondaryMaxYoungGenerationBytes,
       .explicitMicrotasks = enableMicrotaskQueue,
       .allowCodeCache = false,
       .inspectable = false,

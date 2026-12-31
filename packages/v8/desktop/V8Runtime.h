@@ -34,10 +34,10 @@ struct V8RuntimeOptions {
 std::unique_ptr<facebook::jsi::Runtime> makeV8Runtime(
     const V8RuntimeOptions& options = {});
 
-// Creates a lightweight V8 runtime configured for secondary worklet execution
-// (shared process-wide V8 platform, compact old/young generation heap caps, no
+// Creates a lightweight V8 runtime configured for secondary execution (shared
+// process-wide V8 platform, compact old/young generation heap caps, no
 // inspector, no code cache, and no idle-compaction watchdog thread).
-std::unique_ptr<facebook::jsi::Runtime> makeV8WorkletRuntime(
+std::unique_ptr<facebook::jsi::Runtime> makeV8SecondaryRuntime(
     bool enableMicrotaskQueue = true);
 
 // The V8 version string, for `Platform.constants.jsEngine.version`.
