@@ -2,6 +2,8 @@
 #include "V8Runtime.h"
 #include "V8RuntimeInternal.h"
 
+#include <v8-external-memory-accounter.h>
+
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -169,6 +171,15 @@ struct Counter : jsi::HostObject {
 struct State : jsi::NativeState {
   int value;
   explicit State(int v) : value(v) {}
+};
+
+struct CountingState : jsi::NativeState {
+  std::shared_ptr<std::atomic<int>> destroyed;
+  explicit CountingState(std::shared_ptr<std::atomic<int>> d)
+      : destroyed(std::move(d)) {}
+  ~CountingState() override {
+    destroyed->fetch_add(1, std::memory_order_relaxed);
+  }
 };
 
 // TurboModule's shape: get() caches each value on a plain object whose
@@ -362,6 +373,20 @@ int main(int argc, char** argv) {
     policy.recordNotification(200000);
     EXPECT(!policy.shouldNotify({180 * MiB, 80 * MiB, 180 * MiB}, 259999));
     EXPECT(policy.shouldNotify({180 * MiB, 80 * MiB, 180 * MiB}, 260000));
+    // External memory above 32 MiB triggers even when JS heap is small.
+    EXPECT(
+        !policy.shouldNotify({90 * MiB, 60 * MiB, 90 * MiB, 20 * MiB}, 320000));
+    EXPECT(
+        !policy.shouldNotify({90 * MiB, 60 * MiB, 90 * MiB, 32 * MiB}, 320000));
+    EXPECT(
+        policy.shouldNotify({90 * MiB, 60 * MiB, 90 * MiB, 36 * MiB}, 320000));
+    // Respects cooldown after external-memory trigger.
+    EXPECT(
+        !policy.shouldNotify({90 * MiB, 60 * MiB, 90 * MiB, 64 * MiB}, 379999));
+    // Combined physical + external > 160 MiB triggers even when each alone is
+    // below its threshold (140 MiB <= 160 MiB and 24 MiB <= 32 MiB).
+    EXPECT(policy.shouldNotify(
+        {140 * MiB, 110 * MiB, 140 * MiB, 24 * MiB}, 380000));
   }
   // MemoryPressureNotification compacts garbage and idle compaction dispatches
   // cleanly onto the caller's queue without racing teardown.
@@ -467,6 +492,362 @@ int main(int argc, char** argv) {
         beforeActiveDispatched,
         afterActiveDispatched);
     EXPECT(afterActiveDispatched > beforeActiveDispatched);
+    rngpui::v8engine::enableIdleCompaction(r, nullptr, 0);
+  }
+
+  // External memory accounting via NativeState and setExternalMemoryPressure:
+  // updates V8's ExternalMemoryAccounter accurately across attach, overwrite,
+  // explicit pressure override, reset, and GC collection without drift or
+  // underflow.
+  {
+    auto getExternalBytes = [&]() -> int64_t {
+      int64_t bytes = 0;
+      rngpui::v8engine::withV8Scope(
+          r, [&](v8::Isolate* isolate, v8::Local<v8::Context>) {
+            bytes = v8::ExternalMemoryAccounter::
+                GetTotalAmountOfExternalAllocatedMemoryForTesting(isolate);
+          });
+      return bytes;
+    };
+
+    // Start from a clean GC baseline.
+    rngpui::v8engine::notifyMemoryPressure(r, true);
+    r.drainMicrotasks();
+    const int64_t baseline = getExternalBytes();
+
+    {
+      jsi::Object o1(r);
+      o1.setNativeState(r, std::make_shared<State>(1));
+      const int64_t afterAttach = getExternalBytes();
+      const int64_t defaultWeight = afterAttach - baseline;
+      EXPECT(defaultWeight >= 4096);
+      EXPECT(o1.hasNativeState<State>(r));
+
+      // Replacing NativeState must not double-count.
+      o1.setNativeState(r, std::make_shared<State>(2));
+      EXPECT(getExternalBytes() == afterAttach);
+      EXPECT(o1.getNativeState<State>(r)->value == 2);
+
+      // Explicit setExternalMemoryPressure supersedes default weight.
+      o1.setExternalMemoryPressure(r, 32768);
+      EXPECT(getExternalBytes() == baseline + 32768);
+
+      // Lowering explicit pressure adjusts downward accurately.
+      o1.setExternalMemoryPressure(r, 4096);
+      EXPECT(getExternalBytes() == baseline + 4096);
+
+      // Clearing NativeState clears hasNativeState but preserves explicit
+      // pressure until overwritten or collected.
+      o1.setNativeState(r, nullptr);
+      EXPECT(!o1.hasNativeState(r));
+      EXPECT(getExternalBytes() == baseline + 4096);
+
+      o1.setExternalMemoryPressure(r, 0);
+      EXPECT(getExternalBytes() == baseline);
+
+      // Reverse order: setExternalMemoryPressure before setNativeState must
+      // not expose hasNativeState early and must not double-count later.
+      jsi::Object o2(r);
+      o2.setExternalMemoryPressure(r, 16384);
+      EXPECT(!o2.hasNativeState(r));
+      EXPECT(getExternalBytes() == baseline + 16384);
+      o2.setNativeState(r, std::make_shared<State>(3));
+      EXPECT(o2.hasNativeState<State>(r));
+      EXPECT(getExternalBytes() == baseline + 16384);
+
+      // Clearing default-weighted NativeState returns accounting to baseline.
+      jsi::Object o3(r);
+      o3.setNativeState(r, std::make_shared<State>(4));
+      EXPECT(getExternalBytes() == baseline + 16384 + defaultWeight);
+      o3.setNativeState(r, nullptr);
+      EXPECT(!o3.hasNativeState(r));
+      EXPECT(getExternalBytes() == baseline + 16384);
+
+      // HostObject also supports setExternalMemoryPressure without appearing as
+      // NativeState.
+      jsi::Object ho =
+          jsi::Object::createFromHostObject(r, std::make_shared<Counter>());
+      ho.setExternalMemoryPressure(r, 12288);
+      EXPECT(ho.isHostObject(r));
+      EXPECT(!ho.hasNativeState(r));
+      EXPECT(getExternalBytes() == baseline + 16384 + 12288);
+      // After all JS handles drop and GC collects them, external memory must
+      // return cleanly to baseline with zero drift/underflow.
+    }
+    rngpui::v8engine::notifyMemoryPressure(r, true);
+    r.drainMicrotasks();
+    EXPECT(getExternalBytes() == baseline);
+    EXPECT(
+        rngpui::v8engine::trackedExternalMemoryBytes(r) ==
+        static_cast<size_t>(baseline));
+  }
+
+  // Unreachable NativeState objects trigger V8's automatic external-memory GC
+  // long before the 384 MiB JS heap ceiling is approached.
+  {
+    auto destroyed = std::make_shared<std::atomic<int>>(0);
+    constexpr int kTotal = 12000;
+    for (int i = 0; i < kTotal; i++) {
+      jsi::Object obj(r);
+      obj.setNativeState(r, std::make_shared<CountingState>(destroyed));
+    }
+    r.drainMicrotasks();
+    std::fprintf(
+        stderr,
+        "[v8-test] auto-GC NativeState destroyed=%d/%d\n",
+        destroyed->load(std::memory_order_relaxed),
+        kTotal);
+    EXPECT(destroyed->load(std::memory_order_relaxed) >= 4000);
+    // Clean up remaining objects so later checks start clean.
+    rngpui::v8engine::notifyMemoryPressure(r, true);
+    r.drainMicrotasks();
+    EXPECT(destroyed->load(std::memory_order_relaxed) == kTotal);
+  }
+
+  // Idle compaction is not starved by periodic lightweight background
+  // microtask ticks (e.g., 500ms housekeeping timers).
+  {
+    std::mutex queueMutex;
+    std::vector<std::function<void()>> queue;
+    std::atomic<int> idleDispatches{0};
+    rngpui::v8engine::ActivePressureConfig noActiveConfig;
+    noActiveConfig.checkIntervalMs = 60000;
+    noActiveConfig.cooldownMs = 60000;
+    rngpui::v8engine::enableIdleCompaction(
+        r,
+        [&](std::function<void()> task) {
+          idleDispatches.fetch_add(1, std::memory_order_relaxed);
+          std::lock_guard<std::mutex> lock(queueMutex);
+          queue.push_back(std::move(task));
+        },
+        80,
+        noActiveConfig);
+
+    auto drainQueue = [&] {
+      std::vector<std::function<void()>> tasks;
+      {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        tasks.swap(queue);
+      }
+      for (auto& task : tasks) {
+        task();
+      }
+    };
+
+    // Promote 2000 NativeState wrappers into Old Space, then drop all JS and
+    // C++ handles to the holding array.
+    auto oldSpaceDestroyed = std::make_shared<std::atomic<int>>(0);
+    eval(
+        r,
+        "globalThis._bgTick = function() { let s = 0; for (let i = 0; i < 16; i++) s += i; return s; };"
+        "globalThis._oldHolders = [];");
+    {
+      jsi::Array holders =
+          r.global().getPropertyAsObject(r, "_oldHolders").getArray(r);
+      jsi::Function push = holders.getPropertyAsFunction(r, "push");
+      for (int i = 0; i < 2000; i++) {
+        jsi::Object obj(r);
+        obj.setNativeState(
+            r, std::make_shared<CountingState>(oldSpaceDestroyed));
+        push.callWithThis(r, holders, obj);
+      }
+    }
+    eval(
+        r,
+        "for (let i = 0; i < 50000; i++) ({a: i}); globalThis._oldHolders = null;");
+    r.drainMicrotasks();
+    drainQueue();
+    EXPECT(oldSpaceDestroyed->load(std::memory_order_relaxed) == 0);
+
+    jsi::Function bgTick = r.global().getPropertyAsFunction(r, "_bgTick");
+    // Simulate a periodic background timer firing every 15ms (< 80ms idle
+    // delay) for 450ms; idle compaction must NOT be starved and must reclaim
+    // the dead Old-Space NativeState objects.
+    for (int i = 0; i < 30; i++) {
+      bgTick.call(r);
+      r.drainMicrotasks();
+      drainQueue();
+      if (oldSpaceDestroyed->load(std::memory_order_relaxed) == 2000) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    std::fprintf(
+        stderr,
+        "[v8-test] non-starved idle compaction destroyed=%d/2000 dispatches=%d\n",
+        oldSpaceDestroyed->load(std::memory_order_relaxed),
+        idleDispatches.load(std::memory_order_relaxed));
+    EXPECT(oldSpaceDestroyed->load(std::memory_order_relaxed) == 2000);
+
+    // Critical pressure always bypasses the 15s cooldown and invokes off-thread
+    // malloc relief.
+    const uint64_t reliefBeforeCritical =
+        rngpui::v8engine::mallocPressureReliefCount(r);
+    rngpui::v8engine::notifyMemoryPressure(r, true);
+    for (int i = 0; i < 40 &&
+         rngpui::v8engine::mallocPressureReliefCount(r) == reliefBeforeCritical;
+         i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT(
+        rngpui::v8engine::mallocPressureReliefCount(r) > reliefBeforeCritical);
+
+    // Active-session external-memory pressure triggers compaction even while
+    // JS stays continuously active and JS heap is far below 128 MiB.
+    rngpui::v8engine::ActivePressureConfig extActiveConfig;
+    extActiveConfig.checkIntervalMs = 20;
+    extActiveConfig.cooldownMs = 50;
+    extActiveConfig.minCommittedBytes = 128ULL * 1024 * 1024;
+    extActiveConfig.physicalPressureBytes = 160ULL * 1024 * 1024;
+    extActiveConfig.externalPressureBytes = 1ULL * 1024 * 1024;
+    rngpui::v8engine::enableIdleCompaction(
+        r,
+        [&](std::function<void()> task) {
+          std::lock_guard<std::mutex> lock(queueMutex);
+          queue.push_back(std::move(task));
+        },
+        5000,
+        extActiveConfig);
+
+    auto activeExtDestroyed = std::make_shared<std::atomic<int>>(0);
+    eval(r, "globalThis._extHolders = [];");
+    {
+      jsi::Array extHolders =
+          r.global().getPropertyAsObject(r, "_extHolders").getArray(r);
+      jsi::Function extPush = extHolders.getPropertyAsFunction(r, "push");
+      for (int i = 0; i < 256; i++) {
+        jsi::Object obj(r);
+        obj.setNativeState(
+            r, std::make_shared<CountingState>(activeExtDestroyed));
+        extPush.callWithThis(r, extHolders, obj);
+      }
+    }
+    // Promote into Old Space, then drop references (`256 * 8 KiB = 2 MiB` >
+    // `1 MiB` externalPressureBytes).
+    eval(
+        r,
+        "for (let i = 0; i < 50000; i++) ({b: i}); globalThis._extHolders = null;");
+    r.drainMicrotasks();
+    drainQueue();
+    for (int i = 0; i < 40; i++) {
+      eval(r, "1 + 1");
+      r.drainMicrotasks();
+      drainQueue();
+      if (activeExtDestroyed->load(std::memory_order_relaxed) == 256) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::fprintf(
+        stderr,
+        "[v8-test] active external-memory pressure destroyed=%d/256\n",
+        activeExtDestroyed->load(std::memory_order_relaxed));
+    EXPECT(activeExtDestroyed->load(std::memory_order_relaxed) == 256);
+
+    // Substantive JS activity (attaching NativeState) still defers idle
+    // compaction so active interaction is not interrupted, and idle compaction
+    // runs once substantive activity stops.
+    rngpui::v8engine::ActivePressureConfig highActiveConfig;
+    highActiveConfig.checkIntervalMs = 60000;
+    highActiveConfig.cooldownMs = 60000;
+    rngpui::v8engine::enableIdleCompaction(
+        r,
+        [&](std::function<void()> task) {
+          std::lock_guard<std::mutex> lock(queueMutex);
+          queue.push_back(std::move(task));
+        },
+        120,
+        highActiveConfig);
+
+    auto interactiveOldDestroyed = std::make_shared<std::atomic<int>>(0);
+    eval(r, "globalThis._interactiveOld = [];");
+    {
+      jsi::Array arr =
+          r.global().getPropertyAsObject(r, "_interactiveOld").getArray(r);
+      jsi::Function arrPush = arr.getPropertyAsFunction(r, "push");
+      for (int i = 0; i < 200; i++) {
+        jsi::Object obj(r);
+        obj.setNativeState(
+            r, std::make_shared<CountingState>(interactiveOldDestroyed));
+        arrPush.callWithThis(r, arr, obj);
+      }
+    }
+    eval(
+        r,
+        "for (let i = 0; i < 50000; i++) ({c: i}); globalThis._interactiveOld = null;");
+    r.drainMicrotasks();
+    drainQueue();
+    EXPECT(interactiveOldDestroyed->load(std::memory_order_relaxed) == 0);
+
+    // Keep doing substantive NativeState work every 30ms for 240ms (> 120ms
+    // idleDelayMs); idle compaction must not fire during active work.
+    for (int i = 0; i < 8; i++) {
+      jsi::Object interactive(r);
+      interactive.setNativeState(r, std::make_shared<State>(i));
+      r.drainMicrotasks();
+      drainQueue();
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    EXPECT(interactiveOldDestroyed->load(std::memory_order_relaxed) == 0);
+    rngpui::v8engine::enableIdleCompaction(r, nullptr, 0);
+  }
+
+  // Fresh runtime: non-critical idle compaction triggers off-thread malloc
+  // relief once major GC completes, and cooldown suppresses immediate repeats.
+  {
+    std::mutex qm;
+    std::vector<std::function<void()>> q;
+    auto freshRt = rngpui::v8engine::makeV8Runtime();
+    jsi::Runtime& fr = *freshRt;
+    rngpui::v8engine::ActivePressureConfig noActive;
+    noActive.checkIntervalMs = 60000;
+    noActive.cooldownMs = 60000;
+    rngpui::v8engine::enableIdleCompaction(
+        fr,
+        [&](std::function<void()> task) {
+          std::lock_guard<std::mutex> lock(qm);
+          q.push_back(std::move(task));
+        },
+        40,
+        noActive);
+    auto drainQ = [&] {
+      std::vector<std::function<void()>> tasks;
+      {
+        std::lock_guard<std::mutex> lock(qm);
+        tasks.swap(q);
+      }
+      for (auto& task : tasks) {
+        task();
+      }
+    };
+
+    EXPECT(rngpui::v8engine::mallocPressureReliefCount(fr) == 0);
+    eval(
+        fr,
+        "globalThis._tmp = []; for (let i = 0; i < 20000; i++) _tmp.push('z'.repeat(128) + i); globalThis._tmp = null;");
+    fr.drainMicrotasks();
+    for (int i = 0;
+         i < 50 && rngpui::v8engine::mallocPressureReliefCount(fr) == 0;
+         i++) {
+      drainQ();
+      fr.drainMicrotasks();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT(rngpui::v8engine::mallocPressureReliefCount(fr) == 1);
+
+    // A second immediate non-critical idle compaction within the 15s cooldown
+    // must not re-run malloc relief.
+    eval(
+        fr,
+        "globalThis._tmp2 = []; for (let i = 0; i < 20000; i++) _tmp2.push('w'.repeat(128) + i); globalThis._tmp2 = null;");
+    fr.drainMicrotasks();
+    for (int i = 0; i < 20; i++) {
+      drainQ();
+      fr.drainMicrotasks();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT(rngpui::v8engine::mallocPressureReliefCount(fr) == 1);
+    rngpui::v8engine::enableIdleCompaction(fr, nullptr, 0);
   }
   testExitWhileRunning(argv[0]);
   std::printf("%s: %s\n", r.description().c_str(), failures ? "FAILED" : "ok");

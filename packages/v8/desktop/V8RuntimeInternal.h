@@ -16,6 +16,7 @@ struct ActiveHeapSample {
   size_t totalHeapSize = 0;
   size_t usedHeapSize = 0;
   size_t totalPhysicalSize = 0;
+  size_t externalMemory = 0;
 };
 
 struct ActivePressureConfig {
@@ -23,6 +24,7 @@ struct ActivePressureConfig {
   int64_t cooldownMs = 60000;
   size_t minCommittedBytes = 128ULL * 1024 * 1024;
   size_t physicalPressureBytes = 160ULL * 1024 * 1024;
+  size_t externalPressureBytes = 32ULL * 1024 * 1024;
 };
 
 class ActivePressurePolicy {
@@ -95,6 +97,14 @@ std::shared_ptr<V8InterruptHandle> getV8InterruptHandle(
 // Hints V8 to compact and reclaim slack heap pages. Must be called safely on
 // the JS thread (acquires the V8 isolate lock internally).
 void notifyMemoryPressure(facebook::jsi::Runtime& runtime, bool critical);
+
+// Returns the external memory currently tracked via `setNativeState` and
+// `setExternalMemoryPressure` on `runtime`.
+size_t trackedExternalMemoryBytes(facebook::jsi::Runtime& runtime);
+
+// Returns how many platform malloc pressure-relief passes have completed for
+// `runtime` (invoking `malloc_zone_pressure_relief(nullptr, 0)` on macOS).
+uint64_t mallocPressureReliefCount(facebook::jsi::Runtime& runtime);
 
 // Starts an idle watchdog that dispatches a moderate memory-pressure
 // notification via `dispatch` after `idleDelayMs` milliseconds of JS quiet
