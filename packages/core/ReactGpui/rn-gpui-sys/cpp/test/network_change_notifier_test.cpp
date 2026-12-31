@@ -47,7 +47,8 @@ struct ScopedWsServer {
         ws.accept();
         if (mode == Mode::HoldOpen) {
           std::unique_lock<std::mutex> lock(mutex_);
-          cv_.wait_for(lock, std::chrono::seconds(10), [&] { return release_; });
+          cv_.wait_for(
+              lock, std::chrono::seconds(10), [&] { return release_; });
           return;
         }
         beast::flat_buffer buf;
