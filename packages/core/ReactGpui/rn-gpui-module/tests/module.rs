@@ -283,6 +283,8 @@ fn a_module_instance_converts_arguments_and_turns_panics_into_errors() {
         "the generated glue names the argument"
     );
 
+    let _guard = SINK_LOCK.lock().unwrap();
+    let _ = sink_calls();
     let work = module
         .clone()
         .prepare_void(1, Vec::new())
