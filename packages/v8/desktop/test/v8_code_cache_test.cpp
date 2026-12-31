@@ -53,18 +53,20 @@ static std::set<fs::path> filesIn(const fs::path& directory) {
 // ---- the launched app
 
 // Unlike gc(), memory pressure makes V8 age functions as it does in an app.
-static void collect(jsi::Runtime& runtime, int count) {
+static void collect(jsi::Runtime& runtime, int count, bool critical) {
   int collections = 0;
   const v8::Isolate::GCCallbackWithData counter =
-      [](v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void* data) {
-        ++*static_cast<int*>(data);
+      [](v8::Isolate*, v8::GCType, v8::GCCallbackFlags flags, void* data) {
+        if (!(flags & v8::kGCCallbackFlagForced)) {
+          ++*static_cast<int*>(data);
+        }
       };
   rngpui::v8engine::withV8Scope(runtime, [&](v8::Isolate* isolate, auto) {
     isolate->AddGCEpilogueCallback(
         counter, &collections, v8::kGCTypeMarkSweepCompact);
   });
   while (collections < count) {
-    rngpui::v8engine::notifyMemoryPressure(runtime, true);
+    rngpui::v8engine::notifyMemoryPressure(runtime, critical);
   }
   rngpui::v8engine::withV8Scope(runtime, [&](v8::Isolate* isolate, auto) {
     isolate->RemoveGCEpilogueCallback(counter, &collections);
@@ -72,11 +74,75 @@ static void collect(jsi::Runtime& runtime, int count) {
   std::printf("collections=%d\n", collections);
 }
 
+// Triggers automatic non-forced major GCs via default-weighted NativeState
+// attachments (8 KiB ExternalMemoryAccounter each, matching Fabric wrappers).
+static void triggerNativeStateGcs(jsi::Runtime& runtime, int count) {
+  struct DummyState final : jsi::NativeState {};
+  int collections = 0;
+  const v8::Isolate::GCCallbackWithData counter =
+      [](v8::Isolate*, v8::GCType, v8::GCCallbackFlags flags, void* data) {
+        if (!(flags & v8::kGCCallbackFlagForced)) {
+          ++*static_cast<int*>(data);
+        }
+      };
+  rngpui::v8engine::withV8Scope(runtime, [&](v8::Isolate* isolate, auto) {
+    isolate->AddGCEpilogueCallback(
+        counter, &collections, v8::kGCTypeMarkSweepCompact);
+  });
+  auto state = std::make_shared<DummyState>();
+  for (int i = 0; i < 400000 && collections < count; i++) {
+    jsi::Object obj(runtime);
+    obj.setNativeState(runtime, state);
+  }
+  rngpui::v8engine::withV8Scope(runtime, [&](v8::Isolate* isolate, auto) {
+    isolate->RemoveGCEpilogueCallback(counter, &collections);
+  });
+  std::printf("native_state_collections=%d\n", collections);
+}
+
+// Triggers automatic non-forced major GCs via pure-JS allocations inside a
+// single evaluateJavaScript call (no C++ NativeState or pressure calls).
+static void triggerJsAllocGcs(jsi::Runtime& runtime, int count) {
+  int collections = 0;
+  const v8::Isolate::GCCallbackWithData counter =
+      [](v8::Isolate*, v8::GCType, v8::GCCallbackFlags flags, void* data) {
+        if (!(flags & v8::kGCCallbackFlagForced)) {
+          ++*static_cast<int*>(data);
+        }
+      };
+  rngpui::v8engine::withV8Scope(runtime, [&](v8::Isolate* isolate, auto) {
+    isolate->AddGCEpilogueCallback(
+        counter, &collections, v8::kGCTypeMarkSweepCompact);
+  });
+  int batches = 0;
+  while (collections < count && batches < 200) {
+    runtime.evaluateJavaScript(
+        std::make_shared<jsi::StringBuffer>(
+            "(() => {"
+            "  const keep = [];"
+            "  for (let i = 0; i < 100000; i++) {"
+            "    keep.push({a: i, b: i + 1, c: 'x'.repeat(32)});"
+            "  }"
+            "  return keep.length;"
+            "})();"),
+        "alloc.js");
+    batches++;
+  }
+  rngpui::v8engine::withV8Scope(runtime, [&](v8::Isolate* isolate, auto) {
+    isolate->RemoveGCEpilogueCallback(counter, &collections);
+  });
+  std::printf("js_alloc_collections=%d\n", collections);
+}
+
 // The ways an app behaves once its bundle has run:
-// `quit`  exits at once.
-// `idle`  runs no JavaScript, until a cache file appears or is replaced.
-// `busy`  never stops running JavaScript, until the same.
-// `stale` is as busy, until it has been asked to make a cache.
+// `quit`                 exits at once.
+// `idle`                 runs no JavaScript, until a cache file appears or is replaced.
+// `busy`                 never stops running JavaScript, until the same.
+// `stale`                is as busy, until it has been asked to make a cache.
+// `moderate-pressure`    triggers moderate memory pressure before timer fires.
+// `native-state-gc`      triggers automatic NativeState external-memory GCs before timer fires.
+// `js-alloc-gc`          triggers automatic pure-JS major GCs before timer fires.
+// `discarded-in-eval`    triggers 6 major GCs during bundle evaluation itself.
 // COLLECTIONS is how many major collections it goes through first.
 static int launchApp(
     const fs::path& directory,
@@ -86,6 +152,10 @@ static int launchApp(
   CodeCacheTiming timing;
   if (mode == "idle") {
     timing = {.startupDelayMs = 1, .quietMs = 1};
+  } else if (mode == "moderate-pressure" || mode == "native-state-gc" ||
+             mode == "js-alloc-gc") {
+    // Keep the timer far out so only pre-GC capture can persist the cache.
+    timing = {.startupDelayMs = 60000, .quietMs = 60000, .deadlineMs = 60000};
   } else if (mode != "quit") {
     // Quiet never comes, so only the deadline can make a cache.
     timing = {.startupDelayMs = 1, .quietMs = 3'600'000, .deadlineMs = 50};
@@ -101,6 +171,18 @@ static int launchApp(
         queue.push_back(std::move(task));
       },
       timing);
+
+  if (mode == "discarded-in-eval") {
+    auto fn = jsi::Function::createFromHostFunction(
+        *runtime,
+        jsi::PropNameID::forAscii(*runtime, "__collectSix"),
+        0,
+        [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+          collect(rt, 6, true);
+          return jsi::Value::undefined();
+        });
+    runtime->global().setProperty(*runtime, "__collectSix", fn);
+  }
 
   const auto snapshot = [&] {
     std::set<std::pair<std::string, ino_t>> files;
@@ -120,16 +202,25 @@ static int launchApp(
       static_cast<int>(
           runtime->global().getProperty(*runtime, "answer").getNumber()));
 
-  if (const char* collections = std::getenv("COLLECTIONS")) {
-    collect(*runtime, std::atoi(collections));
+  if (mode == "moderate-pressure") {
+    collect(*runtime, 6, false);
+  } else if (mode == "native-state-gc") {
+    triggerNativeStateGcs(*runtime, 6);
+  } else if (mode == "js-alloc-gc") {
+    triggerJsAllocGcs(*runtime, 6);
+  } else if (const char* collections = std::getenv("COLLECTIONS")) {
+    collect(*runtime, std::atoi(collections), true);
   }
 
   const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(20);
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
   bool asked = false;
-  while (mode != "quit" && !(mode == "stale" && asked) &&
+  const bool waitForTimer =
+      mode != "quit" && mode != "moderate-pressure" &&
+      mode != "native-state-gc" && mode != "js-alloc-gc";
+  while (mode != "quit" && !((mode == "stale" || mode == "discarded-in-eval") && asked) &&
          snapshot() == before && std::chrono::steady_clock::now() < deadline) {
-    if (mode != "idle") {
+    if (waitForTimer && mode != "idle") {
       runtime->evaluateJavaScript(
           std::make_shared<jsi::StringBuffer>("f2(1)"), "stream.js");
     }
@@ -270,12 +361,49 @@ static void testBusyStartup(const fs::path& root) {
   EXPECT(run.printed("collections=5") && run.printed("cache written"));
   EXPECT(readFile(onlyFileIn(aged)).size() == fullSize);
 
-  // Too late: no file, so the next launch tries again.
+  // Critical memory pressure reaching 6 major GCs preserves the startup cache
+  // before bytecode is discarded instead of dropping it.
+  const fs::path critical = root / "critical";
+  run = launch(critical, bundle, "busy", "COLLECTIONS=6");
+  EXPECT(run.status == 0 && run.printed("collections=6"));
+  EXPECT(run.printed("cache written") && !run.printed("cache not saved"));
+  EXPECT(readFile(onlyFileIn(critical)).size() == fullSize);
+
+  // Moderate memory pressure (idle compaction / active pressure) before the
+  // timer fires also preserves the full startup cache.
+  const fs::path moderate = root / "moderate";
+  run = launch(moderate, bundle, "moderate-pressure");
+  EXPECT(run.status == 0 && run.printed("collections=6"));
+  EXPECT(run.printed("cache written") && !run.printed("cache not saved"));
+  EXPECT(readFile(onlyFileIn(moderate)).size() == fullSize);
+
+  // Automatic external-memory major GCs from default-weighted NativeState
+  // attachments (matching Fabric wrappers) before the timer fires must still
+  // persist the full startup cache.
+  const fs::path nativeState = root / "native-state";
+  run = launch(nativeState, bundle, "native-state-gc");
+  EXPECT(run.status == 0 && run.printed("native_state_collections=6"));
+  EXPECT(run.printed("cache written") && !run.printed("cache not saved"));
+  EXPECT(readFile(onlyFileIn(nativeState)).size() == fullSize);
+
+  // Pure-JS allocation bursts triggering 6 major GCs before the timer fires
+  // also preserve the full startup cache.
+  const fs::path jsAlloc = root / "js-alloc";
+  run = launch(jsAlloc, bundle, "js-alloc-gc");
+  EXPECT(run.status == 0 && run.printed("js_alloc_collections=6"));
+  EXPECT(run.printed("cache written") && !run.printed("cache not saved"));
+  EXPECT(readFile(onlyFileIn(jsAlloc)).size() == fullSize);
+
+  // If 6 major GCs already completed during bundle evaluation itself (before
+  // the unbound script is available to snapshot), refuse to write a stale file.
+  const fs::path evalBundle = root / "eval-discarded.bundle";
+  writeFile(evalBundle, code + "if (globalThis.__collectSix) __collectSix();\n");
   const fs::path stale = root / "stale";
-  run = launch(stale, bundle, "stale", "COLLECTIONS=6");
-  EXPECT(run.status == 0 && run.printed("cache not saved"));
+  run = launch(stale, evalBundle, "discarded-in-eval");
+  EXPECT(run.status == 0 && run.printed("collections=6"));
+  EXPECT(run.printed("cache not saved"));
   EXPECT(filesIn(stale).empty());
-  EXPECT(launch(stale, bundle, "quit").printed(": none"));
+  EXPECT(launch(stale, evalBundle, "quit").printed(": none"));
 }
 
 static void testUnusableDirectory(const fs::path& root) {

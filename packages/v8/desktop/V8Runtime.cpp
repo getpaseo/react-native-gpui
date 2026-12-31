@@ -788,12 +788,30 @@ class V8Runtime final : public jsi::Runtime {
         &hostObjectGetIndex, &hostObjectSetIndex, &hostObjectQueryIndex));
     hostObjectTemplate_.Reset(isolate_, hostObjectTemplate);
     isolate_->AddGCEpilogueCallback(
-        [](v8::Isolate*, v8::GCType, v8::GCCallbackFlags flags, void* data) {
+        [](v8::Isolate* isolate,
+           v8::GCType,
+           v8::GCCallbackFlags flags,
+           void* data) {
           auto* self = static_cast<V8Runtime*>(data);
           self->totalMajorCollections_++;
           // V8 does not age functions in a forced one, such as DevTools'.
           if (!(flags & v8::kGCCallbackFlagForced)) {
             self->majorCollections_++;
+            if (self->codeCachePending_ &&
+                self->majorCollections_ -
+                        self->codeCacheCollectionsBeforeRun_ >=
+                    kEarlyCodeCacheFlushCollections) {
+              self->codeCacheFlushPending_ = true;
+              if (!self->codeCacheInterruptRequested_) {
+                self->codeCacheInterruptRequested_ = true;
+                isolate->RequestInterrupt(
+                    [](v8::Isolate*, void* rt) {
+                      static_cast<V8Runtime*>(rt)
+                          ->maybeCapturePendingCodeCache();
+                    },
+                    self);
+              }
+            }
           }
         },
         this,
@@ -805,6 +823,8 @@ class V8Runtime final : public jsi::Runtime {
       interruptState_->detach();
     }
     stopIdleCompaction();
+    codeCachePending_ = false;
+    codeCacheFlushPending_ = false;
     codeCacheWriter_.reset();
     {
       v8::Locker locker(isolate_);
@@ -895,6 +915,7 @@ class V8Runtime final : public jsi::Runtime {
            i < 16 && v8::platform::PumpMessageLoop(platform_, isolate_);
            i++) {
       }
+      maybeCapturePendingCodeCache();
       updateLastCompactedFootprint();
       runReliefInline = maybeScheduleMallocRelief(/*force=*/false);
     }
@@ -908,6 +929,7 @@ class V8Runtime final : public jsi::Runtime {
     {
       Scope scope(*this);
       freeReleasedValues();
+      capturePendingCodeCache();
       activePressurePolicy_.recordNotification(steadyNowMs());
       armMallocReliefAfterNextMajorGc();
       isolate_->MemoryPressureNotification(
@@ -942,6 +964,7 @@ class V8Runtime final : public jsi::Runtime {
       if (!activePressurePolicy_.shouldNotify(sample, steadyNowMs())) {
         return;
       }
+      capturePendingCodeCache();
       armMallocReliefAfterNextMajorGc();
       isolate_->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
       for (int i = 0;
@@ -1388,6 +1411,7 @@ class V8Runtime final : public jsi::Runtime {
       saveCodeCache(
           *cacheFile, script->GetUnboundScript(), collectionsBeforeRun);
     }
+    maybeCapturePendingCodeCache();
     markJsActivity();
     return toJsi(result);
   }
@@ -1414,6 +1438,21 @@ class V8Runtime final : public jsi::Runtime {
     return path && *path ? path : nullptr;
   }
 
+  void capturePendingCodeCache() {
+    if (!codeCachePending_ || !codeCacheWriter_) {
+      return;
+    }
+    codeCachePending_ = false;
+    codeCacheFlushPending_ = false;
+    codeCacheWriter_->capture();
+  }
+
+  void maybeCapturePendingCodeCache() {
+    if (codeCacheFlushPending_) {
+      capturePendingCodeCache();
+    }
+  }
+
   void saveCodeCache(
       const CodeCacheFile& file,
       v8::Local<v8::UnboundScript> script,
@@ -1428,13 +1467,22 @@ class V8Runtime final : public jsi::Runtime {
       }
       return;
     }
+    codeCachePending_ = false;
+    codeCacheFlushPending_ = false;
     codeCacheWriter_.reset();
     codeCacheScript_.Reset(isolate_, script);
+    codeCacheCollectionsBeforeRun_ = collectionsBeforeRun;
+    codeCachePending_ = true;
+    codeCacheFlushPending_ = majorCollections_ - collectionsBeforeRun >=
+        kEarlyCodeCacheFlushCollections;
+    codeCacheInterruptRequested_ = false;
     codeCacheWriter_ = std::make_unique<CodeCacheWriter>(
         file,
         codeCacheDispatch_,
         [this, collectionsBeforeRun] {
           Scope scope(*this);
+          codeCachePending_ = false;
+          codeCacheFlushPending_ = false;
           std::unique_ptr<v8::ScriptCompiler::CachedData> data;
           if (majorCollections_ - collectionsBeforeRun <
               kCollectionsUntilBytecodeIsDiscarded) {
@@ -1449,12 +1497,18 @@ class V8Runtime final : public jsi::Runtime {
           return data;
         },
         codeCacheTiming_);
+    maybeCapturePendingCodeCache();
   }
 
   // V8 discards a function's bytecode in the sixth major collection since it
   // last ran (--bytecode-old-age). A cache made after that is missing startup
   // functions, yet V8 would accept it on every later launch.
   static constexpr int kCollectionsUntilBytecodeIsDiscarded = 6;
+  // Capture early with two major collections of headroom so an automatic or
+  // external-memory GC burst cannot discard startup bytecode before the cache
+  // writer timer fires.
+  static constexpr int kEarlyCodeCacheFlushCollections =
+      kCollectionsUntilBytecodeIsDiscarded - 2;
 
   v8::Local<v8::String> sourceString(
       const std::shared_ptr<const jsi::Buffer>& buffer,
@@ -1521,6 +1575,7 @@ class V8Runtime final : public jsi::Runtime {
            i++) {
       }
       isolate_->PerformMicrotaskCheckpoint();
+      maybeCapturePendingCodeCache();
       noteDrainActivity();
       runReliefInline = maybeScheduleMallocRelief(/*force=*/false);
     }
@@ -1853,6 +1908,7 @@ class V8Runtime final : public jsi::Runtime {
     }
     const bool attached = state != nullptr;
     data->setState(std::move(state));
+    maybeCapturePendingCodeCache();
     if (attached) {
       noteNativeStateActivity();
     }
@@ -2176,6 +2232,7 @@ class V8Runtime final : public jsi::Runtime {
     }
     const size_t previous = data->externalBytes();
     data->setExplicitExternalMemory(amount);
+    maybeCapturePendingCodeCache();
     if (data->externalBytes() > previous) {
       noteNativeStateActivity();
     }
@@ -2448,6 +2505,10 @@ class V8Runtime final : public jsi::Runtime {
   CodeCacheTiming codeCacheTiming_;
   v8::Global<v8::UnboundScript> codeCacheScript_;
   std::unique_ptr<CodeCacheWriter> codeCacheWriter_;
+  int codeCacheCollectionsBeforeRun_ = 0;
+  bool codeCachePending_ = false;
+  bool codeCacheFlushPending_ = false;
+  bool codeCacheInterruptRequested_ = false;
   int majorCollections_ = 0;
   uint64_t totalMajorCollections_ = 0;
   uint64_t lastObservedMajorGc_ = 0;

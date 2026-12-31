@@ -248,15 +248,42 @@ void CodeCacheWriter::noteJsActivity() {
   state_->lastActivityMs.store(steadyNowMs(), std::memory_order_relaxed);
 }
 
+void CodeCacheWriter::capture() {
+  std::unique_ptr<CachedData> data;
+  bool finished = false;
+  {
+    std::lock_guard<std::mutex> createLock(state_->createMutex);
+    if (state_->create) {
+      auto create = std::move(state_->create);
+      data = create();
+      finished = true;
+    }
+  }
+  if (!finished) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> stateLock(state_->mutex);
+    if (!state_->cancelled && state_->attempt != State::Attempt::kFinished) {
+      state_->data = std::move(data);
+      state_->attempt = State::Attempt::kFinished;
+    }
+  }
+  state_->changed.notify_all();
+}
+
 void CodeCacheWriter::run(
     const std::shared_ptr<State>& state,
     const CodeCacheFile& file) {
   std::unique_lock<std::mutex> lock(state->mutex);
-  const auto cancelledWithin = [&](int64_t ms) {
-    return state->changed.wait_for(
-        lock, std::chrono::milliseconds(ms), [&] { return state->cancelled; });
+  const auto finishedOrCancelled = [&] {
+    return state->cancelled || state->attempt == State::Attempt::kFinished;
   };
-  if (cancelledWithin(state->timing.startupDelayMs)) {
+  const auto waitFor = [&](int64_t ms) {
+    return state->changed.wait_for(
+        lock, std::chrono::milliseconds(ms), finishedOrCancelled);
+  };
+  if (waitFor(state->timing.startupDelayMs) && state->cancelled) {
     return;
   }
   const int64_t deadline = state->startMs + state->timing.deadlineMs;
@@ -267,8 +294,11 @@ void CodeCacheWriter::run(
         std::min(lastActivity + state->timing.quietMs, deadline) -
         steadyNowMs();
     if (remaining > 0) {
-      if (cancelledWithin(remaining)) {
-        return;
+      if (waitFor(remaining)) {
+        if (state->cancelled) {
+          return;
+        }
+        break;
       }
       continue;
     }
@@ -283,13 +313,16 @@ void CodeCacheWriter::run(
         const bool quiet = state->lastActivityMs.load(
                                std::memory_order_relaxed) == lastActivity;
         if (state->create && (quiet || steadyNowMs() >= deadline)) {
-          data = state->create();
+          auto create = std::move(state->create);
+          data = create();
           attempt = State::Attempt::kFinished;
         }
       }
       std::lock_guard<std::mutex> stateLock(state->mutex);
-      state->data = std::move(data);
-      state->attempt = attempt;
+      if (state->attempt != State::Attempt::kFinished) {
+        state->data = std::move(data);
+        state->attempt = attempt;
+      }
       state->changed.notify_all();
     });
     lock.lock();

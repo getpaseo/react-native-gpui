@@ -87,6 +87,11 @@ class CodeCacheWriter {
 
   void noteJsActivity();
 
+  // Runs `create` immediately on the calling JS thread if it has not started
+  // yet and wakes the writer thread to persist the result off-thread. Safe to
+  // call multiple times; calls after capture or cancellation are no-ops.
+  void capture();
+
  private:
   struct State;
   static void run(
