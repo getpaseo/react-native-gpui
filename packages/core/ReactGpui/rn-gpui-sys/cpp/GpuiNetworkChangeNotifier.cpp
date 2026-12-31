@@ -182,8 +182,10 @@ class MacOsNetworkWatcher final : public OsNetworkWatcher {
     bool shouldRun = false;
     {
       std::lock_guard<std::mutex> lock(stateMutex_);
-      runLoop_ = static_cast<CFRunLoopRef>(CFRetain(currentLoop));
-      stopSource_ = static_cast<CFRunLoopSourceRef>(CFRetain(stopSource));
+      CFRetain(currentLoop);
+      runLoop_ = currentLoop;
+      CFRetain(stopSource);
+      stopSource_ = stopSource;
       ready_ = true;
       shouldRun = !stopRequested_.load(std::memory_order_acquire);
     }
@@ -420,7 +422,7 @@ class WindowsOsNetworkWatcher final : public OsNetworkWatcher {
       ResetEvent(changeEvent);
       HANDLE notifyHandle = nullptr;
       const DWORD status = NotifyAddrChange(&notifyHandle, &overlapped);
-      if (status == NO_ERROR) {
+      if (status == ERROR_SUCCESS) {
         if (!stopRequested_.load(std::memory_order_acquire) && onChange_) {
           onChange_();
         }

@@ -819,6 +819,11 @@ add_library(rn_gpui_core STATIC
   builtins/scrollview/GpuiScrollViewProps.cpp
   builtins/textinput/GpuiTextInputProps.cpp
   GpuiModules.cpp)
+# Keep GpuiNetworkChangeNotifier.cpp out of MSVC unity batches: it includes
+# <winsock2.h>/<iphlpapi.h> and keeping it standalone avoids shifting existing
+# rn_gpui_core sources across unity batch boundaries.
+set_source_files_properties(GpuiNetworkChangeNotifier.cpp PROPERTIES
+  SKIP_UNITY_BUILD_INCLUSION ON)
 if(APPLE)
   set_source_files_properties(GpuiAccessibilityMac.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc")
