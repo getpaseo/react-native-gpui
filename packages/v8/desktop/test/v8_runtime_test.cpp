@@ -211,9 +211,8 @@ static void testWorkletRuntime(jsi::Runtime& mainRuntime) {
       0x11223344, 0x5566, 0x7788, 0x99aa, 0xbbccddeeff00ULL};
 
   auto mainDataDestroyed = std::make_shared<std::atomic<int>>(0);
-  mainRuntime.setRuntimeData(
-      sharedKey,
-      std::make_shared<TrackedRuntimeData>(100, mainDataDestroyed));
+  auto mainData = std::make_shared<TrackedRuntimeData>(100, mainDataDestroyed);
+  mainRuntime.setRuntimeData(sharedKey, mainData);
   EXPECT(mainRuntime.isInspectable());
 
   // 1. Create a worklet runtime on a background thread (mirroring
@@ -463,8 +462,9 @@ static void testWorkletRuntime(jsi::Runtime& mainRuntime) {
       jsi::Object o(*rt);
       o.setNativeState(*rt, std::make_shared<CountingState>(stateDone));
       rt->global().setProperty(*rt, "_state", o);
-      EXPECT(eval(*rt, "let s = 0; for (let i = 0; i < 1000; i++) s += i; s")
-                 .getNumber() == 499500);
+      const auto sum =
+          eval(*rt, "let s = 0; for (let i = 0; i < 1000; i++) s += i; s");
+      EXPECT(sum.getNumber() == 499500);
       rt->drainMicrotasks();
     }
     EXPECT(collectorDone->load(std::memory_order_relaxed) == 1);

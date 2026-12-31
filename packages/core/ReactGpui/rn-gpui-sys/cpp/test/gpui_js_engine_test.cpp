@@ -140,16 +140,16 @@ int main() {
   // Optional worklet runtime factory receives WorkletRuntimeOptions.
   bool sawEnableMicrotaskQueue = false;
   int workletFactoryCalls = 0;
+  const auto workletFactory =
+      [&](const rngpui::WorkletRuntimeOptions& options) {
+        ++workletFactoryCalls;
+        sawEnableMicrotaskQueue = options.enableMicrotaskQueue;
+        return std::unique_ptr<facebook::jsi::Runtime>{};
+      };
   registerJsEngine(rngpui::GpuiJsEngine{
       .info = {.name = "delta", .version = "2.0.0"},
       .makeRuntimeFactory = [] { return nullptr; },
-      .makeWorkletRuntime =
-          [&](const rngpui::WorkletRuntimeOptions& options)
-          -> std::unique_ptr<facebook::jsi::Runtime> {
-        ++workletFactoryCalls;
-        sawEnableMicrotaskQueue = options.enableMicrotaskQueue;
-        return nullptr;
-      },
+      .makeWorkletRuntime = workletFactory,
   });
   selectJsEngine("delta");
   check(
