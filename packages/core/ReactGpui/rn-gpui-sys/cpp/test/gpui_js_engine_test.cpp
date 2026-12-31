@@ -133,6 +133,36 @@ int main() {
   // A failed registration must not have been recorded.
   selectJsEngine("alpha");
   check(activeJsEngine().info.name == "alpha", "the registry is unchanged");
+  check(
+      !activeJsEngine().makeWorkletRuntime,
+      "makeWorkletRuntime defaults to empty when not provided");
+
+  // Optional worklet runtime factory receives WorkletRuntimeOptions.
+  bool sawEnableMicrotaskQueue = false;
+  int workletFactoryCalls = 0;
+  registerJsEngine(rngpui::GpuiJsEngine{
+      .info = {.name = "delta", .version = "2.0.0"},
+      .makeRuntimeFactory = [] { return nullptr; },
+      .makeWorkletRuntime =
+          [&](const rngpui::WorkletRuntimeOptions& options)
+          -> std::unique_ptr<facebook::jsi::Runtime> {
+        ++workletFactoryCalls;
+        sawEnableMicrotaskQueue = options.enableMicrotaskQueue;
+        return nullptr;
+      },
+  });
+  selectJsEngine("delta");
+  check(
+      static_cast<bool>(activeJsEngine().makeWorkletRuntime),
+      "makeWorkletRuntime is exposed when provided");
+  activeJsEngine().makeWorkletRuntime({});
+  check(workletFactoryCalls == 1, "default options invoke factory");
+  check(sawEnableMicrotaskQueue, "enableMicrotaskQueue defaults to true");
+  activeJsEngine().makeWorkletRuntime({.enableMicrotaskQueue = false});
+  check(workletFactoryCalls == 2, "explicit options invoke factory");
+  check(
+      !sawEnableMicrotaskQueue,
+      "enableMicrotaskQueue=false is forwarded to factory");
 
   if (failures == 0) {
     std::printf("gpui_js_engine_test: all checks passed\n");

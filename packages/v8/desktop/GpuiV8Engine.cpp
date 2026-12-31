@@ -258,6 +258,11 @@ extern "C" void rn_gpui_register_js_engine_v8() {
             return std::make_shared<V8RuntimeFactory>(
                 *codeCacheDirectory, hostRegistry);
           },
+      .makeWorkletRuntime =
+          [](const rngpui::WorkletRuntimeOptions& options) {
+            return rngpui::v8engine::makeV8WorkletRuntime(
+                options.enableMicrotaskQueue);
+          },
       .onMemoryPressure =
           [](facebook::jsi::Runtime& runtime, bool critical) {
             rngpui::v8engine::notifyMemoryPressure(runtime, critical);
