@@ -47,8 +47,8 @@ lto = "fat"
 codegen-units = 1
 
 [workspace.dependencies]
-gpui = { git = "https://github.com/getpaseo/gpui-fast", rev = "e55daac540b79c118f418c9c57892ed49bc5e649" }
-gpui_platform = { git = "https://github.com/getpaseo/gpui-fast", rev = "e55daac540b79c118f418c9c57892ed49bc5e649" }
+gpui = { git = "https://github.com/getpaseo/gpui-fast", rev = "e5249452f8d4ef104b80004a124780500b0df346" }
+gpui_platform = { git = "https://github.com/getpaseo/gpui-fast", rev = "e5249452f8d4ef104b80004a124780500b0df346" }
 cxx = "=1.0.202"
 cxx-build = "=1.0.202"
 cmake = "0.1"
@@ -58,5 +58,5 @@ log = "0.4"
 env_logger = "0.11"
 serde_json = "1"
 futures = "0.3"
-http_client = { git = "https://github.com/getpaseo/gpui-fast", rev = "e55daac540b79c118f418c9c57892ed49bc5e649" }
+http_client = { git = "https://github.com/getpaseo/gpui-fast", rev = "e5249452f8d4ef104b80004a124780500b0df346" }
 fontdue = "0.9"
