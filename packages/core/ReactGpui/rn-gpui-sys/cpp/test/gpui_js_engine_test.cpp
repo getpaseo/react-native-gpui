@@ -133,6 +133,36 @@ int main() {
   // A failed registration must not have been recorded.
   selectJsEngine("alpha");
   check(activeJsEngine().info.name == "alpha", "the registry is unchanged");
+  check(
+      !activeJsEngine().makeSecondaryRuntime,
+      "makeSecondaryRuntime defaults to empty when not provided");
+
+  // Optional secondary runtime factory receives SecondaryRuntimeOptions.
+  bool sawEnableMicrotaskQueue = false;
+  int secondaryFactoryCalls = 0;
+  const auto secondaryFactory =
+      [&](const rngpui::SecondaryRuntimeOptions& options) {
+        ++secondaryFactoryCalls;
+        sawEnableMicrotaskQueue = options.enableMicrotaskQueue;
+        return std::unique_ptr<facebook::jsi::Runtime>{};
+      };
+  registerJsEngine(rngpui::GpuiJsEngine{
+      .info = {.name = "delta", .version = "2.0.0"},
+      .makeRuntimeFactory = [] { return nullptr; },
+      .makeSecondaryRuntime = secondaryFactory,
+  });
+  selectJsEngine("delta");
+  check(
+      static_cast<bool>(activeJsEngine().makeSecondaryRuntime),
+      "makeSecondaryRuntime is exposed when provided");
+  activeJsEngine().makeSecondaryRuntime({});
+  check(secondaryFactoryCalls == 1, "default options invoke factory");
+  check(sawEnableMicrotaskQueue, "enableMicrotaskQueue defaults to true");
+  activeJsEngine().makeSecondaryRuntime({.enableMicrotaskQueue = false});
+  check(secondaryFactoryCalls == 2, "explicit options invoke factory");
+  check(
+      !sawEnableMicrotaskQueue,
+      "enableMicrotaskQueue=false is forwarded to factory");
 
   if (failures == 0) {
     std::printf("gpui_js_engine_test: all checks passed\n");

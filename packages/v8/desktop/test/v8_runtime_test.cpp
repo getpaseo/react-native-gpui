@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -181,6 +182,297 @@ struct CountingState : jsi::NativeState {
     destroyed->fetch_add(1, std::memory_order_relaxed);
   }
 };
+
+struct CollectorHostObject : jsi::HostObject {
+  std::shared_ptr<std::atomic<int>> destroyed;
+  explicit CollectorHostObject(std::shared_ptr<std::atomic<int>> d)
+      : destroyed(std::move(d)) {}
+  ~CollectorHostObject() override {
+    destroyed->fetch_add(1, std::memory_order_relaxed);
+  }
+};
+
+struct TrackedRuntimeData {
+  int value;
+  std::shared_ptr<std::atomic<int>> destroyed;
+  TrackedRuntimeData(int v, std::shared_ptr<std::atomic<int>> d)
+      : value(v), destroyed(std::move(d)) {}
+  ~TrackedRuntimeData() {
+    if (destroyed) {
+      destroyed->fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+};
+
+static void testWorkletRuntime(jsi::Runtime& mainRuntime) {
+  const jsi::UUID sharedKey{
+      0x10203040, 0x5060, 0x7080, 0x90a0, 0xb0c0d0e0f001ULL};
+  const jsi::UUID workletOnlyKey{
+      0x11223344, 0x5566, 0x7788, 0x99aa, 0xbbccddeeff00ULL};
+
+  auto mainDataDestroyed = std::make_shared<std::atomic<int>>(0);
+  auto mainData = std::make_shared<TrackedRuntimeData>(100, mainDataDestroyed);
+  mainRuntime.setRuntimeData(sharedKey, mainData);
+  EXPECT(mainRuntime.isInspectable());
+
+  // 1. Create a worklet runtime on a background thread (mirroring
+  // GPUIWorkletsModule::initialize's prepareProxy thread), then exercise it
+  // concurrently from a UI thread alongside the active main V8Runtime.
+  std::unique_ptr<jsi::Runtime> workletRt;
+  std::thread([&] {
+    workletRt =
+        rngpui::v8engine::makeV8SecondaryRuntime(/*enableMicrotaskQueue=*/true);
+  }).join();
+  EXPECT(workletRt != nullptr);
+  EXPECT(!workletRt->isInspectable());
+
+  // Verify small heap cap (<= 32 MiB) compared to main runtime.
+  {
+    v8::HeapStatistics mainStats{};
+    v8::HeapStatistics workletStats{};
+    rngpui::v8engine::withV8Scope(
+        mainRuntime, [&](v8::Isolate* isolate, v8::Local<v8::Context>) {
+          isolate->GetHeapStatistics(&mainStats);
+        });
+    rngpui::v8engine::withV8Scope(
+        *workletRt, [&](v8::Isolate* isolate, v8::Local<v8::Context>) {
+          isolate->GetHeapStatistics(&workletStats);
+        });
+    std::fprintf(
+        stderr,
+        "[v8-test] worklet heap_size_limit=%zu MiB (main=%zu MiB)\n",
+        workletStats.heap_size_limit() / (1024 * 1024),
+        mainStats.heap_size_limit() / (1024 * 1024));
+    EXPECT(workletStats.heap_size_limit() <= 32ULL * 1024 * 1024);
+    EXPECT(workletStats.heap_size_limit() < mainStats.heap_size_limit());
+  }
+
+  // Verify worklet runtime skips the main bundle code cache even when
+  // RN_GPUI_V8_CODE_CACHE is set or enableCodeCache is called on a >1 MiB
+  // script.
+  {
+    namespace fs = std::filesystem;
+    const fs::path cachePath = fs::temp_directory_path() /
+        ("v8-worklet-nocache-" + std::to_string(::getpid()) + ".bin");
+    const fs::path cacheDir = fs::temp_directory_path() /
+        ("v8-worklet-nocache-dir-" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove(cachePath, ec);
+    fs::remove_all(cacheDir, ec);
+    rngpui::v8engine::enableCodeCache(
+        *workletRt, cacheDir, [](std::function<void()> task) { task(); });
+    const char* prevEnv = std::getenv("RN_GPUI_V8_CODE_CACHE");
+    const std::string prevValue = prevEnv ? prevEnv : "";
+    const bool hadPrev = prevEnv != nullptr;
+    ::setenv("RN_GPUI_V8_CODE_CACHE", cachePath.c_str(), 1);
+
+    std::string bigScript;
+    bigScript.reserve((1 << 20) + 8192);
+    for (int i = 0; bigScript.size() < (1 << 20) + 4096; i++) {
+      bigScript += "function w" + std::to_string(i) + "(x){return x+1;}\n";
+    }
+    bigScript += "w0(41);\n";
+    EXPECT(
+        workletRt
+            ->evaluateJavaScript(
+                std::make_shared<jsi::StringBuffer>(std::move(bigScript)),
+                "worklet-bundle.js")
+            .getNumber() == 42);
+    EXPECT(!fs::exists(cachePath));
+    EXPECT(!fs::exists(cacheDir));
+
+    if (hadPrev) {
+      ::setenv("RN_GPUI_V8_CODE_CACHE", prevValue.c_str(), 1);
+    } else {
+      ::unsetenv("RN_GPUI_V8_CODE_CACHE");
+    }
+    fs::remove(cachePath, ec);
+    fs::remove_all(cacheDir, ec);
+  }
+
+  // notifyMemoryPressure works safely on a worklet runtime with no idle
+  // watchdog thread.
+  rngpui::v8engine::notifyMemoryPressure(*workletRt, false);
+
+  // Concurrent execution: main isolate on main thread + worklet isolate on a
+  // separate UI thread, testing eval, microtasks, HostFunction, HostObject,
+  // NativeState, and isolated setRuntimeData/getRuntimeData.
+  auto workletDataDestroyed = std::make_shared<std::atomic<int>>(0);
+  auto workletCollectorDestroyed = std::make_shared<std::atomic<int>>(0);
+  auto workletStateDestroyed = std::make_shared<std::atomic<int>>(0);
+  {
+    std::mutex startMutex;
+    std::condition_variable startCv;
+    int readyCount = 0;
+    auto waitStart = [&] {
+      std::unique_lock<std::mutex> lock(startMutex);
+      if (++readyCount == 2) {
+        startCv.notify_all();
+      } else {
+        startCv.wait(lock, [&] { return readyCount == 2; });
+      }
+    };
+
+    std::atomic<bool> workletOk{true};
+    std::thread uiThread([&] {
+      jsi::Runtime& wr = *workletRt;
+      waitStart();
+
+      // Isolated runtime data under the same UUID as mainRuntime.
+      wr.setRuntimeData(
+          sharedKey,
+          std::make_shared<TrackedRuntimeData>(200, workletDataDestroyed));
+      auto overwrittenDestroyed = std::make_shared<std::atomic<int>>(0);
+      wr.setRuntimeData(
+          workletOnlyKey,
+          std::make_shared<TrackedRuntimeData>(1, overwrittenDestroyed));
+      wr.setRuntimeData(
+          workletOnlyKey,
+          std::make_shared<TrackedRuntimeData>(2, workletDataDestroyed));
+      if (overwrittenDestroyed->load(std::memory_order_relaxed) != 1) {
+        workletOk.store(false, std::memory_order_relaxed);
+      }
+      auto d1 = std::static_pointer_cast<TrackedRuntimeData>(
+          wr.getRuntimeData(sharedKey));
+      auto d2 = std::static_pointer_cast<TrackedRuntimeData>(
+          wr.getRuntimeData(workletOnlyKey));
+      if (!d1 || d1->value != 200 || !d2 || d2->value != 2) {
+        workletOk.store(false, std::memory_order_relaxed);
+      }
+
+      // HostObject collector pinned on global (mirrors
+      // WorkletRuntimeCollector).
+      auto collector =
+          std::make_shared<CollectorHostObject>(workletCollectorDestroyed);
+      wr.global().setProperty(
+          wr, "__collector", jsi::Object::createFromHostObject(wr, collector));
+
+      // HostFunction + NativeState.
+      wr.global().setProperty(
+          wr,
+          "mul",
+          jsi::Function::createFromHostFunction(
+              wr,
+              jsi::PropNameID::forAscii(wr, "mul"),
+              2,
+              [](jsi::Runtime&,
+                 const jsi::Value&,
+                 const jsi::Value* args,
+                 size_t count) -> jsi::Value {
+                return count == 2 ? args[0].getNumber() * args[1].getNumber()
+                                  : 0;
+              }));
+      jsi::Object nsObj(wr);
+      nsObj.setNativeState(
+          wr, std::make_shared<CountingState>(workletStateDestroyed));
+      wr.global().setProperty(wr, "_nsObj", nsObj);
+      if (!wr.global()
+               .getPropertyAsObject(wr, "_nsObj")
+               .hasNativeState<CountingState>(wr)) {
+        workletOk.store(false, std::memory_order_relaxed);
+      }
+
+      // Explicit microtask queue: microtasks wait until drainMicrotasks().
+      eval(
+          wr,
+          "globalThis._mt = []; Promise.resolve().then(() => _mt.push('p')); _mt.push('s');");
+      if (eval(wr, "_mt.join()").getString(wr).utf8(wr) != "s") {
+        workletOk.store(false, std::memory_order_relaxed);
+      }
+      auto qcb =
+          eval(wr, "(() => { _mt.push('q'); })").getObject(wr).getFunction(wr);
+      wr.queueMicrotask(qcb);
+      if (eval(wr, "_mt.join()").getString(wr).utf8(wr) != "s") {
+        workletOk.store(false, std::memory_order_relaxed);
+      }
+      wr.drainMicrotasks();
+      if (eval(wr, "_mt.join()").getString(wr).utf8(wr) != "s,p,q") {
+        workletOk.store(false, std::memory_order_relaxed);
+      }
+
+      // Concurrent work loop alongside main thread.
+      for (int i = 0; i < 200; i++) {
+        if (eval(wr, "mul(6, 7)").getNumber() != 42) {
+          workletOk.store(false, std::memory_order_relaxed);
+          break;
+        }
+        eval(wr, "Promise.resolve().then(() => 1)");
+        wr.drainMicrotasks();
+      }
+    });
+
+    waitStart();
+    for (int i = 0; i < 200; i++) {
+      EXPECT(eval(mainRuntime, "20 + 22").getNumber() == 42);
+      auto md = std::static_pointer_cast<TrackedRuntimeData>(
+          mainRuntime.getRuntimeData(sharedKey));
+      EXPECT(md != nullptr && md->value == 100);
+      EXPECT(mainRuntime.getRuntimeData(workletOnlyKey) == nullptr);
+      mainRuntime.drainMicrotasks();
+    }
+    uiThread.join();
+    EXPECT(workletOk.load(std::memory_order_relaxed));
+  }
+
+  // Teardown on another thread must finalize HostObject, NativeState, and
+  // runtimeData cleanly while leaving mainRuntime completely intact.
+  std::thread([&] { workletRt.reset(); }).join();
+  EXPECT(workletCollectorDestroyed->load(std::memory_order_relaxed) == 1);
+  EXPECT(workletStateDestroyed->load(std::memory_order_relaxed) == 1);
+  EXPECT(workletDataDestroyed->load(std::memory_order_relaxed) == 2);
+  EXPECT(mainDataDestroyed->load(std::memory_order_relaxed) == 0);
+  {
+    auto md = std::static_pointer_cast<TrackedRuntimeData>(
+        mainRuntime.getRuntimeData(sharedKey));
+    EXPECT(md != nullptr && md->value == 100);
+    EXPECT(eval(mainRuntime, "100 + 23").getNumber() == 123);
+  }
+
+  // enableMicrotaskQueue = false: Promises auto-drain at script exit without
+  // needing explicit drainMicrotasks(), and drainMicrotasks() remains safe.
+  {
+    auto autoRt = rngpui::v8engine::makeV8SecondaryRuntime(
+        /*enableMicrotaskQueue=*/false);
+    EXPECT(!autoRt->isInspectable());
+    eval(
+        *autoRt,
+        "globalThis._autoMt = []; Promise.resolve().then(() => _autoMt.push('p')); _autoMt.push('s');");
+    EXPECT(
+        eval(*autoRt, "_autoMt.join()").getString(*autoRt).utf8(*autoRt) ==
+        "s,p");
+    EXPECT(autoRt->drainMicrotasks());
+  }
+
+  // Reload simulation: repeated worklet create/eval/destroy cycles leave the
+  // main runtime healthy and leak no HostObject/NativeState/runtimeData.
+  for (int cycle = 0; cycle < 5; cycle++) {
+    auto collectorDone = std::make_shared<std::atomic<int>>(0);
+    auto stateDone = std::make_shared<std::atomic<int>>(0);
+    auto dataDone = std::make_shared<std::atomic<int>>(0);
+    {
+      auto rt = rngpui::v8engine::makeV8SecondaryRuntime(
+          /*enableMicrotaskQueue=*/true);
+      rt->setRuntimeData(
+          sharedKey, std::make_shared<TrackedRuntimeData>(cycle, dataDone));
+      rt->global().setProperty(
+          *rt,
+          "__collector",
+          jsi::Object::createFromHostObject(
+              *rt, std::make_shared<CollectorHostObject>(collectorDone)));
+      jsi::Object o(*rt);
+      o.setNativeState(*rt, std::make_shared<CountingState>(stateDone));
+      rt->global().setProperty(*rt, "_state", o);
+      const auto sum =
+          eval(*rt, "let s = 0; for (let i = 0; i < 1000; i++) s += i; s");
+      EXPECT(sum.getNumber() == 499500);
+      rt->drainMicrotasks();
+    }
+    EXPECT(collectorDone->load(std::memory_order_relaxed) == 1);
+    EXPECT(stateDone->load(std::memory_order_relaxed) == 1);
+    EXPECT(dataDone->load(std::memory_order_relaxed) == 1);
+    EXPECT(eval(mainRuntime, "6 * 7").getNumber() == 42);
+  }
+}
 
 // TurboModule's shape: get() caches each value on a plain object whose
 // prototype is this host object.
@@ -869,6 +1161,7 @@ int main(int argc, char** argv) {
     EXPECT(ab.size(r) == 0);
     EXPECT(destroyed.load(std::memory_order_acquire));
   }
+  testWorkletRuntime(r);
   testExitWhileRunning(argv[0]);
   std::printf("%s: %s\n", r.description().c_str(), failures ? "FAILED" : "ok");
   return failures ? 1 : 0;

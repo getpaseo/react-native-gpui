@@ -134,6 +134,12 @@ int kHostObjectMarker;
 // preserving ample headroom for large active workspaces.
 constexpr size_t kDefaultMaxOldGenerationBytes = 384ULL * 1024 * 1024;
 
+// Compact heap limits for secondary isolates (such as background or UI
+// auxiliary runtimes), keeping RSS small while leaving headroom for animations,
+// gestures, and debug unpackers.
+constexpr size_t kSecondaryMaxOldGenerationBytes = 24ULL * 1024 * 1024;
+constexpr size_t kSecondaryMaxYoungGenerationBytes = 2ULL * 1024 * 1024;
+
 // Default external-memory estimate for a JSI NativeState attachment when no
 // explicit `setExternalMemoryPressure` has been reported on the object.
 // Fabric attaches `ShadowNodeWrapper` (~4-8+ KiB incl. cloned Yoga/child
@@ -453,6 +459,7 @@ struct V8PointerValue;
 // Isolate::Dispose().
 struct ReleaseQueue {
   std::thread::id jsThread = std::this_thread::get_id();
+  bool warnOffThreadRelease = true;
   std::mutex mutex;
   V8PointerValue* liveHead = nullptr;
   std::vector<V8PointerValue*> pending;
@@ -493,7 +500,8 @@ struct V8PointerValue final : jsi::Runtime::PointerValue {
         goto destroy_now;
       }
       if (!v8::Locker::IsLocked(isolate)) {
-        if (std::this_thread::get_id() != releases->jsThread &&
+        if (releases->warnOffThreadRelease &&
+            std::this_thread::get_id() != releases->jsThread &&
             !releases->reported.exchange(true)) {
           std::fprintf(
               stderr,
@@ -723,20 +731,34 @@ class V8Runtime final : public jsi::Runtime {
     }
   };
 
-  V8Runtime() {
+  explicit V8Runtime(const V8RuntimeOptions& options = {})
+      : allowCodeCache_(options.allowCodeCache),
+        inspectable_(options.inspectable) {
+    releases_->warnOffThreadRelease = options.warnOffThreadRelease;
     v8::Platform* p = innerPlatform();
     platform_ = p;
     allocator_.reset(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
     v8::Isolate::CreateParams params;
     params.array_buffer_allocator = allocator_.get();
-    if (!hasExplicitHeapLimitFlag(std::getenv("RN_GPUI_V8_FLAGS"))) {
+    if (options.maxOldGenerationBytes > 0) {
+      params.constraints.ConfigureDefaultsFromHeapSize(
+          0, options.maxOldGenerationBytes);
+      params.constraints.set_max_old_generation_size_in_bytes(
+          options.maxOldGenerationBytes);
+    } else if (!hasExplicitHeapLimitFlag(std::getenv("RN_GPUI_V8_FLAGS"))) {
       params.constraints.ConfigureDefaultsFromHeapSize(
           0, kDefaultMaxOldGenerationBytes);
       params.constraints.set_max_old_generation_size_in_bytes(
           kDefaultMaxOldGenerationBytes);
     }
+    if (options.maxYoungGenerationBytes > 0) {
+      params.constraints.set_max_young_generation_size_in_bytes(
+          options.maxYoungGenerationBytes);
+    }
     isolate_ = v8::Isolate::New(params);
-    isolate_->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+    isolate_->SetMicrotasksPolicy(
+        options.explicitMicrotasks ? v8::MicrotasksPolicy::kExplicit
+                                   : v8::MicrotasksPolicy::kAuto);
     v8::Locker locker(isolate_);
     v8::Isolate::Scope isolateScope(isolate_);
     v8::HandleScope scope(isolate_);
@@ -804,6 +826,22 @@ class V8Runtime final : public jsi::Runtime {
         node->weak.Reset();
         node->unlink();
         delete node;
+      }
+      {
+        std::unordered_map<
+            jsi::UUID,
+            std::pair<const void*, void (*)(const void*)>,
+            jsi::UUID::Hash>
+            runtimeData;
+        {
+          std::lock_guard<std::mutex> lock(runtimeDataMutex_);
+          runtimeData.swap(runtimeData_);
+        }
+        for (const auto& [_, entry] : runtimeData) {
+          if (entry.second != nullptr) {
+            entry.second(entry.first);
+          }
+        }
       }
       freeReleasedValues();
       std::vector<V8PointerValue*> leftoverPending;
@@ -1004,6 +1042,9 @@ class V8Runtime final : public jsi::Runtime {
       std::filesystem::path directory,
       std::function<void(std::function<void()>)> dispatch,
       CodeCacheTiming timing) {
+    if (!allowCodeCache_) {
+      return;
+    }
     codeCacheDirectory_ = std::move(directory);
     codeCacheDispatch_ = std::move(dispatch);
     codeCacheTiming_ = timing;
@@ -1355,7 +1396,7 @@ class V8Runtime final : public jsi::Runtime {
   // RN_GPUI_V8_CODE_CACHE names an exact file instead of the host's directory.
   std::optional<CodeCacheFile> codeCacheFileFor(
       const jsi::Buffer& bundle) const {
-    if (bundle.size() <= (1 << 20)) {
+    if (!allowCodeCache_ || bundle.size() <= (1 << 20)) {
       return std::nullopt;
     }
     if (const char* path = codeCacheOverride()) {
@@ -1499,7 +1540,33 @@ class V8Runtime final : public jsi::Runtime {
   }
 
   bool isInspectable() override {
-    return true;
+    return inspectable_;
+  }
+
+  void setRuntimeDataImpl(
+      const jsi::UUID& uuid,
+      const void* data,
+      void (*deleter)(const void* data)) override {
+    std::pair<const void*, void (*)(const void*)> previous{nullptr, nullptr};
+    {
+      std::lock_guard<std::mutex> lock(runtimeDataMutex_);
+      auto it = runtimeData_.find(uuid);
+      if (it != runtimeData_.end()) {
+        previous = it->second;
+        it->second = {data, deleter};
+      } else {
+        runtimeData_.emplace(uuid, std::make_pair(data, deleter));
+      }
+    }
+    if (previous.second != nullptr) {
+      previous.second(previous.first);
+    }
+  }
+
+  const void* getRuntimeDataImpl(const jsi::UUID& uuid) override {
+    std::lock_guard<std::mutex> lock(runtimeDataMutex_);
+    auto it = runtimeData_.find(uuid);
+    return it != runtimeData_.end() ? it->second.first : nullptr;
   }
 
   PointerValue* clone(const PointerValue* pv) {
@@ -2348,10 +2415,18 @@ class V8Runtime final : public jsi::Runtime {
     }
   }
 
+  bool allowCodeCache_ = true;
+  bool inspectable_ = true;
   v8::Platform* platform_;
   std::unique_ptr<v8::ArrayBuffer::Allocator> allocator_;
   v8::Isolate* isolate_;
   std::shared_ptr<ReleaseQueue> releases_ = std::make_shared<ReleaseQueue>();
+  std::mutex runtimeDataMutex_;
+  std::unordered_map<
+      jsi::UUID,
+      std::pair<const void*, void (*)(const void*)>,
+      jsi::UUID::Hash>
+      runtimeData_;
   // Nonzero while set() runs; see hostObjectQueryName.
   int settingDepth_ = 0;
   v8::Global<v8::Context> context_;
@@ -2385,8 +2460,20 @@ class V8Runtime final : public jsi::Runtime {
 
 } // namespace
 
-std::unique_ptr<jsi::Runtime> makeV8Runtime() {
-  return std::make_unique<V8Runtime>();
+std::unique_ptr<jsi::Runtime> makeV8Runtime(const V8RuntimeOptions& options) {
+  return std::make_unique<V8Runtime>(options);
+}
+
+std::unique_ptr<jsi::Runtime> makeV8SecondaryRuntime(
+    bool enableMicrotaskQueue) {
+  return makeV8Runtime({
+      .maxOldGenerationBytes = kSecondaryMaxOldGenerationBytes,
+      .maxYoungGenerationBytes = kSecondaryMaxYoungGenerationBytes,
+      .explicitMicrotasks = enableMicrotaskQueue,
+      .allowCodeCache = false,
+      .inspectable = false,
+      .warnOffThreadRelease = false,
+  });
 }
 
 const char* v8Version() {
