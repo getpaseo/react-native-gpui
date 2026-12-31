@@ -33,6 +33,8 @@ pub(crate) enum Motion {
     RowEdge(Direction),
     /// One visual row up or down, keeping the column.
     Row(Direction),
+    /// The start or end of the current logical paragraph.
+    LineEdge(Direction),
     /// The start or end of the paragraph.
     ParagraphEdge(Direction),
     /// The start or end of the text.
@@ -45,6 +47,10 @@ pub(crate) enum Edit {
     Move { motion: Motion, extend: bool },
     /// Deletes what the motion crosses, or the selection.
     Delete(Motion),
+    /// Inserts a newline after the caret without advancing it.
+    OpenLine,
+    /// Swaps two adjacent graphemes around the caret.
+    Transpose,
 }
 
 pub(crate) fn resolve(key: &str, modifiers: Modifiers, platform: Platform) -> Option<Edit> {
@@ -57,6 +63,52 @@ pub(crate) fn resolve(key: &str, modifiers: Modifiers, platform: Platform) -> Op
         ..
     } = modifiers;
     let mac = platform == Platform::Mac;
+    if mac && control && !alt && !command {
+        match key {
+            "a" => {
+                return Some(Edit::Move {
+                    motion: Motion::LineEdge(Backward),
+                    extend: shift,
+                });
+            }
+            "e" => {
+                return Some(Edit::Move {
+                    motion: Motion::LineEdge(Forward),
+                    extend: shift,
+                });
+            }
+            "b" => {
+                return Some(Edit::Move {
+                    motion: Motion::Grapheme(Backward),
+                    extend: shift,
+                });
+            }
+            "f" => {
+                return Some(Edit::Move {
+                    motion: Motion::Grapheme(Forward),
+                    extend: shift,
+                });
+            }
+            "p" => {
+                return Some(Edit::Move {
+                    motion: Motion::Row(Backward),
+                    extend: shift,
+                });
+            }
+            "n" => {
+                return Some(Edit::Move {
+                    motion: Motion::Row(Forward),
+                    extend: shift,
+                });
+            }
+            "h" if !shift => return Some(Edit::Delete(Motion::Grapheme(Backward))),
+            "d" if !shift => return Some(Edit::Delete(Motion::Grapheme(Forward))),
+            "k" if !shift => return Some(Edit::Delete(Motion::LineEdge(Forward))),
+            "o" if !shift => return Some(Edit::OpenLine),
+            "t" if !shift => return Some(Edit::Transpose),
+            _ => {}
+        }
+    }
     // Word, row and document keys differ by platform. A held modifier this
     // table does not name leaves the key to the shortcut that owns it.
     let plain = !control && !alt && !command;
@@ -264,5 +316,61 @@ mod tests {
         assert_eq!(resolve("a", none, Platform::Mac), None);
         assert_eq!(resolve("left", chord, Platform::Mac), None);
         assert_eq!(resolve("backspace", chord, Platform::Other), None);
+    }
+
+    #[test]
+    fn mac_cocoa_ctrl_shortcuts_resolve_only_on_mac() {
+        let ctrl = keys(false, true, false, false);
+        let ctrl_shift = keys(true, true, false, false);
+
+        for (key, motion) in [
+            ("a", LineEdge(Backward)),
+            ("e", LineEdge(Forward)),
+            ("b", Grapheme(Backward)),
+            ("f", Grapheme(Forward)),
+            ("p", Row(Backward)),
+            ("n", Row(Forward)),
+        ] {
+            assert_eq!(
+                resolve(key, ctrl, Platform::Mac),
+                Some(Edit::Move {
+                    motion,
+                    extend: false,
+                })
+            );
+            assert_eq!(
+                resolve(key, ctrl_shift, Platform::Mac),
+                Some(Edit::Move {
+                    motion,
+                    extend: true,
+                })
+            );
+            assert_eq!(resolve(key, ctrl, Platform::Other), None);
+            assert_eq!(resolve(key, ctrl_shift, Platform::Other), None);
+        }
+
+        for (key, edit) in [
+            ("h", Edit::Delete(Grapheme(Backward))),
+            ("d", Edit::Delete(Grapheme(Forward))),
+            ("k", Edit::Delete(LineEdge(Forward))),
+            ("o", Edit::OpenLine),
+            ("t", Edit::Transpose),
+        ] {
+            assert_eq!(resolve(key, ctrl, Platform::Mac), Some(edit));
+            assert_eq!(resolve(key, ctrl_shift, Platform::Mac), None);
+            assert_eq!(resolve(key, ctrl, Platform::Other), None);
+            assert_eq!(resolve(key, ctrl_shift, Platform::Other), None);
+        }
+
+        // Extra modifiers and non-Cocoa bindings stay unhandled.
+        let ctrl_alt = keys(false, true, true, false);
+        let ctrl_cmd = keys(false, true, false, true);
+        assert_eq!(resolve("a", ctrl_alt, Platform::Mac), None);
+        assert_eq!(resolve("a", ctrl_cmd, Platform::Mac), None);
+        assert_eq!(resolve("e", ctrl_cmd, Platform::Mac), None);
+        assert_eq!(resolve("k", ctrl_alt, Platform::Mac), None);
+        assert_eq!(resolve("u", ctrl, Platform::Mac), None);
+        assert_eq!(resolve("w", ctrl, Platform::Mac), None);
+        assert_eq!(resolve("y", ctrl, Platform::Mac), None);
     }
 }

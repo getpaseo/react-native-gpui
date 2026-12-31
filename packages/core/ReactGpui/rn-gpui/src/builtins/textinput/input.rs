@@ -87,13 +87,38 @@ pub(crate) fn handle_key_by_tag(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
+    handle_key_by_tag_with_platform(tree, tag, key, modifiers, Platform::HOST, window, cx)
+}
+
+#[cfg(test)]
+pub(super) fn handle_key_by_tag_for_platform(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    key: &str,
+    modifiers: gpui::Modifiers,
+    platform: Platform,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    handle_key_by_tag_with_platform(tree, tag, key, modifiers, platform, window, cx)
+}
+
+fn handle_key_by_tag_with_platform(
+    tree: &Rc<RefCell<NodeTree>>,
+    tag: i32,
+    key: &str,
+    modifiers: gpui::Modifiers,
+    platform: Platform,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
     let now = cx.background_executor().now();
     let (handled, effect) = {
         let mut tree_mut = tree.borrow_mut();
         let Some(node) = tree_mut.nodes.get_mut(&tag) else {
             return false;
         };
-        handle_key_node(node, key, modifiers, now)
+        handle_key_node(node, key, modifiers, platform, now)
     };
     finish_input_effect(tree, tag, effect, window, cx);
     handled
@@ -103,6 +128,7 @@ fn handle_key_node(
     this: &mut RNNode,
     key: &str,
     modifiers: gpui::Modifiers,
+    platform: Platform,
     now: std::time::Instant,
 ) -> (bool, InputEffect) {
     if key == "enter" {
@@ -111,7 +137,7 @@ fn handle_key_node(
         }
         return handle_enter_node(this, modifiers);
     }
-    let Some(edit) = keymap::resolve(key, modifiers, Platform::HOST) else {
+    let Some(edit) = keymap::resolve(key, modifiers, platform) else {
         return (false, InputEffect::none());
     };
     match edit {
@@ -128,6 +154,18 @@ fn handle_key_node(
                 return (false, InputEffect::none());
             }
             (true, delete_by_node(this, motion, now))
+        }
+        Edit::OpenLine => {
+            if !this.input().editable || !this.input().multiline {
+                return (false, InputEffect::none());
+            }
+            (true, open_line_node(this))
+        }
+        Edit::Transpose => {
+            if !this.input().editable {
+                return (false, InputEffect::none());
+            }
+            (true, transpose_node(this))
         }
     }
 }
@@ -203,6 +241,8 @@ fn motion_target(
         Motion::Row(direction) => layout.map_or(from, |layout| {
             layout.row_step(from, goal_x, direction == Direction::Forward, text.len())
         }),
+        Motion::LineEdge(Direction::Backward) => at(paragraph_range_at(text, offset).start),
+        Motion::LineEdge(Direction::Forward) => at(paragraph_range_at(text, offset).end),
         Motion::ParagraphEdge(Direction::Backward) => at(previous_paragraph_start(text, offset)),
         Motion::ParagraphEdge(Direction::Forward) => at(next_paragraph_end(text, offset)),
         Motion::DocumentEdge(Direction::Backward) => at(0),
@@ -260,6 +300,7 @@ fn delete_by_node(this: &mut RNNode, motion: Motion, now: std::time::Instant) ->
             Motion::Grapheme(Direction::Backward)
                 | Motion::Word(Direction::Backward)
                 | Motion::RowEdge(Direction::Backward)
+                | Motion::LineEdge(Direction::Backward)
         );
         let mut target = motion_target(text, layout.as_ref(), motion, from, 0.0).offset;
         if target == from.offset {
@@ -287,6 +328,92 @@ fn delete_by_node(this: &mut RNNode, motion: Motion, now: std::time::Instant) ->
                 .history
                 .record_deleting(before, range.clone(), range.start, now);
         }
+    }
+    this.sync_input_paragraph();
+    build_user_edit_effect(this)
+}
+
+/// Inserts a newline at the caret (replacing any selection) without advancing
+/// the caret past it.
+fn open_line_node(this: &mut RNNode) -> InputEffect {
+    let max_length = this.input().max_length;
+    this.input_mut().settle_composition();
+    let initial_selection = selected_range(this);
+    let before = Snapshot::new(this.input().text.clone(), initial_selection.clone());
+    let input = this.input_mut();
+    let inserted = fit_insert(&input.text, &initial_selection, "\n", max_length);
+    if inserted.is_empty() && initial_selection.is_empty() {
+        return InputEffect::none();
+    }
+    input
+        .text
+        .replace_range(initial_selection.clone(), inserted);
+    input.selection = initial_selection.start..initial_selection.start;
+    if !input.secure_text && input.text != before.text {
+        input.history.record_standalone(before);
+    }
+    this.sync_input_paragraph();
+    build_user_edit_effect(this)
+}
+
+/// Swaps two adjacent graphemes on the current logical line around the caret.
+/// At line/text end it swaps the two preceding graphemes and keeps the caret
+/// at the end; otherwise it swaps across the caret and advances past the pair.
+fn transpose_node(this: &mut RNNode) -> InputEffect {
+    this.input_mut().settle_composition();
+    let selection = selected_range(this);
+    if !selection.is_empty() {
+        return InputEffect::none();
+    }
+    let offset = selection.start;
+    let para = paragraph_range_at(&this.input().text, offset);
+    let line = &this.input().text[para.clone()];
+    let local = offset - para.start;
+    if local == 0 {
+        return InputEffect::none();
+    }
+    let (first_start, split, second_end, new_caret) = if local == line.len() {
+        let second_start = previous_grapheme(line, local);
+        let first_start = previous_grapheme(line, second_start);
+        if first_start == second_start {
+            return InputEffect::none();
+        }
+        (first_start, second_start, local, para.start + local)
+    } else {
+        let first_start = previous_grapheme(line, local);
+        let second_end = next_grapheme(line, local);
+        if first_start == local || second_end == local {
+            return InputEffect::none();
+        }
+        (first_start, local, second_end, para.start + second_end)
+    };
+    let first = &line[first_start..split];
+    let second = &line[split..second_end];
+    if first == second {
+        if new_caret == offset {
+            return InputEffect::none();
+        }
+        let input = this.input_mut();
+        input.select_between(
+            new_caret,
+            CaretPlace {
+                offset: new_caret,
+                upstream: false,
+            },
+        );
+        input.goal_x = None;
+        input.history.break_group();
+        input.history.settle_native_event();
+        return build_selection_effect(this);
+    }
+    let swapped = format!("{second}{first}");
+    let range = (para.start + first_start)..(para.start + second_end);
+    let before = Snapshot::new(this.input().text.clone(), selection);
+    let input = this.input_mut();
+    input.text.replace_range(range, &swapped);
+    input.selection = new_caret..new_caret;
+    if !input.secure_text {
+        input.history.record_standalone(before);
     }
     this.sync_input_paragraph();
     build_user_edit_effect(this)

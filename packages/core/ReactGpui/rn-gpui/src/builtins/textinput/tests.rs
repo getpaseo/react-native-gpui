@@ -2690,3 +2690,388 @@ fn controlled_input_rejecting_undone_value_does_not_loop_or_wipe_redo(cx: &mut T
         "rejected undo must preserve the prior redo stack"
     );
 }
+
+fn mount_single_line(cx: &mut TestAppContext, text: &'static str) -> Input {
+    cx.update(crate::text::install_measure_handler);
+    let (store, _root) = store_with_root(cx);
+    let window = cx.read_entity(&store, |store, _| store.window);
+    activate(cx, window);
+    apply(cx, &store, vec![make_text_input(1, text), insert(1, -1)]);
+    draw(cx, window);
+    focus_node(cx, &store, window, 1);
+    let node = cx.read_entity(&store, |store, _| {
+        store.tree.borrow().boundaries[&1].clone()
+    });
+    let input = Input {
+        store,
+        window,
+        node,
+    };
+    let end = text.encode_utf16().count();
+    input.select(end..end, cx);
+    input.take_events(cx);
+    input
+}
+
+impl Input {
+    fn press_mac(&self, cx: &mut TestAppContext, keys: &str) -> bool {
+        let keystroke = gpui::Keystroke::parse_with_os(keys, gpui::OperatingSystem::Mac).unwrap();
+        let tree = self.store.read_with(cx, |s, _| s.tree.clone());
+        let handled = cx
+            .update_window(self.window, |_, window, app| {
+                super::input::handle_key_by_tag_for_platform(
+                    &tree,
+                    1,
+                    &keystroke.key,
+                    keystroke.modifiers,
+                    super::keymap::Platform::Mac,
+                    window,
+                    app,
+                )
+            })
+            .unwrap();
+        draw(cx, self.window);
+        handled
+    }
+
+    fn undo_via_menu(&self, cx: &mut TestAppContext) {
+        let tree = self.store.read_with(cx, |s, _| s.tree.clone());
+        cx.update_window(self.window, |_, window, app| {
+            super::input::undo_by_tag(&tree, 1, window, app);
+        })
+        .unwrap();
+        draw(cx, self.window);
+    }
+}
+
+#[gpui::test]
+fn mac_ctrl_a_and_e_move_and_select_within_logical_paragraph_across_soft_wraps(
+    cx: &mut TestAppContext,
+) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "one two three four five six\nsecond line",
+            width: 80.0,
+            height: 200.0,
+        },
+    );
+    let first_end = "one two three four five six".len();
+    let row_of = |cx: &TestAppContext, offset: usize| {
+        cx.read_entity(&input.store, |store, _| {
+            let tree = store.tree.borrow();
+            let layout = InputLayout::of(&tree.nodes[&1]).unwrap();
+            let rect = layout.caret(crate::text::CaretPlace {
+                offset,
+                upstream: false,
+            });
+            (rect.y / rect.h).round() as usize
+        })
+    };
+    assert!(
+        row_of(cx, first_end) > row_of(cx, 0),
+        "first paragraph must soft-wrap across multiple visual rows"
+    );
+
+    // Mid-paragraph on a wrapped row: Ctrl+A jumps to logical paragraph start (0),
+    // not just the start of the wrapped visual row, and stays at 0 when pressed again.
+    let mid = 15;
+    assert!(row_of(cx, mid) > 0);
+    input.select(mid..mid, cx);
+    assert!(input.press_mac(cx, "ctrl-a"));
+    assert_eq!(input.caret(cx), 0);
+    assert!(input.press_mac(cx, "ctrl-a"));
+    assert_eq!(input.caret(cx), 0);
+
+    // Ctrl+E from start of a wrapped paragraph jumps to logical paragraph end (before \n),
+    // and stays put when pressed again (unlike Option+Down).
+    assert!(input.press_mac(cx, "ctrl-e"));
+    assert_eq!(input.caret(cx), first_end);
+    assert!(input.press_mac(cx, "ctrl-e"));
+    assert_eq!(input.caret(cx), first_end);
+
+    // Ctrl+Shift+A / Ctrl+Shift+E extend selection to paragraph edges.
+    input.select(mid..mid, cx);
+    assert!(input.press_mac(cx, "ctrl-shift-a"));
+    assert_eq!(input.selection(cx), (0..mid, true));
+
+    input.select(mid..mid, cx);
+    assert!(input.press_mac(cx, "ctrl-shift-e"));
+    assert_eq!(input.selection(cx), (mid..first_end, false));
+
+    // Ctrl+P / Ctrl+N move up/down by visual row in multiline inputs.
+    input.select(mid..mid, cx);
+    let mid_row = row_of(cx, mid);
+    assert!(input.press_mac(cx, "ctrl-p"));
+    let caret = input.caret(cx);
+    assert_eq!(row_of(cx, caret), mid_row - 1);
+    assert!(input.press_mac(cx, "ctrl-n"));
+    let caret = input.caret(cx);
+    assert_eq!(row_of(cx, caret), mid_row);
+    assert!(input.press_mac(cx, "ctrl-shift-n"));
+    let caret = input.caret(cx);
+    assert_eq!(row_of(cx, caret), mid_row + 1);
+    assert!(!input.selected_text(cx).is_empty());
+
+    // Second paragraph stays inside second paragraph for Ctrl+A / Ctrl+E.
+    let second_start = first_end + 1;
+    input.select(second_start + 3..second_start + 3, cx);
+    assert!(input.press_mac(cx, "ctrl-a"));
+    assert_eq!(input.caret(cx), second_start);
+    assert!(input.press_mac(cx, "ctrl-e"));
+    assert_eq!(input.caret(cx), input.text(cx).len());
+}
+
+#[gpui::test]
+fn mac_ctrl_shortcuts_on_single_line_input(cx: &mut TestAppContext) {
+    let input = mount_single_line(cx, "hello world");
+
+    assert!(input.press_mac(cx, "ctrl-a"));
+    assert_eq!(input.caret(cx), 0);
+
+    assert!(input.press_mac(cx, "ctrl-f"));
+    assert_eq!(input.caret(cx), 1);
+
+    assert!(input.press_mac(cx, "ctrl-e"));
+    assert_eq!(input.caret(cx), 11);
+
+    assert!(input.press_mac(cx, "ctrl-b"));
+    assert_eq!(input.caret(cx), 10);
+
+    // Multiline-only chords remain unhandled on single-line inputs.
+    assert!(!input.press_mac(cx, "ctrl-p"));
+    assert!(!input.press_mac(cx, "ctrl-n"));
+    assert!(!input.press_mac(cx, "ctrl-o"));
+    assert_eq!(input.caret(cx), 10);
+    assert_eq!(input.text(cx), "hello world");
+
+    // Ctrl+H deletes backward, Ctrl+D deletes forward, Ctrl+K deletes to end.
+    assert!(input.press_mac(cx, "ctrl-h"));
+    assert_eq!(input.text(cx), "hello word");
+    assert_eq!(input.caret(cx), 9);
+
+    assert!(input.press_mac(cx, "ctrl-d"));
+    assert_eq!(input.text(cx), "hello wor");
+    assert_eq!(input.caret(cx), 9);
+
+    input.select(5..5, cx);
+    assert!(input.press_mac(cx, "ctrl-k"));
+    assert_eq!(input.text(cx), "hello");
+    assert_eq!(input.caret(cx), 5);
+
+    // Ctrl+U and Ctrl+W stay unbound.
+    assert!(!input.press_mac(cx, "ctrl-u"));
+    assert!(!input.press_mac(cx, "ctrl-w"));
+    assert_eq!(input.text(cx), "hello");
+}
+
+#[gpui::test]
+fn mac_ctrl_k_kills_to_paragraph_end_joins_lines_and_undoes(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "alpha beta\ngamma",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    // Mid-line kills to end of first paragraph without taking the newline.
+    input.select(5..5, cx);
+    assert!(input.press_mac(cx, "ctrl-k"));
+    assert_eq!(input.text(cx), "alpha\ngamma");
+    assert_eq!(input.caret(cx), 5);
+
+    // At paragraph end kills the trailing newline, joining the next line.
+    assert!(input.press_mac(cx, "ctrl-k"));
+    assert_eq!(input.text(cx), "alphagamma");
+    assert_eq!(input.caret(cx), 5);
+
+    // Both consecutive forward deletions at the same caret coalesce into one undo step.
+    input.undo_via_menu(cx);
+    assert_eq!(input.text(cx), "alpha beta\ngamma");
+
+    // Non-empty selection: Ctrl+K deletes selection and undoes cleanly.
+    input.select(0..6, cx);
+    assert!(input.press_mac(cx, "ctrl-k"));
+    assert_eq!(input.text(cx), "beta\ngamma");
+    input.undo_via_menu(cx);
+    assert_eq!(input.text(cx), "alpha beta\ngamma");
+
+    // At end of document: no-op, no topChange emitted.
+    let end = input.text(cx).len();
+    input.select(end..end, cx);
+    input.take_events(cx);
+    assert!(input.press_mac(cx, "ctrl-k"));
+    assert_eq!(input.text(cx), "alpha beta\ngamma");
+    assert!(!input
+        .take_events(cx)
+        .iter()
+        .any(|(name, _)| name == "topChange"));
+}
+
+#[gpui::test]
+fn mac_ctrl_o_opens_line_without_advancing_caret_and_undoes(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "abcd",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    input.select(2..2, cx);
+    assert!(input.press_mac(cx, "ctrl-o"));
+    assert_eq!(input.text(cx), "ab\ncd");
+    assert_eq!(input.caret(cx), 2);
+
+    input.undo_via_menu(cx);
+    assert_eq!(input.text(cx), "abcd");
+    assert_eq!(input.caret(cx), 2);
+}
+
+#[gpui::test]
+fn mac_ctrl_t_transposes_graphemes_mid_word_and_eol_and_undoes(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "abc\nde",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+
+    // Mid-word: swaps grapheme before and after caret, advances caret past pair.
+    input.select(1..1, cx);
+    assert!(input.press_mac(cx, "ctrl-t"));
+    assert_eq!(input.text(cx), "bac\nde");
+    assert_eq!(input.caret(cx), 2);
+    input.undo_via_menu(cx);
+    assert_eq!(input.text(cx), "abc\nde");
+    assert_eq!(input.caret(cx), 1);
+
+    // End of first line (before \n): swaps last two graphemes of line, keeps caret at EOL.
+    input.select(3..3, cx);
+    assert!(input.press_mac(cx, "ctrl-t"));
+    assert_eq!(input.text(cx), "acb\nde");
+    assert_eq!(input.caret(cx), 3);
+
+    // End of text: swaps last two graphemes, keeps caret at end.
+    let end = input.text(cx).encode_utf16().count();
+    input.select(end..end, cx);
+    assert!(input.press_mac(cx, "ctrl-t"));
+    assert_eq!(input.text(cx), "acb\ned");
+    assert_eq!(input.caret(cx), end);
+
+    // Non-empty selection: handled cleanly, no-op.
+    input.select(0..2, cx);
+    input.take_events(cx);
+    assert!(input.press_mac(cx, "ctrl-t"));
+    assert_eq!(input.text(cx), "acb\ned");
+    assert!(!input
+        .take_events(cx)
+        .iter()
+        .any(|(name, _)| name == "topChange"));
+
+    // Start of line / < 2 graphemes: handled cleanly, no-op.
+    input.select(0..0, cx);
+    assert!(input.press_mac(cx, "ctrl-t"));
+    assert_eq!(input.text(cx), "acb\ned");
+
+    input.select(4..4, cx);
+    assert!(input.press_mac(cx, "ctrl-t"));
+    assert_eq!(input.text(cx), "acb\ned");
+
+    // Multi-byte / emoji grapheme clusters never split.
+    let emoji = mount(
+        cx,
+        Spec {
+            text: "a👍🏽b",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    let after_a = 1;
+    let after_emoji = "a👍🏽".encode_utf16().count();
+    emoji.select(after_a..after_a, cx);
+    assert!(emoji.press_mac(cx, "ctrl-t"));
+    assert_eq!(emoji.text(cx), "👍🏽ab");
+    assert_eq!(emoji.caret(cx), after_emoji);
+    emoji.undo_via_menu(cx);
+    assert_eq!(emoji.text(cx), "a👍🏽b");
+    assert_eq!(emoji.caret(cx), after_a);
+
+    // Combining mark grapheme cluster at end of line.
+    let combining = mount(
+        cx,
+        Spec {
+            text: "ae\u{301}",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    let c_end = "ae\u{301}".encode_utf16().count();
+    combining.select(c_end..c_end, cx);
+    assert!(combining.press_mac(cx, "ctrl-t"));
+    assert_eq!(combining.text(cx), "e\u{301}a");
+    assert_eq!(combining.caret(cx), c_end);
+
+    // Single grapheme line: no-op.
+    let single = mount(
+        cx,
+        Spec {
+            text: "x",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    single.select(1..1, cx);
+    assert!(single.press_mac(cx, "ctrl-t"));
+    assert_eq!(single.text(cx), "x");
+}
+
+#[gpui::test]
+fn mac_ctrl_readonly_allows_movement_and_blocks_mutations(cx: &mut TestAppContext) {
+    let input = mount(
+        cx,
+        Spec {
+            text: "alpha\nbeta",
+            width: 240.0,
+            height: 80.0,
+        },
+    );
+    update_input_props(
+        &input,
+        cx,
+        serde_json::json!({
+            "text": "alpha\nbeta",
+            "multiline": true,
+            "editable": false,
+            "eventCount": 0,
+        }),
+    );
+
+    input.select(3..3, cx);
+    assert!(input.press_mac(cx, "ctrl-a"));
+    assert_eq!(input.caret(cx), 0);
+    assert!(input.press_mac(cx, "ctrl-e"));
+    assert_eq!(input.caret(cx), 5);
+    assert!(input.press_mac(cx, "ctrl-b"));
+    assert_eq!(input.caret(cx), 4);
+    assert!(input.press_mac(cx, "ctrl-f"));
+    assert_eq!(input.caret(cx), 5);
+    assert!(input.press_mac(cx, "ctrl-n"));
+    assert!(input.caret(cx) >= 6);
+    assert!(input.press_mac(cx, "ctrl-p"));
+    assert!(input.caret(cx) <= 5);
+
+    input.select(2..2, cx);
+    for chord in ["ctrl-h", "ctrl-d", "ctrl-k", "ctrl-o", "ctrl-t"] {
+        assert!(
+            !input.press_mac(cx, chord),
+            "{chord} must be blocked when editable=false"
+        );
+        assert_eq!(input.text(cx), "alpha\nbeta");
+    }
+}
