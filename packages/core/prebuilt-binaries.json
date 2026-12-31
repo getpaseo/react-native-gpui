@@ -1,34 +1,34 @@
 {
-  "version": "0.0.28",
+  "version": "0.0.29",
   "reactNative": "0.87.1",
-  "inputHash": "b59c8527b3c255d43484d7de8e002f29ac661b31a050f3f03ed9f67fdd30fcc3",
+  "inputHash": "998c9b25066ca0987ffc32430911417a63aed4e978257b4ab3b103507c68aa4a",
   "repo": "getpaseo/react-native-gpui",
-  "tag": "@react-native-gpui/prebuilt-binaries@0.0.28",
+  "tag": "@react-native-gpui/prebuilt-binaries@0.0.29",
   "assets": {
     "darwin-arm64": {
       "file": "prebuilt-binaries-darwin-arm64.tar.gz",
-      "sha256": "71a2cd1c79605ab83ad948f6d8eccaa7c3e9e081c03fb1d5b75a94baf896c443",
-      "size": 46431678
+      "sha256": "a7803bcf2f45fae1a943e89d10e2f7e1256cf53fe14e1f8afacc227198693e1c",
+      "size": 46432023
     },
     "linux-arm64": {
       "file": "prebuilt-binaries-linux-arm64.tar.gz",
-      "sha256": "63bc7b2cd7bb7b08763a00bdb19fca75e3b30e238ab47dbfde9ea48417cc6cdf",
-      "size": 70788540
+      "sha256": "8f683249de4a70afb62ea1a60865ebd65f4b2820aed669701b96ee8d33fb75f1",
+      "size": 70788721
     },
     "linux-x64": {
       "file": "prebuilt-binaries-linux-x64.tar.gz",
-      "sha256": "f39a08ccf1a8c5f29e80ec6646fa1ee6eccb6b8b8bd051f5b83004b09a12b330",
-      "size": 72767667
+      "sha256": "0e67c2a40ebc82f0836d1eb2188aa84e0561fcef52fd5ff44570ff9892b100c1",
+      "size": 72786871
     },
     "win32-arm64": {
       "file": "prebuilt-binaries-win32-arm64.tar.gz",
-      "sha256": "dc68ed3375209785027411aa7c3d5d2155fbb59c7c4819d286886a815c400ca1",
-      "size": 185908998
+      "sha256": "7e54e5123c29221166921c0b31414e86ae43270c97071de07ed4d331dcde08ab",
+      "size": 185909711
     },
     "win32-x64": {
       "file": "prebuilt-binaries-win32-x64.tar.gz",
-      "sha256": "2000b8b24023b0a9ee73d1a1b2d22036701a871481a8ff6d41578982c0244ef7",
-      "size": 101679746
+      "sha256": "0219d45eeeb92cf91e1ee60e2e396ee8489eea1b7c8e32c955a44dfc5719dc6f",
+      "size": 101679751
     }
   }
 }
