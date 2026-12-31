@@ -123,10 +123,37 @@ pub(crate) fn maybe_relieve_malloc_on_idle(executor: &gpui::BackgroundExecutor) 
     permitted
 }
 
+static PRESSURE_NOTIFY: Mutex<Option<async_channel::Sender<()>>> = Mutex::new(None);
+
+/// Attaches a foreground listener on `cx` so OS memory pressure callbacks
+/// running on background threads can trim `BoundedImageCache` and flush
+/// `cx.drop_image(...)` promptly on the GPUI main thread.
+pub(crate) fn attach_app(cx: &mut gpui::App) {
+    let (tx, rx) = async_channel::bounded::<()>(1);
+    *PRESSURE_NOTIFY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(tx);
+    cx.spawn(async move |cx| {
+        while rx.recv().await.is_ok() {
+            cx.update(|cx| {
+                crate::builtins::image::trim_caches(cx);
+            });
+        }
+    })
+    .detach();
+}
+
 fn on_memory_pressure(host: &Host) {
     crate::text::trim_caches();
     crate::builtins::image::clear_processed_cache();
     crate::image_loader::clear_cache();
+    if let Some(tx) = PRESSURE_NOTIFY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+    {
+        let _ = tx.try_send(());
+    }
     relieve_malloc_now();
     host.emit_memory_warning();
 }

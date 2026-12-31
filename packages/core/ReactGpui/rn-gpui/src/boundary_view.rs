@@ -44,6 +44,7 @@ pub struct RNBoundaryView {
     pub(crate) store: WeakEntity<ViewStore>,
     pub(crate) caret_blink_task: Task<()>,
     pub(crate) render_count: Cell<u64>,
+    image_cache_release: Option<gpui::Subscription>,
 }
 
 impl RNBoundaryView {
@@ -60,6 +61,7 @@ impl RNBoundaryView {
             store,
             caret_blink_task: Task::ready(()),
             render_count: Cell::new(0),
+            image_cache_release: None,
         }
     }
 
@@ -123,8 +125,15 @@ impl RNBoundaryView {
 impl Render for RNBoundaryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_count.set(self.render_count.get() + 1);
+        let view_id = cx.entity_id();
+        if self.image_cache_release.is_none() {
+            self.image_cache_release = Some(cx.on_release(move |_, cx| {
+                crate::builtins::image::release_view(view_id, cx);
+            }));
+        }
+        crate::builtins::image::begin_view_render(view_id, cx);
         let self_entity = cx.entity();
-        render_node(
+        let content = render_node(
             &self.tree,
             &self.focus_registry,
             &self.store,
@@ -135,7 +144,8 @@ impl Render for RNBoundaryView {
             true,
             window,
             cx,
-        )
+        );
+        crate::builtins::image::scope(view_id, content, cx)
     }
 }
 

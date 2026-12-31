@@ -619,6 +619,7 @@ fn finish_close(cx: &mut App, key: u32, entry: WindowEntry, remove_window: bool)
         let host = store.read(cx).host.clone();
         cx.defer(move |cx| {
             host.stop_surface(surface_id);
+            crate::builtins::image::trim_caches(cx);
             let _ = super::memory_pressure::maybe_relieve_malloc_on_idle(cx.background_executor());
         });
     }

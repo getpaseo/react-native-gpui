@@ -1739,6 +1739,7 @@ pub fn run_with(mut config: DesktopAppConfig) {
     let launch = move |cx: &mut App| {
         startup_trace("application run");
         let host = host_guard.host().clone();
+        crate::desktop::memory_pressure::attach_app(cx);
         crate::image_loader::install(cx);
         crate::desktop::icon::install(cx);
         crate::text::install_fonts(cx);
