@@ -219,8 +219,8 @@ static int launchApp(
   const bool waitForTimer = mode != "quit" && mode != "moderate-pressure" &&
       mode != "native-state-gc" && mode != "js-alloc-gc";
   const bool stopWhenAsked = mode == "stale" || mode == "discarded-in-eval";
-  while (mode != "quit" && !(stopWhenAsked && asked) &&
-         snapshot() == before && std::chrono::steady_clock::now() < deadline) {
+  while (mode != "quit" && !(stopWhenAsked && asked) && snapshot() == before &&
+         std::chrono::steady_clock::now() < deadline) {
     if (waitForTimer && mode != "idle") {
       runtime->evaluateJavaScript(
           std::make_shared<jsi::StringBuffer>("f2(1)"), "stream.js");
