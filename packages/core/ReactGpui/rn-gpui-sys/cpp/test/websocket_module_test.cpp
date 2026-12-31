@@ -126,8 +126,14 @@ class FakeJsiRuntime final : public jsi::Runtime {
   };
 
   struct CapturedVal {
-    enum class Kind { Undefined, Null, Bool, Number, String, Object } kind{
-        Kind::Undefined};
+    enum class Kind {
+      Undefined,
+      Null,
+      Bool,
+      Number,
+      String,
+      Object
+    } kind{Kind::Undefined};
     bool boolVal{false};
     double numberVal{0.0};
     std::string strVal;
@@ -180,7 +186,9 @@ class FakeJsiRuntime final : public jsi::Runtime {
 
   std::vector<CapturedEvent> events;
 
-  static std::string getStringProp(const std::shared_ptr<ObjVal>& obj, const char* key) {
+  static std::string getStringProp(
+      const std::shared_ptr<ObjVal>& obj,
+      const char* key) {
     auto it = obj->props.find(key);
     if (it == obj->props.end()) {
       return {};
@@ -234,16 +242,13 @@ class FakeJsiRuntime final : public jsi::Runtime {
   jsi::ICast* castInterface(const jsi::UUID&) override {
     return nullptr;
   }
-  void setRuntimeData(
-      const jsi::UUID&,
-      const std::shared_ptr<void>&) override {}
+  void setRuntimeData(const jsi::UUID&, const std::shared_ptr<void>&) override {
+  }
   std::shared_ptr<void> getRuntimeData(const jsi::UUID&) override {
     return nullptr;
   }
-  void setRuntimeDataImpl(
-      const jsi::UUID&,
-      const void*,
-      void (*)(const void*)) override {}
+  void setRuntimeDataImpl(const jsi::UUID&, const void*, void (*)(const void*))
+      override {}
   const void* getRuntimeDataImpl(const jsi::UUID&) override {
     return nullptr;
   }
@@ -264,20 +269,16 @@ class FakeJsiRuntime final : public jsi::Runtime {
     return new PropVal(static_cast<const PropVal*>(pv)->name);
   }
 
-  jsi::PropNameID createPropNameIDFromAscii(
-      const char* str,
-      size_t length) override {
+  jsi::PropNameID createPropNameIDFromAscii(const char* str, size_t length)
+      override {
     return make<jsi::PropNameID>(new PropVal(std::string(str, length)));
   }
-  jsi::PropNameID createPropNameIDFromUtf8(
-      const uint8_t* utf8,
-      size_t length) override {
+  jsi::PropNameID createPropNameIDFromUtf8(const uint8_t* utf8, size_t length)
+      override {
     return make<jsi::PropNameID>(
         new PropVal(std::string(reinterpret_cast<const char*>(utf8), length)));
   }
-  jsi::PropNameID createPropNameIDFromUtf16(
-      const char16_t*,
-      size_t) override {
+  jsi::PropNameID createPropNameIDFromUtf16(const char16_t*, size_t) override {
     std::abort();
   }
   jsi::PropNameID createPropNameIDFromString(const jsi::String& str) override {
@@ -317,7 +318,8 @@ class FakeJsiRuntime final : public jsi::Runtime {
   jsi::String createStringFromAscii(const char* str, size_t length) override {
     return make<jsi::String>(new StrVal(std::string(str, length)));
   }
-  jsi::String createStringFromUtf8(const uint8_t* utf8, size_t length) override {
+  jsi::String createStringFromUtf8(const uint8_t* utf8, size_t length)
+      override {
     return make<jsi::String>(
         new StrVal(std::string(reinterpret_cast<const char*>(utf8), length)));
   }
@@ -353,9 +355,8 @@ class FakeJsiRuntime final : public jsi::Runtime {
       const jsi::Object&) override {
     std::abort();
   }
-  void setNativeState(
-      const jsi::Object&,
-      std::shared_ptr<jsi::NativeState>) override {
+  void setNativeState(const jsi::Object&, std::shared_ptr<jsi::NativeState>)
+      override {
     std::abort();
   }
   void setPrototypeOf(const jsi::Object&, const jsi::Value&) override {
@@ -365,24 +366,20 @@ class FakeJsiRuntime final : public jsi::Runtime {
     std::abort();
   }
 
-  jsi::Value getProperty(
-      const jsi::Object& obj,
-      const jsi::PropNameID& name) override {
+  jsi::Value getProperty(const jsi::Object& obj, const jsi::PropNameID& name)
+      override {
     return getPropByName(asObj(obj), utf8(name));
   }
-  jsi::Value getProperty(
-      const jsi::Object& obj,
-      const jsi::String& name) override {
+  jsi::Value getProperty(const jsi::Object& obj, const jsi::String& name)
+      override {
     return getPropByName(asObj(obj), utf8(name));
   }
-  jsi::Value getProperty(
-      const jsi::Object& obj,
-      const jsi::Value& name) override {
+  jsi::Value getProperty(const jsi::Object& obj, const jsi::Value& name)
+      override {
     return getPropByName(asObj(obj), name.toString(*this).utf8(*this));
   }
-  bool hasProperty(
-      const jsi::Object& obj,
-      const jsi::PropNameID& name) override {
+  bool hasProperty(const jsi::Object& obj, const jsi::PropNameID& name)
+      override {
     return asObj(obj)->props.count(utf8(name)) > 0;
   }
   bool hasProperty(const jsi::Object& obj, const jsi::String& name) override {
@@ -409,19 +406,15 @@ class FakeJsiRuntime final : public jsi::Runtime {
       const jsi::Value& value) override {
     setProp(asObj(obj), name.toString(*this).utf8(*this), capture(value));
   }
-  void deleteProperty(
-      const jsi::Object& obj,
-      const jsi::PropNameID& name) override {
+  void deleteProperty(const jsi::Object& obj, const jsi::PropNameID& name)
+      override {
     asObj(obj)->props.erase(utf8(name));
   }
-  void deleteProperty(
-      const jsi::Object& obj,
-      const jsi::String& name) override {
+  void deleteProperty(const jsi::Object& obj, const jsi::String& name)
+      override {
     asObj(obj)->props.erase(utf8(name));
   }
-  void deleteProperty(
-      const jsi::Object& obj,
-      const jsi::Value& name) override {
+  void deleteProperty(const jsi::Object& obj, const jsi::Value& name) override {
     asObj(obj)->props.erase(name.toString(*this).utf8(*this));
   }
 
@@ -465,7 +458,8 @@ class FakeJsiRuntime final : public jsi::Runtime {
       std::shared_ptr<jsi::MutableBuffer> buffer) override {
     // Match strict engine invariants: never dereference null on 0-byte buffers.
     if (buffer->size() > 0 && buffer->data() == nullptr) {
-      check(false, "createArrayBuffer received non-empty buffer with null data");
+      check(
+          false, "createArrayBuffer received non-empty buffer with null data");
     }
     auto ab = std::make_shared<ObjVal>();
     ab->kind = ObjVal::Kind::ArrayBuffer;
@@ -487,10 +481,8 @@ class FakeJsiRuntime final : public jsi::Runtime {
   jsi::Value getValueAtIndex(const jsi::Array&, size_t) override {
     std::abort();
   }
-  void setValueAtIndexImpl(
-      const jsi::Array&,
-      size_t,
-      const jsi::Value&) override {
+  void setValueAtIndexImpl(const jsi::Array&, size_t, const jsi::Value&)
+      override {
     std::abort();
   }
   size_t push(const jsi::Array&, const jsi::Value*, size_t) override {
@@ -512,10 +504,8 @@ class FakeJsiRuntime final : public jsi::Runtime {
       size_t count) override {
     return asObj(fn)->hostFn(*this, jsThis, args, count);
   }
-  jsi::Value callAsConstructor(
-      const jsi::Function&,
-      const jsi::Value*,
-      size_t) override {
+  jsi::Value callAsConstructor(const jsi::Function&, const jsi::Value*, size_t)
+      override {
     std::abort();
   }
   ScopeState* pushScope() override {
@@ -576,10 +566,8 @@ class FakeJsiRuntime final : public jsi::Runtime {
   jsi::Uint8Array createUint8Array(size_t) override {
     std::abort();
   }
-  jsi::Uint8Array createUint8Array(
-      const jsi::ArrayBuffer&,
-      size_t,
-      size_t) override {
+  jsi::Uint8Array createUint8Array(const jsi::ArrayBuffer&, size_t, size_t)
+      override {
     std::abort();
   }
   jsi::Value createError(const jsi::String&) override {
@@ -735,8 +723,7 @@ void checkInboundArrayBufferDelivery() {
               std::to_string(payload.size()) +
               ", actual=" + std::to_string(buf.size()) + ")");
       if (payload.empty()) {
-        check(
-            buf.size() == 0, label + ": empty ArrayBuffer has size 0");
+        check(buf.size() == 0, label + ": empty ArrayBuffer has size 0");
       } else if (buf.size() == payload.size() && buf.data() != nullptr) {
         check(
             std::memcmp(buf.data(), payload.data(), payload.size()) == 0,
@@ -835,7 +822,8 @@ void checkSendBinaryBase64LutParity() {
   expectSent("Zm9vYg==", "foob", "sendBinary-4-byte-pad");
   expectSent("Zm9vYmE=", "fooba", "sendBinary-5-byte-pad");
   expectSent("Zm9vYmFy", "foobar", "sendBinary-6-byte-unpadded");
-  expectSent(" Z\tm\r9\nv!Y-\x80\xffg==", "foob", "sendBinary-skips-non-base64");
+  expectSent(
+      " Z\tm\r9\nv!Y-\x80\xffg==", "foob", "sendBinary-skips-non-base64");
   expectSent("Z", "", "sendBinary-truncated-1-char");
   expectSent("Zm", "f", "sendBinary-truncated-2-chars");
   expectSent("Zm9", "fo", "sendBinary-truncated-3-chars");

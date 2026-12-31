@@ -832,21 +832,20 @@ void checkLargeTextAndBinaryFramesRoundTrip() {
   std::string clientReceivedBinary;
 
   auto client = std::make_unique<facebook::react::WebSocketClient>();
-  client->setOnMessageFrameCallback(
-      [&](const std::string& msg, bool isBinary) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!gotText) {
-          gotText = true;
-          textWasBinary = isBinary;
-          clientReceivedText = msg;
-          cv.notify_all();
-        } else if (!gotBinary) {
-          gotBinary = true;
-          binaryWasBinary = isBinary;
-          clientReceivedBinary = msg;
-          cv.notify_all();
-        }
-      });
+  client->setOnMessageFrameCallback([&](const std::string& msg, bool isBinary) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!gotText) {
+      gotText = true;
+      textWasBinary = isBinary;
+      clientReceivedText = msg;
+      cv.notify_all();
+    } else if (!gotBinary) {
+      gotBinary = true;
+      binaryWasBinary = isBinary;
+      clientReceivedBinary = msg;
+      cv.notify_all();
+    }
+  });
   client->setOnClosedFrameCallback(
       [&](uint16_t code, const std::string& reason) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -898,8 +897,7 @@ void checkLargeTextAndBinaryFramesRoundTrip() {
             std::to_string(gotClosed) + ", code=" + std::to_string(closedCode) +
             ", reason=" + closedReason + ")");
     if (gotBinary) {
-      check(
-          binaryWasBinary, "large-ws: 20 MiB binary frame had isBinary=true");
+      check(binaryWasBinary, "large-ws: 20 MiB binary frame had isBinary=true");
       check(
           clientReceivedBinary == binaryPayload,
           "large-ws: client received exact 20 MiB binary payload (size=" +

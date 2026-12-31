@@ -315,13 +315,12 @@ void checkBase64PostBodyArrivesIntact() {
 }
 
 void checkBase64DecodeLutParity() {
-  const auto expectDecoded =
-      [](std::string_view input,
-         const std::optional<std::string>& expected,
-         const std::string& label) {
-        const auto actual = rngpui::decodeBase64(input);
-        check(actual == expected, "http-base64-decode: " + label);
-      };
+  const auto expectDecoded = [](std::string_view input,
+                                const std::optional<std::string>& expected,
+                                const std::string& label) {
+    const auto actual = rngpui::decodeBase64(input);
+    check(actual == expected, "http-base64-decode: " + label);
+  };
 
   expectDecoded("", std::string(""), "empty");
   expectDecoded("Zg==", std::string("f"), "1 byte with ==");
@@ -330,7 +329,8 @@ void checkBase64DecodeLutParity() {
   expectDecoded("Zm9vYg==", std::string("foob"), "4 bytes with ==");
   expectDecoded("Zm9vYmE=", std::string("fooba"), "5 bytes with =");
   expectDecoded("Zm9vYmFy", std::string("foobar"), "6 bytes unpadded");
-  expectDecoded(" Z\tm\r9\nv\nY\tg\t=\r=", std::string("foob"), "whitespace skipped");
+  expectDecoded(
+      " Z\tm\r9\nv\nY\tg\t=\r=", std::string("foob"), "whitespace skipped");
   expectDecoded("Z", std::string(""), "truncated 1 char");
   expectDecoded("Zm", std::string("f"), "truncated 2 chars without padding");
   expectDecoded("Zm9", std::string("fo"), "truncated 3 chars without padding");
