@@ -34,6 +34,10 @@ pub struct Host {
     device_json_events: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
     #[cfg(test)]
     shutdowns: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    system_sleeps: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    system_wakes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Host {
@@ -158,6 +162,8 @@ impl Host {
             device_events: Arc::default(),
             device_json_events: Arc::default(),
             shutdowns: Arc::default(),
+            system_sleeps: Arc::default(),
+            system_wakes: Arc::default(),
         }
     }
 
@@ -330,6 +336,36 @@ impl Host {
         let _ = self;
         #[cfg(not(test))]
         self.with_host((), |host| host.emit_memory_warning())
+    }
+
+    pub fn notify_system_sleep(&self) {
+        #[cfg(test)]
+        {
+            self.system_sleeps
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(not(test))]
+        self.with_host((), |host| host.notify_system_sleep())
+    }
+
+    pub fn notify_system_wake(&self) {
+        #[cfg(test)]
+        {
+            self.system_wakes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(not(test))]
+        self.with_host((), |host| host.notify_system_wake())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn system_sleep_count(&self) -> usize {
+        self.system_sleeps.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn system_wake_count(&self) -> usize {
+        self.system_wakes.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn request_reload(&self) {

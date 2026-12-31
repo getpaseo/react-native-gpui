@@ -701,6 +701,8 @@ pub mod ffi {
         fn set_app_state(self: Pin<&mut GpuiHost>, state: &str);
         fn start_accessibility_observing(self: &GpuiHost);
         fn emit_memory_warning(self: &GpuiHost);
+        fn notify_system_sleep(self: &GpuiHost);
+        fn notify_system_wake(self: &GpuiHost);
         fn set_window_metrics(self: Pin<&mut GpuiHost>, width: f32, height: f32, scale: f32);
         fn set_display_metrics(
             self: Pin<&mut GpuiHost>,

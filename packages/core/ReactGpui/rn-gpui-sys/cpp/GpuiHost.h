@@ -5,6 +5,7 @@
 
 #include "rust/cxx.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -33,6 +34,7 @@ namespace rngpui {
 class GpuiMountingManager;
 class GpuiLoomHost;
 class GpuiLogBoxSurfaceDelegate;
+class NetworkChangeRegistration;
 
 constexpr int32_t kAppSurfaceId = 1;
 constexpr int32_t kLogBoxSurfaceId = 2;
@@ -94,6 +96,9 @@ class GpuiHost {
   void set_app_state(rust::Str state);
   void start_accessibility_observing() const;
   void emit_memory_warning() const;
+  void emit_network_did_change() const;
+  void notify_system_sleep() const;
+  void notify_system_wake() const;
   void notify_engine_memory_pressure(bool critical) const;
   void set_window_top_inset(float top);
   void set_system_appearance(rust::Str appearance);
@@ -154,12 +159,13 @@ class GpuiHost {
   mutable std::recursive_mutex animatedFrameMutex_;
   mutable std::function<void()> animatedFrameCallback_;
   std::unique_ptr<facebook::react::ReactHost> reactHost_;
+  std::unique_ptr<NetworkChangeRegistration> networkChangeRegistration_;
   std::vector<std::shared_ptr<const facebook::react::EventListener>>
       eventListeners_;
   float surfaceWidth_{0.};
   float surfaceHeight_{0.};
   float surfaceScale_{1.};
-  bool scriptLoaded_{false};
+  std::atomic<bool> scriptLoaded_{false};
 };
 
 std::unique_ptr<GpuiHost> new_gpui_host(

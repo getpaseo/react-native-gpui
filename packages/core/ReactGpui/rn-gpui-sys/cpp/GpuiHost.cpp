@@ -11,6 +11,7 @@
 #include "GpuiMainMessageQueue.h"
 #include "GpuiModules.h"
 #include "GpuiMountingManager.h"
+#include "GpuiNetworkChangeNotifier.h"
 #include "GpuiNodeAddons.h"
 #include "GpuiRustTurboModules.h"
 #include "GpuiTurboModule.h"
@@ -737,6 +738,9 @@ GpuiHost::GpuiHost(
 #endif
   );
   activeGpuiHost.store(this, std::memory_order_release);
+  networkChangeRegistration_ =
+      NetworkChangeNotifier::shared().registerHost(
+          [this]() { emit_network_did_change(); });
 }
 
 void GpuiHost::start_accessibility_observing() const {
@@ -746,6 +750,9 @@ void GpuiHost::start_accessibility_observing() const {
 }
 
 GpuiHost::~GpuiHost() {
+  // Unregister before tearing down surfaces or reactHost_ so any in-flight
+  // networkDidChange callback drains before host members are destroyed.
+  networkChangeRegistration_.reset();
 #if defined(RN_GPUI_ACCESSIBILITY_SETTINGS)
   rn_gpui_stop_accessibility_observing();
 #endif
@@ -800,9 +807,10 @@ void register_gpui_event_listener(
 }
 
 bool GpuiHost::load_script(rust::Str bundlePath, rust::Str sourceUrl) {
-  scriptLoaded_ =
+  const bool loaded =
       reactHost_->loadScript(std::string(bundlePath), std::string(sourceUrl));
-  return scriptLoaded_;
+  scriptLoaded_.store(loaded, std::memory_order_release);
+  return loaded;
 }
 
 namespace {
@@ -1085,10 +1093,26 @@ void GpuiHost::set_app_state(rust::Str state) {
 }
 
 void GpuiHost::emit_memory_warning() const {
-  if (scriptLoaded_) {
+  if (scriptLoaded_.load(std::memory_order_acquire)) {
     reactHost_->emitDeviceEvent(folly::dynamic::array("memoryWarning"));
     notify_engine_memory_pressure(/*critical=*/true);
   }
+}
+
+void GpuiHost::emit_network_did_change() const {
+  if (!scriptLoaded_.load(std::memory_order_acquire) || !reactHost_ ||
+      reactHost_->isReloading()) {
+    return;
+  }
+  reactHost_->emitDeviceEvent(folly::dynamic::array("networkDidChange"));
+}
+
+void GpuiHost::notify_system_sleep() const {
+  facebook::react::WebSocketClient::notifySystemSleep();
+}
+
+void GpuiHost::notify_system_wake() const {
+  emit_network_did_change();
 }
 
 void GpuiHost::notify_engine_memory_pressure(bool critical) const {
