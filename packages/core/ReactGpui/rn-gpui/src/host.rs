@@ -201,9 +201,8 @@ impl Host {
         *self.on_frame_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
-    /// Whether C++ modules (such as worklets/Reanimated or NativeAnimated)
-    /// currently have an armed frame request or pending work waiting for
-    /// `on_frame`.
+    /// Whether C++ extension modules or NativeAnimated currently have an armed
+    /// frame request or pending work waiting for `on_frame`.
     pub fn has_frame_demand(&self) -> bool {
         #[cfg(test)]
         {

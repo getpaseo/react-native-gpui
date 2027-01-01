@@ -139,9 +139,10 @@ impl FrameHook {
         self.note_activity();
         self.start_animation_ticker(window, cx);
         if !was_active || switched_window {
-            // NativeAnimated/worklets may become active while a prior one-shot
-            // GPUI frame is still marked armed on a different or stalled window.
-            // Force a fresh request on this window so the animation loop runs.
+            // NativeAnimated or an extension module may become active while a
+            // prior one-shot GPUI frame is still marked armed on a different or
+            // stalled window. Force a fresh request on this window so the
+            // animation loop runs.
             self.schedule(window);
         } else {
             self.arm(window);
@@ -574,7 +575,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Simulate `requestFrames("worklets", true)` queuing `AnimatedActivity(true)`
+        // Simulate a module arming frame demand (`AnimatedActivity(true)`)
         // before `on_frame`, then `on_frame` queuing `Mount` + `AnimatedActivity(false)`.
         tx.send_blocking(MainEvent::AnimatedActivity(true)).unwrap();
         let tx_for_frame = tx.clone();
@@ -623,9 +624,9 @@ mod tests {
         assert_eq!(host.frames_run(), frames_before);
         assert_eq!(host.pointer_frames_run(), pointer_before + 1);
 
-        // Once worklets/Reanimated arms frame demand (even before
+        // Once an extension module arms frame demand (even before
         // `MainEvent::AnimatedActivity(true)` arrives), ticks route through
-        // `on_frame` instead of skipping `gpui_worklets::onFrame`.
+        // `on_frame` instead of skipping module frame callbacks.
         host.set_frame_demand(true);
         let frames_before = host.frames_run();
         let pointer_before = host.pointer_frames_run();
