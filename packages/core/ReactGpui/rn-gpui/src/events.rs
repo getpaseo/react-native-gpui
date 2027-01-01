@@ -750,6 +750,9 @@ pub fn send(
         },
         now_ms(),
     );
+    if matches!(phase, Phase::End | Phase::Cancel) || host.has_frame_demand() {
+        frame_hook.arm(window);
+    }
     match phase {
         Phase::Start => {
             host.dispatch_event(

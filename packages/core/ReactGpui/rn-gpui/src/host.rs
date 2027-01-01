@@ -1,6 +1,13 @@
 use rn_gpui_sys::ffi;
 use std::sync::{Arc, Mutex};
 
+#[cfg(not(test))]
+unsafe extern "C" {
+    fn rn_gpui_native_animations_active() -> u64;
+    fn rn_gpui_frame_demand() -> u64;
+    fn rn_gpui_pending_work() -> u64;
+}
+
 /// The live host, for the paths that must reach C++ without an `App`.
 static LIVE_HOST: Mutex<Option<Host>> = Mutex::new(None);
 
@@ -28,6 +35,12 @@ pub struct Host {
     dispatched_wheels: Arc<Mutex<Vec<(i32, u64, serde_json::Value)>>>,
     #[cfg(test)]
     frames: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pointer_frames: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    frame_demand: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    on_frame_hook: Arc<Mutex<Option<Box<dyn Fn(f64) + Send + Sync>>>>,
     #[cfg(test)]
     device_events: Arc<Mutex<Vec<String>>>,
     #[cfg(test)]
@@ -155,6 +168,9 @@ impl Host {
             dispatched_events: Arc::new(Mutex::new(Vec::new())),
             dispatched_wheels: Arc::new(Mutex::new(Vec::new())),
             frames: Arc::default(),
+            pointer_frames: Arc::default(),
+            frame_demand: Arc::default(),
+            on_frame_hook: Arc::default(),
             device_events: Arc::default(),
             device_json_events: Arc::default(),
             shutdowns: Arc::default(),
@@ -165,6 +181,43 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn frames_run(&self) -> usize {
         self.frames.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many pointer-only gesture frames have run.
+    #[cfg(test)]
+    pub(crate) fn pointer_frames_run(&self) -> usize {
+        self.pointer_frames
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_frame_demand(&self, demanded: bool) {
+        self.frame_demand
+            .store(demanded, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_on_frame_hook(&self, hook: impl Fn(f64) + Send + Sync + 'static) {
+        *self.on_frame_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Whether C++ modules (such as worklets/Reanimated or NativeAnimated)
+    /// currently have an armed frame request or pending work waiting for
+    /// `on_frame`.
+    pub fn has_frame_demand(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.frame_demand.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            // SAFETY: these C++ probes take no pointers and read atomic/mutex-guarded state.
+            unsafe {
+                rn_gpui_frame_demand() > 0
+                    || rn_gpui_native_animations_active() > 0
+                    || rn_gpui_pending_work() > 0
+            }
+        }
     }
 
     #[cfg(test)]
@@ -402,21 +455,35 @@ impl Host {
     }
 
     pub fn on_frame(&self, timestamp: f64) {
+        let started =
+            crate::desktop::perf_trace::is_capturing_mounts().then(std::time::Instant::now);
         #[cfg(test)]
         {
-            let _ = timestamp;
             self.frames
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(hook) = self.on_frame_hook.lock().unwrap().as_ref() {
+                hook(timestamp);
+            }
         }
         #[cfg(not(test))]
         if let Err(error) = self.with_host(Ok(()), |host| host.on_frame(timestamp)) {
             log::error!("[animation-frame] {error}");
         }
+        if let Some(started) = started {
+            crate::desktop::perf_trace::record_on_frame(
+                started,
+                started.elapsed().as_secs_f64() * 1_000.0,
+            );
+        }
     }
 
     pub fn on_pointer_frame(&self, timestamp: f64) {
         #[cfg(test)]
-        let _ = timestamp;
+        {
+            let _ = timestamp;
+            self.pointer_frames
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         #[cfg(not(test))]
         if let Err(error) = self.with_host(Ok(()), |host| host.on_pointer_frame(timestamp)) {
             log::error!("[gesture-frame] {error}");
@@ -494,6 +561,8 @@ impl Host {
         phase: i32,
         timestamp: f64,
     ) {
+        let started =
+            crate::desktop::perf_trace::is_capturing_mounts().then(std::time::Instant::now);
         #[cfg(test)]
         let _ = (self, target_chain, x, y, phase, timestamp);
         #[cfg(not(test))]
@@ -504,6 +573,12 @@ impl Host {
             });
         }
         self.on_render();
+        if let Some(started) = started {
+            crate::desktop::perf_trace::record_pointer_event(
+                started,
+                started.elapsed().as_secs_f64() * 1_000.0,
+            );
+        }
     }
 
     pub fn set_scroll_offset(&self, tag: i32, x: f32, y: f32) {

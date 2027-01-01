@@ -2,9 +2,11 @@ use crate::host::Host;
 use crate::store::{
     LayoutEventOwner, OverlayHost, StoreGlobal, SurfaceRootView, ViewStore, APP_SURFACE_ID,
 };
+use futures::future::{self, Either};
 use gpui::{point, px, size, App, AppContext, Application, Bounds, WindowBounds, WindowOptions};
-use rn_gpui_sys::ffi::MountBatch;
-use std::cell::Cell;
+use rn_gpui_sys::ffi::{AnimatedPropsFlat, MountBatch};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -207,9 +209,22 @@ fn smoke_start_timeout() {
 /// window, so the frame GPUI draws after it carries the content, but
 /// `on_next_frame` callbacks run *before* that draw. The callback therefore
 /// re-arms once and exits at the start of the following frame.
-fn smoke_arm_first_frame(cx: &mut gpui::AsyncApp, window: gpui::AnyWindowHandle) {
-    let armed = cx.update_window(
-        window,
+fn smoke_arm_first_frame(
+    cx: &mut gpui::App,
+    target: gpui::AnyWindowHandle,
+    current_window: Option<&mut gpui::Window>,
+) {
+    if let Some(window) = current_window.filter(|window| window.window_handle() == target) {
+        // Inside `on_next_frame`, the frame carrying this mount is about to draw
+        // immediately after this callback finishes.
+        window.on_next_frame(|_window, _cx| {
+            trace_first_frame();
+            smoke_first_frame();
+        });
+        return;
+    }
+    let armed = target.update(
+        cx,
         |_root: gpui::AnyView, window: &mut gpui::Window, _cx: &mut gpui::App| {
             window.on_next_frame(|window, _cx| {
                 window.on_next_frame(|_window, _cx| {
@@ -227,12 +242,20 @@ fn smoke_arm_first_frame(cx: &mut gpui::AsyncApp, window: gpui::AnyWindowHandle)
 /// Traces the frame GPUI draws after a mount batch, the first one that shows
 /// it: `on_next_frame` callbacks run before that draw, so the callback re-arms
 /// once.
-fn trace_next_content_frame(cx: &mut gpui::AsyncApp, window: gpui::AnyWindowHandle) {
+fn trace_next_content_frame(
+    cx: &mut gpui::App,
+    target: gpui::AnyWindowHandle,
+    current_window: Option<&mut gpui::Window>,
+) {
     if std::env::var_os("RN_GPUI_STARTUP_TRACE").is_none() {
         return;
     }
-    let _ = cx.update_window(
-        window,
+    if let Some(window) = current_window.filter(|window| window.window_handle() == target) {
+        window.on_next_frame(|_window, _cx| startup_trace("content frame presented"));
+        return;
+    }
+    let _ = target.update(
+        cx,
         |_root: gpui::AnyView, window: &mut gpui::Window, _cx: &mut gpui::App| {
             window.on_next_frame(|window, _cx| {
                 window.on_next_frame(|_window, _cx| startup_trace("content frame presented"));
@@ -259,9 +282,24 @@ pub(crate) fn epoch_ms() -> f64 {
 /// Logs the frame drawn after a mount batch. `on_next_frame` callbacks run just
 /// before that frame's draw and present, on the main thread, so a task spawned
 /// from the callback runs once both are done.
-fn trace_mount_presented(cx: &mut gpui::AsyncApp, window: gpui::AnyWindowHandle, batch: u64) {
-    let _ = cx.update_window(
-        window,
+fn trace_mount_presented(
+    cx: &mut gpui::App,
+    target: gpui::AnyWindowHandle,
+    current_window: Option<&mut gpui::Window>,
+    batch: u64,
+) {
+    if current_window.is_some_and(|window| window.window_handle() == target) {
+        cx.spawn(async move |_| {
+            eprintln!(
+                "[mount-trace] presented batch={batch} epoch_ms={:.3}",
+                epoch_ms()
+            );
+        })
+        .detach();
+        return;
+    }
+    let _ = target.update(
+        cx,
         move |_root: gpui::AnyView, window: &mut gpui::Window, _cx: &mut gpui::App| {
             window.on_next_frame(move |_window, cx| {
                 cx.spawn(async move |_| {
@@ -707,36 +745,278 @@ pub(crate) enum MainEvent {
     RustJob(rn_gpui_module::Job),
 }
 
-/// The next event to handle: the one `take_queued_mounts` stopped at, or else
-/// the next to arrive.
-async fn next_event(
-    rx: &async_channel::Receiver<MainEvent>,
-    held_back: &mut Option<MainEvent>,
-) -> Option<MainEvent> {
-    match held_back.take() {
-        Some(event) => Some(event),
-        None => rx.recv().await.ok(),
-    }
+/// Frame-safe `MainEvent`s that can be drained synchronously inside
+/// `window.on_next_frame` right after `host.on_frame(...)` returns without
+/// reordering past any barrier event (such as `SurfaceStopped` or a command).
+pub(crate) enum FrameDrainItem {
+    Mounts(Vec<MountBatch>),
+    AnimatedProps(AnimatedPropsFlat),
+    AnimatedActivity(bool),
 }
 
-/// `first` and the mount batches queued right behind it. The event that ends
-/// the run waits in `held_back`, so no event is handled out of order.
-fn take_queued_mounts(
-    rx: &async_channel::Receiver<MainEvent>,
-    first: MountBatch,
-    held_back: &mut Option<MainEvent>,
-) -> Vec<MountBatch> {
-    let mut batches = vec![first];
-    while let Ok(event) = rx.try_recv() {
-        match event {
-            MainEvent::Mount(batch) => batches.push(batch),
-            other => {
-                *held_back = Some(other);
-                break;
+/// Single-owner main-thread queue over `MainEvent`, shared between the async
+/// event loop and the synchronous post-`on_frame` mount drain. Preserves strict
+/// FIFO order across `held_back` and wakes a parked async consumer whenever
+/// synchronous draining holds back a non-frame event.
+#[derive(Clone)]
+pub(crate) struct MainEventQueue {
+    rx: async_channel::Receiver<MainEvent>,
+    held_back: Rc<RefCell<VecDeque<MainEvent>>>,
+    wake_tx: async_channel::Sender<()>,
+    wake_rx: async_channel::Receiver<()>,
+}
+
+impl MainEventQueue {
+    pub(crate) fn new(rx: async_channel::Receiver<MainEvent>) -> Self {
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
+        Self {
+            rx,
+            held_back: Rc::new(RefCell::new(VecDeque::new())),
+            wake_tx,
+            wake_rx,
+        }
+    }
+
+    /// The next event to handle in strict FIFO order: any event held back by a
+    /// prior mount/frame drain, or else the next event from the channel.
+    pub(crate) async fn next_event(&self) -> Option<MainEvent> {
+        loop {
+            if let Some(event) = self.held_back.borrow_mut().pop_front() {
+                return Some(event);
+            }
+            while self.wake_rx.try_recv().is_ok() {}
+            // Poll `wake_rx` on the left so a synchronous drain that moved an
+            // event into `held_back` always wins before `rx.recv()` can pop a
+            // later event out of order.
+            let wake_fut = self.wake_rx.recv();
+            let recv_fut = self.rx.recv();
+            futures::pin_mut!(wake_fut);
+            futures::pin_mut!(recv_fut);
+            match future::select(wake_fut, recv_fut).await {
+                Either::Left((Ok(()), _)) => continue,
+                Either::Left((Err(_), _)) => return self.rx.recv().await.ok(),
+                Either::Right((Ok(event), _)) => {
+                    let mut held_back = self.held_back.borrow_mut();
+                    if held_back.is_empty() {
+                        return Some(event);
+                    }
+                    held_back.push_back(event);
+                    return held_back.pop_front();
+                }
+                Either::Right((Err(_), _)) => {
+                    return self.held_back.borrow_mut().pop_front();
+                }
             }
         }
     }
-    batches
+
+    /// `first` and the mount batches queued right behind it. The first non-Mount
+    /// event waits in `held_back`, so no event is handled out of order.
+    pub(crate) fn take_queued_mounts(&self, first: MountBatch) -> Vec<MountBatch> {
+        let mut batches = vec![first];
+        let mut held_back = self.held_back.borrow_mut();
+        while matches!(held_back.front(), Some(MainEvent::Mount(_))) {
+            if let Some(MainEvent::Mount(batch)) = held_back.pop_front() {
+                batches.push(batch);
+            }
+        }
+        if !held_back.is_empty() {
+            return batches;
+        }
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                MainEvent::Mount(batch) => batches.push(batch),
+                other => {
+                    held_back.push_back(other);
+                    let _ = self.wake_tx.try_send(());
+                    break;
+                }
+            }
+        }
+        batches
+    }
+
+    /// Synchronously drains the leading contiguous run of frame-safe events
+    /// (`Mount`, `AnimatedProps`, `AnimatedActivity`) in strict FIFO order.
+    /// Stops at the first barrier event, holding it back and waking the async
+    /// loop so no event is reordered or stranded.
+    pub(crate) fn take_frame_drain_items(&self) -> Vec<FrameDrainItem> {
+        let mut items: Vec<FrameDrainItem> = Vec::new();
+        let push_frame_event =
+            |items: &mut Vec<FrameDrainItem>, event: MainEvent| -> Option<MainEvent> {
+                match event {
+                    MainEvent::Mount(batch) => {
+                        if let Some(FrameDrainItem::Mounts(batches)) = items.last_mut() {
+                            batches.push(batch);
+                        } else {
+                            items.push(FrameDrainItem::Mounts(vec![batch]));
+                        }
+                        None
+                    }
+                    MainEvent::AnimatedProps(props) => {
+                        items.push(FrameDrainItem::AnimatedProps(props));
+                        None
+                    }
+                    MainEvent::AnimatedActivity(active) => {
+                        items.push(FrameDrainItem::AnimatedActivity(active));
+                        None
+                    }
+                    other => Some(other),
+                }
+            };
+
+        let mut held_back = self.held_back.borrow_mut();
+        while let Some(front) = held_back.pop_front() {
+            if let Some(barrier) = push_frame_event(&mut items, front) {
+                held_back.push_front(barrier);
+                return items;
+            }
+        }
+        while let Ok(event) = self.rx.try_recv() {
+            if let Some(barrier) = push_frame_event(&mut items, event) {
+                held_back.push_back(barrier);
+                let _ = self.wake_tx.try_send(());
+                break;
+            }
+        }
+        items
+    }
+}
+
+fn notify_cpp_mount_batches_applied(count: usize) {
+    for _ in 0..count {
+        // SAFETY: the C++ function decrements an atomic counter and takes no arguments.
+        unsafe { rn_gpui_mount_batch_applied() };
+    }
+}
+
+pub(crate) struct MountApplier {
+    store: gpui::Entity<ViewStore>,
+    smoke: bool,
+    smoke_frame_armed: bool,
+    startup_mounts_traced: u32,
+    mount_batches_traced: u64,
+    on_applied: Box<dyn Fn(usize)>,
+}
+
+impl MountApplier {
+    pub(crate) fn new(store: gpui::Entity<ViewStore>, smoke: bool) -> Self {
+        Self::with_applied_callback(store, smoke, notify_cpp_mount_batches_applied)
+    }
+
+    pub(crate) fn with_applied_callback(
+        store: gpui::Entity<ViewStore>,
+        smoke: bool,
+        on_applied: impl Fn(usize) + 'static,
+    ) -> Self {
+        Self {
+            store,
+            smoke,
+            smoke_frame_armed: false,
+            startup_mounts_traced: 0,
+            mount_batches_traced: 0,
+            on_applied: Box::new(on_applied),
+        }
+    }
+
+    pub(crate) fn apply_batches(
+        &mut self,
+        queued: Vec<MountBatch>,
+        mut current_window: Option<&mut gpui::Window>,
+        cx: &mut App,
+    ) {
+        let received = queued.len();
+        for batch in crate::mount_coalesce::coalesce(queued) {
+            let surface_id = batch.surface_id;
+            let ops = batch.ops.len();
+            let started = std::time::Instant::now();
+            if let Some(window) = current_window.as_deref_mut() {
+                crate::store::apply_mount_batch_in_window(&self.store, batch, window, cx);
+            } else {
+                crate::store::apply_mount_batch(&self.store, batch, cx);
+            }
+            let elapsed = started.elapsed().as_secs_f32() * 1000.0;
+            if crate::desktop::perf_trace::is_capturing_mounts() {
+                crate::desktop::perf_trace::record_mount(
+                    started,
+                    surface_id,
+                    ops,
+                    f64::from(elapsed),
+                );
+            }
+            crate::desktop::perf_monitor::record_mount(cx, elapsed);
+            if surface_id == APP_SURFACE_ID && mount_trace_enabled() {
+                self.mount_batches_traced += 1;
+                eprintln!(
+                    "[mount-trace] applied batch={} ops={ops} store_apply_ms={elapsed:.2} epoch_ms={:.3}",
+                    self.mount_batches_traced,
+                    epoch_ms()
+                );
+                let window = self.store.read(cx).window;
+                trace_mount_presented(
+                    cx,
+                    window,
+                    current_window.as_deref_mut(),
+                    self.mount_batches_traced,
+                );
+            }
+            if surface_id == APP_SURFACE_ID && self.startup_mounts_traced < 16 {
+                self.startup_mounts_traced += 1;
+                startup_trace(&format!(
+                    "mount applied ops={ops} store_apply_ms={elapsed:.1}"
+                ));
+                let window = self.store.read(cx).window;
+                trace_next_content_frame(cx, window, current_window.as_deref_mut());
+            }
+            // Smoke mode: an app-surface batch is React content, so
+            // the frame GPUI draws after it is the one a human sees.
+            if self.smoke && !self.smoke_frame_armed && surface_id == APP_SURFACE_ID {
+                self.smoke_frame_armed = true;
+                let window = self.store.read(cx).window;
+                smoke_arm_first_frame(cx, window, current_window.as_deref_mut());
+            }
+        }
+        (self.on_applied)(received);
+    }
+}
+
+pub(crate) fn install_sync_frame_drain(
+    frame_hook: &crate::frame::FrameHook,
+    event_queue: &MainEventQueue,
+    mount_applier: &Rc<RefCell<MountApplier>>,
+    store: &gpui::Entity<ViewStore>,
+) {
+    let queue = event_queue.clone();
+    let applier = mount_applier.clone();
+    let store = store.clone();
+    let hook = frame_hook.clone();
+    frame_hook.set_post_frame_drain(move |window, cx| {
+        for item in queue.take_frame_drain_items() {
+            match item {
+                FrameDrainItem::Mounts(batches) => {
+                    applier
+                        .borrow_mut()
+                        .apply_batches(batches, Some(window), cx);
+                }
+                FrameDrainItem::AnimatedProps(props) => {
+                    crate::store::apply_animated_props(&store, &props, cx);
+                }
+                FrameDrainItem::AnimatedActivity(active) => {
+                    hook.set_animation_active_in_frame(active, window, cx);
+                }
+            }
+        }
+    });
+}
+
+pub(crate) fn apply_animated_activity(store: &gpui::Entity<ViewStore>, active: bool, cx: &mut App) {
+    let (windows, frame_hook) = {
+        let store = store.read(cx);
+        (store.live_windows(), store.frame_hook.clone())
+    };
+    if !frame_hook.set_animation_active_for_windows(active, &windows, cx) {
+        log::debug!("[native-animated] failed to update GPUI window activity");
+    }
 }
 
 pub type WindowOptionsHook = Box<dyn FnOnce(&mut WindowOptions) + 'static>;
@@ -2861,10 +3141,11 @@ pub fn run_with(mut config: DesktopAppConfig) {
             .detach();
         }
 
+        let event_queue = MainEventQueue::new(rx);
+        let mount_applier = Rc::new(RefCell::new(MountApplier::new(store.clone(), smoke)));
+        install_sync_frame_drain(&frame_hook, &event_queue, &mount_applier, &store);
+
         cx.spawn(async move |cx| {
-            let mut smoke_frame_armed = false;
-            let mut startup_mounts_traced = 0u32;
-            let mut mount_batches_traced = 0u64;
             #[cfg(feature = "visual-capture")]
             for (delay_ms, path) in screenshots {
                 let store = store.clone();
@@ -2883,54 +3164,13 @@ pub fn run_with(mut config: DesktopAppConfig) {
                 })
                 .detach();
             }
-            let mut held_back = None;
-            while let Some(event) = next_event(&rx, &mut held_back).await {
+            while let Some(event) = event_queue.next_event().await {
                 match event {
                     MainEvent::Mount(batch) => {
-                        let queued = take_queued_mounts(&rx, batch, &mut held_back);
-                        let received = queued.len();
-                        for batch in crate::mount_coalesce::coalesce(queued) {
-                            let surface_id = batch.surface_id;
-                            let ops = batch.ops.len();
-                            let started = std::time::Instant::now();
-                            cx.update(|cx| crate::store::apply_mount_batch(&store, batch, cx));
-                            let elapsed = started.elapsed().as_secs_f32() * 1000.0;
-                            if crate::desktop::perf_trace::is_capturing_mounts() {
-                                crate::desktop::perf_trace::record_mount(
-                                    started,
-                                    surface_id,
-                                    ops,
-                                    f64::from(elapsed),
-                                );
-                            }
-                            cx.update(|cx| crate::desktop::perf_monitor::record_mount(cx, elapsed));
-                            if surface_id == APP_SURFACE_ID && mount_trace_enabled() {
-                                mount_batches_traced += 1;
-                                eprintln!(
-                                    "[mount-trace] applied batch={mount_batches_traced} ops={ops} store_apply_ms={elapsed:.2} epoch_ms={:.3}",
-                                    epoch_ms()
-                                );
-                                let window = store.read_with(cx, |store, _| store.window);
-                                trace_mount_presented(cx, window, mount_batches_traced);
-                            }
-                            if surface_id == APP_SURFACE_ID && startup_mounts_traced < 16 {
-                                startup_mounts_traced += 1;
-                                startup_trace(&format!("mount applied ops={ops} store_apply_ms={elapsed:.1}"));
-                                let window = store.read_with(cx, |store, _| store.window);
-                                trace_next_content_frame(cx, window);
-                            }
-                            // Smoke mode: an app-surface batch is React content, so
-                            // the frame GPUI draws after it is the one a human sees.
-                            if smoke && !smoke_frame_armed && surface_id == APP_SURFACE_ID {
-                                smoke_frame_armed = true;
-                                let window = store.read_with(cx, |store, _| store.window);
-                                smoke_arm_first_frame(cx, window);
-                            }
-                        }
-                        for _ in 0..received {
-                            // SAFETY: the C++ function decrements an atomic counter and takes no arguments.
-                            unsafe { rn_gpui_mount_batch_applied() };
-                        }
+                        let queued = event_queue.take_queued_mounts(batch);
+                        cx.update(|cx| {
+                            mount_applier.borrow_mut().apply_batches(queued, None, cx);
+                        });
                     }
                     MainEvent::SurfaceStopped(surface_id) => {
                         if surface_id == rn_gpui_sys::ALL_SURFACES {
@@ -2987,9 +3227,7 @@ pub fn run_with(mut config: DesktopAppConfig) {
                         cx.update(|cx| crate::desktop::dev_menu::perform(cx, &id));
                     }
                     MainEvent::DevSetting { name, enabled } => {
-                        cx.update(|cx| {
-                            crate::desktop::dev_menu::apply_setting(cx, &name, enabled)
-                        });
+                        cx.update(|cx| crate::desktop::dev_menu::apply_setting(cx, &name, enabled));
                     }
                     MainEvent::DesktopCommand(command) => {
                         cx.update(|cx| command(cx));
@@ -3007,24 +3245,17 @@ pub fn run_with(mut config: DesktopAppConfig) {
                         cx.update(|cx| crate::store::apply_animated_props(&store, &props, cx));
                     }
                     MainEvent::AnimatedActivity(active) => {
-                        let (window, frame_hook) = store
-                            .read_with(cx, |store, _| (store.window, store.frame_hook.clone()));
-                        if let Err(error) = cx.update_window(window, move |_root, window, cx| {
-                            frame_hook.set_animation_active(active, window, cx);
-                        }) {
-                            log::debug!(
-                                "[native-animated] failed to update GPUI window activity: {error}"
-                            );
-                        }
+                        cx.update(|cx| apply_animated_activity(&store, active, cx));
                     }
                     MainEvent::TextInputCommand { tag, focus } => {
                         let target = store.read_with(cx, |store, _| {
-                            store
-                                .tree
-                                .borrow()
-                                .nodes
-                                .contains_key(&tag)
-                                .then(|| (store.window, store.tree.clone(), store.focus_registry.downgrade()))
+                            store.tree.borrow().nodes.contains_key(&tag).then(|| {
+                                (
+                                    store.window,
+                                    store.tree.clone(),
+                                    store.focus_registry.downgrade(),
+                                )
+                            })
                         });
                         if let Some((window_handle, tree, focus_registry)) = target {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
@@ -3041,12 +3272,13 @@ pub fn run_with(mut config: DesktopAppConfig) {
                     }
                     MainEvent::AccessibilityFocus(tag) => {
                         let target = store.read_with(cx, |store, _| {
-                            store
-                                .tree
-                                .borrow()
-                                .nodes
-                                .contains_key(&tag)
-                                .then(|| (store.window, store.tree.clone(), store.focus_registry.downgrade()))
+                            store.tree.borrow().nodes.contains_key(&tag).then(|| {
+                                (
+                                    store.window,
+                                    store.tree.clone(),
+                                    store.focus_registry.downgrade(),
+                                )
+                            })
                         });
                         if let Some((window_handle, tree, focus_registry)) = target {
                             let _ = cx.update_window(window_handle, move |_root, window, cx| {
@@ -3061,15 +3293,16 @@ pub fn run_with(mut config: DesktopAppConfig) {
                         }
                     }
                     MainEvent::NativeRootOps { root, payload } => {
-                        let _ = cx.update(|cx| crate::builtins::native_root::apply_ops(cx, root, &payload));
+                        let _ = cx.update(|cx| {
+                            crate::builtins::native_root::apply_ops(cx, root, &payload)
+                        });
                     }
                     MainEvent::HostCommand { tag, command, args } => {
                         let target = store.read_with(cx, |store, _| {
                             let tree = store.tree.borrow();
                             tree.nodes.get(&tag).map(|node| {
-                                let window = store
-                                    .window_for(node.surface_id)
-                                    .unwrap_or(store.window);
+                                let window =
+                                    store.window_for(node.surface_id).unwrap_or(store.window);
                                 (window, store.tree.clone())
                             })
                         });
@@ -3086,7 +3319,12 @@ pub fn run_with(mut config: DesktopAppConfig) {
                             });
                         }
                     }
-                    MainEvent::BuiltinCommand { tag, component, name, args } => {
+                    MainEvent::BuiltinCommand {
+                        tag,
+                        component,
+                        name,
+                        args,
+                    } => {
                         let window_handle = store.read_with(cx, |store, _| {
                             store
                                 .tree
@@ -3531,16 +3769,12 @@ mod tests {
         for event in [mount(2), mount(3), MainEvent::MainTask(7), mount(4)] {
             tx.send_blocking(event).unwrap();
         }
-        let mut held_back = None;
+        let queue = MainEventQueue::new(rx);
 
-        let taken = take_queued_mounts(
-            &rx,
-            MountBatch {
-                surface_id: 1,
-                ..Default::default()
-            },
-            &mut held_back,
-        );
+        let taken = queue.take_queued_mounts(MountBatch {
+            surface_id: 1,
+            ..Default::default()
+        });
 
         assert_eq!(
             taken
@@ -3549,8 +3783,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
-        assert!(matches!(held_back, Some(MainEvent::MainTask(7))));
-        assert!(matches!(rx.try_recv(), Ok(MainEvent::Mount(batch)) if batch.surface_id == 4));
+        assert!(matches!(
+            queue.held_back.borrow().front(),
+            Some(MainEvent::MainTask(7))
+        ));
+        assert!(matches!(
+            queue.rx.try_recv(),
+            Ok(MainEvent::Mount(batch)) if batch.surface_id == 4
+        ));
     }
 
     #[test]
