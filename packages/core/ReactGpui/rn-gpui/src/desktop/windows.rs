@@ -595,6 +595,29 @@ pub fn close_window(cx: &mut App, key: u32, force: bool) -> DesktopResult {
     Ok(json!({"windowId": key}))
 }
 
+/// Whether `window_id` is currently known to be visible and not minimized.
+/// Defaults to `true` when window tracking is unavailable (e.g. unit tests).
+pub(crate) fn is_window_visible_and_unminimized(cx: &App, window_id: gpui::WindowId) -> bool {
+    let Some(key) = cx
+        .try_global::<DesktopWindowsGlobal>()
+        .and_then(|windows| windows.0.key_for_window_id(window_id))
+    else {
+        return true;
+    };
+    let Some(state) = super::window_mirror::get(key) else {
+        return true;
+    };
+    let visible = state
+        .get("isVisible")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let minimized = state
+        .get("isMinimized")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    visible && !minimized
+}
+
 /// `remove_window` is false when the platform is already closing the window:
 /// GPUI must not be asked to remove it again from inside that callback.
 fn finish_close(cx: &mut App, key: u32, entry: WindowEntry, remove_window: bool) {
@@ -616,7 +639,16 @@ fn finish_close(cx: &mut App, key: u32, entry: WindowEntry, remove_window: bool)
         // batches apply first, which is also the order React Native expects:
         // stop is the last thing a closing surface sees.
         store.update(cx, |store, _cx| store.unregister_window(surface_id));
-        let host = store.read(cx).host.clone();
+        let (host, frame_hook, remaining_windows) = {
+            let store = store.read(cx);
+            let windows: Vec<_> = store
+                .live_windows()
+                .into_iter()
+                .filter(|candidate| candidate.window_id() != handle.window_id())
+                .collect();
+            (store.host.clone(), store.frame_hook.clone(), windows)
+        };
+        frame_hook.on_window_closed(handle.window_id(), &remaining_windows, cx);
         cx.defer(move |cx| {
             host.stop_surface(surface_id);
             crate::builtins::image::trim_caches(cx);

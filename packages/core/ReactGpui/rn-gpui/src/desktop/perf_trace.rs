@@ -31,6 +31,7 @@ pub const MAX_DURATION_MS: u64 = 300_000;
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const CPU_PROFILER_SAMPLING_INTERVAL_US: i32 = 100;
 const MAX_RECORDED_MOUNTS: usize = 100_000;
+const MAX_RECORDED_TIMINGS: usize = 100_000;
 const SLOW_FRAMES_LIMIT: usize = 10;
 
 /// Public result returned to TurboModule callers and emitted in
@@ -306,6 +307,26 @@ impl FrameSample {
         self.draw_ms() + self.present_ms().unwrap_or(0.0)
     }
 
+    /// How many display refreshes elapsed while pending dirty changes waited
+    /// before the frame signal/draw began (`dirty_at` to `signal_at`, falling
+    /// back to `draw_start` when `signal_at` is unavailable), using the same
+    /// ceiling rule as `missed_refreshes`. Complementary to `missed_refreshes`,
+    /// which measures post-`max(dirty_at, signal_at)` draw/present work.
+    pub(crate) fn starved_refreshes(&self) -> u64 {
+        let (Some(dirty_at), Some(refresh_interval)) = (self.dirty_at, self.refresh_interval)
+        else {
+            return 0;
+        };
+        let interval_ns = refresh_interval.as_nanos();
+        if interval_ns == 0 {
+            return 0;
+        }
+        let wait_end = self.signal_at.unwrap_or(self.draw_start);
+        let wait = wait_end.saturating_duration_since(dirty_at);
+        let refreshes = wait.as_nanos().div_ceil(interval_ns).max(1);
+        u64::try_from(refreshes - 1).unwrap_or(u64::MAX)
+    }
+
     fn to_json(&self, t0: Instant) -> Value {
         let t_ms = round3(duration_ms(self.draw_start.saturating_duration_since(t0)));
         let dirty_to_draw_ms = self
@@ -328,6 +349,7 @@ impl FrameSample {
             "invalidations": self.invalidations,
             "late": self.late,
             "missedRefreshes": self.missed_refreshes,
+            "starvedRefreshes": self.starved_refreshes(),
         })
     }
 }
@@ -338,6 +360,12 @@ pub(crate) struct RawMountEvent {
     pub surface_id: i32,
     pub ops: usize,
     pub apply_ms: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawTimingEvent {
+    pub started: Instant,
+    pub duration_ms: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -401,11 +429,13 @@ impl CpuProfilerBackend for CxxCpuProfilerBackend {
 /// capture.
 static ACTIVE_CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CAPTURE_DURATION_MS: AtomicU64 = AtomicU64::new(0);
-static TRACE_MOUNTS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRACE_EVENTS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RELOADED_DURING_CAPTURE: AtomicBool = AtomicBool::new(false);
 static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_PROFILER_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_MOUNTS: Mutex<Vec<RawMountEvent>> = Mutex::new(Vec::new());
+static ACTIVE_ON_FRAMES: Mutex<Vec<RawTimingEvent>> = Mutex::new(Vec::new());
+static ACTIVE_POINTER_EVENTS: Mutex<Vec<RawTimingEvent>> = Mutex::new(Vec::new());
 static PENDING_PROFILER_STOPS: OnceLock<Mutex<HashMap<u64, oneshot::Sender<String>>>> =
     OnceLock::new();
 static PROFILER_HANDLER_INSTALLED: OnceLock<()> = OnceLock::new();
@@ -456,8 +486,8 @@ fn is_capture_cancelled(capture_gen: u64) -> bool {
 
 /// Fast single-atomic check for `bootstrap.rs` mount loop (zero cost when idle).
 #[inline]
-pub fn is_capturing_mounts() -> bool {
-    TRACE_MOUNTS_ACTIVE.load(Ordering::Relaxed)
+pub fn is_capturing_events() -> bool {
+    TRACE_EVENTS_ACTIVE.load(Ordering::Relaxed)
 }
 
 /// Whether a performance trace capture is currently active.
@@ -476,7 +506,7 @@ pub fn active_duration_ms() -> Option<u64> {
 
 /// Records one applied `MountBatch` while a trace capture is active.
 pub fn record_mount(started: Instant, surface_id: i32, ops: usize, apply_ms: f64) {
-    if !TRACE_MOUNTS_ACTIVE.load(Ordering::Relaxed) {
+    if !TRACE_EVENTS_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
     let mut mounts = ACTIVE_MOUNTS
@@ -492,6 +522,54 @@ pub fn record_mount(started: Instant, surface_id: i32, ops: usize, apply_ms: f64
     }
 }
 
+fn record_timing(buffer: &Mutex<Vec<RawTimingEvent>>, started: Instant, duration_ms: f64) {
+    if !TRACE_EVENTS_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut events = buffer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if events.len() < MAX_RECORDED_TIMINGS {
+        events.push(RawTimingEvent {
+            started,
+            duration_ms,
+        });
+    }
+}
+
+fn drain_buffer<T>(buffer: &Mutex<Vec<T>>) -> Vec<T> {
+    let mut locked = buffer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::take(&mut *locked)
+}
+
+/// Records one `Host::on_frame` call duration while a trace capture is active.
+pub fn record_on_frame(started: Instant, duration_ms: f64) {
+    record_timing(&ACTIVE_ON_FRAMES, started, duration_ms);
+}
+
+/// Records one `Host::dispatch_pointer_event` call duration while a trace
+/// capture is active.
+pub fn record_pointer_event(started: Instant, duration_ms: f64) {
+    record_timing(&ACTIVE_POINTER_EVENTS, started, duration_ms);
+}
+
+fn clear_active_event_buffers() {
+    ACTIVE_MOUNTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    ACTIVE_ON_FRAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    ACTIVE_POINTER_EVENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
 /// Marks the active trace capture (if any) as having experienced a JS reload.
 pub fn note_reload() {
     if is_capturing() {
@@ -505,11 +583,8 @@ pub fn note_reload() {
 pub fn shutdown() {
     ACTIVE_CAPTURE_GEN.store(0, Ordering::Release);
     ACTIVE_CAPTURE_DURATION_MS.store(0, Ordering::Release);
-    TRACE_MOUNTS_ACTIVE.store(false, Ordering::Release);
-    ACTIVE_MOUNTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+    TRACE_EVENTS_ACTIVE.store(false, Ordering::Release);
+    clear_active_event_buffers();
     #[cfg(feature = "perf-timing")]
     gpui::profiler::set_trace_enabled(false);
     // Drop pending senders rather than sending an empty payload so in-flight
@@ -521,7 +596,7 @@ pub fn shutdown() {
 }
 
 /// RAII guard guaranteeing `gpui::profiler::set_trace_enabled(false)`,
-/// `TRACE_MOUNTS_ACTIVE = false`, and `ACTIVE_CAPTURE_GEN = 0` are always
+/// `TRACE_EVENTS_ACTIVE = false`, and `ACTIVE_CAPTURE_GEN = 0` are always
 /// restored for its own capture generation even on error, reload, panic, or
 /// task cancellation, without ever clearing a newer capture's state.
 struct CaptureCleanupGuard {
@@ -555,11 +630,8 @@ impl CaptureCleanupGuard {
             .is_ok()
         {
             ACTIVE_CAPTURE_DURATION_MS.store(0, Ordering::Release);
-            TRACE_MOUNTS_ACTIVE.store(false, Ordering::Release);
-            ACTIVE_MOUNTS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
+            TRACE_EVENTS_ACTIVE.store(false, Ordering::Release);
+            clear_active_event_buffers();
             #[cfg(feature = "perf-timing")]
             gpui::profiler::set_trace_enabled(false);
             return true;
@@ -884,6 +956,8 @@ pub(crate) struct TraceArtifactInput {
     pub layout_stats: Option<LayoutStatsDelta>,
     pub frames: Vec<FrameSample>,
     pub mounts: Vec<RawMountEvent>,
+    pub on_frames: Vec<RawTimingEvent>,
+    pub pointer_events: Vec<RawTimingEvent>,
     pub js_profile_json: Option<String>,
     pub js_start_offset_us: u64,
 }
@@ -927,6 +1001,19 @@ pub(crate) fn build_trace_artifacts(input: &TraceArtifactInput) -> BuiltTraceArt
         .iter()
         .map(|frame| frame.missed_refreshes)
         .sum();
+    let starved_refreshes: u64 = input
+        .frames
+        .iter()
+        .map(FrameSample::starved_refreshes)
+        .sum();
+
+    let on_frame_durations: Vec<f64> = input.on_frames.iter().map(|e| e.duration_ms).collect();
+    let pointer_event_durations: Vec<f64> =
+        input.pointer_events.iter().map(|e| e.duration_ms).collect();
+    let on_frame_count = input.on_frames.len() as u64;
+    let pointer_event_count = input.pointer_events.len() as u64;
+    let on_frame_pct = Percentiles::from_samples(&on_frame_durations);
+    let pointer_event_pct = Percentiles::from_samples(&pointer_event_durations);
 
     let mount_batches = input.mounts.len() as u64;
     let mount_ops_total: u64 = input.mounts.iter().map(|m| m.ops as u64).sum();
@@ -943,11 +1030,16 @@ pub(crate) fn build_trace_artifacts(input: &TraceArtifactInput) -> BuiltTraceArt
         "frameCount": frame_count,
         "lateFrames": late_frames,
         "missedRefreshes": missed_refreshes,
+        "starvedRefreshes": starved_refreshes,
         "drawMs": draw_pct.to_json(),
         "requestLayoutMs": request_layout_pct.to_json(),
         "prepaintMs": prepaint_pct.to_json(),
         "paintMs": paint_pct.to_json(),
         "presentMs": present_pct.to_json(),
+        "onFrameCount": on_frame_count,
+        "onFrameMs": on_frame_pct.to_json(),
+        "pointerEventCount": pointer_event_count,
+        "pointerEventMs": pointer_event_pct.to_json(),
         "mountBatches": mount_batches,
         "mountOpsTotal": mount_ops_total,
         "mountApplyMaxMs": mount_apply_max_ms,
@@ -991,6 +1083,30 @@ pub(crate) fn build_trace_artifacts(input: &TraceArtifactInput) -> BuiltTraceArt
         })
         .collect();
 
+    let mut sorted_on_frames = input.on_frames.clone();
+    sorted_on_frames.sort_by_key(|e| e.started);
+    let on_frames_json: Vec<Value> = sorted_on_frames
+        .iter()
+        .map(|event| {
+            json!({
+                "tMs": round3(duration_ms(event.started.saturating_duration_since(input.t0))),
+                "durationMs": round3(event.duration_ms),
+            })
+        })
+        .collect();
+
+    let mut sorted_pointer_events = input.pointer_events.clone();
+    sorted_pointer_events.sort_by_key(|e| e.started);
+    let pointer_events_json: Vec<Value> = sorted_pointer_events
+        .iter()
+        .map(|event| {
+            json!({
+                "tMs": round3(duration_ms(event.started.saturating_duration_since(input.t0))),
+                "durationMs": round3(event.duration_ms),
+            })
+        })
+        .collect();
+
     let started_at_rfc3339 = format_rfc3339_utc(input.started_at);
     let gpui_frames_json = json!({
         "schemaVersion": 1,
@@ -1018,9 +1134,17 @@ pub(crate) fn build_trace_artifacts(input: &TraceArtifactInput) -> BuiltTraceArt
         "slowFrames": slow_frames,
         "frames": frames_json,
         "mounts": mounts_json,
+        "onFrames": on_frames_json,
+        "pointerEvents": pointer_events_json,
     });
 
-    let chrome_trace_json = build_chrome_trace_json(input, &sorted_mounts, &started_at_rfc3339);
+    let chrome_trace_json = build_chrome_trace_json(
+        input,
+        &sorted_mounts,
+        &sorted_on_frames,
+        &sorted_pointer_events,
+        &started_at_rfc3339,
+    );
 
     BuiltTraceArtifacts {
         gpui_frames_json,
@@ -1036,13 +1160,20 @@ pub(crate) fn build_trace_artifacts(input: &TraceArtifactInput) -> BuiltTraceArt
 fn build_chrome_trace_json(
     input: &TraceArtifactInput,
     sorted_mounts: &[RawMountEvent],
+    sorted_on_frames: &[RawTimingEvent],
+    sorted_pointer_events: &[RawTimingEvent],
     started_at_rfc3339: &str,
 ) -> Value {
     let pid = input.pid;
     let main_tid = 1u32;
     let js_tid = 2u32;
-    let mut events: Vec<Value> =
-        Vec::with_capacity(3 + input.frames.len() * 5 + sorted_mounts.len() + 2);
+    let mut events: Vec<Value> = Vec::with_capacity(
+        3 + input.frames.len() * 5
+            + sorted_mounts.len()
+            + sorted_on_frames.len()
+            + sorted_pointer_events.len()
+            + 2,
+    );
 
     events.push(json!({
         "name": "process_name",
@@ -1082,6 +1213,7 @@ fn build_chrome_trace_json(
                 "invalidations": frame.invalidations,
                 "late": frame.late,
                 "missedRefreshes": frame.missed_refreshes,
+                "starvedRefreshes": frame.starved_refreshes(),
             },
         }));
 
@@ -1140,6 +1272,34 @@ fn build_chrome_trace_json(
                 "surfaceId": mount.surface_id,
                 "ops": mount.ops,
             },
+        }));
+    }
+
+    for on_frame in sorted_on_frames {
+        let start_us = duration_us(on_frame.started.saturating_duration_since(input.t0));
+        let dur_us = (on_frame.duration_ms.max(0.0) * 1_000.0).round() as u64;
+        events.push(json!({
+            "name": "HostOnFrame",
+            "cat": "rn.frame",
+            "ph": "X",
+            "pid": pid,
+            "tid": main_tid,
+            "ts": start_us,
+            "dur": dur_us,
+        }));
+    }
+
+    for pointer in sorted_pointer_events {
+        let start_us = duration_us(pointer.started.saturating_duration_since(input.t0));
+        let dur_us = (pointer.duration_ms.max(0.0) * 1_000.0).round() as u64;
+        events.push(json!({
+            "name": "HostPointerEvent",
+            "cat": "rn.pointer",
+            "ph": "X",
+            "pid": pid,
+            "tid": main_tid,
+            "ts": start_us,
+            "dur": dur_us,
         }));
     }
 
@@ -1384,13 +1544,8 @@ pub(crate) fn start_capture_with_backend(
     #[cfg(feature = "perf-timing")]
     let start_layout_stats = snapshot_window_layout_stats(cx);
 
-    {
-        let mut mounts = ACTIVE_MOUNTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        mounts.clear();
-    }
-    TRACE_MOUNTS_ACTIVE.store(true, Ordering::Release);
+    clear_active_event_buffers();
+    TRACE_EVENTS_ACTIVE.store(true, Ordering::Release);
 
     #[cfg(feature = "perf-timing")]
     let mut frame_collector = {
@@ -1442,13 +1597,10 @@ pub(crate) fn start_capture_with_backend(
                 events
             };
 
-            TRACE_MOUNTS_ACTIVE.store(false, Ordering::Release);
-            let mounts = {
-                let mut locked = ACTIVE_MOUNTS
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::mem::take(&mut *locked)
-            };
+            TRACE_EVENTS_ACTIVE.store(false, Ordering::Release);
+            let mounts = drain_buffer(&ACTIVE_MOUNTS);
+            let on_frames = drain_buffer(&ACTIVE_ON_FRAMES);
+            let pointer_events = drain_buffer(&ACTIVE_POINTER_EVENTS);
 
             let duration_ms = duration_ms(t0.elapsed());
             let memory_end = capture_memory_snapshot(cx);
@@ -1478,6 +1630,8 @@ pub(crate) fn start_capture_with_backend(
                 layout_stats,
                 frames,
                 mounts,
+                on_frames,
+                pointer_events,
                 js_profile_json: None,
                 js_start_offset_us,
             }
@@ -2019,6 +2173,8 @@ mod tests {
             }),
             frames,
             mounts,
+            on_frames: Vec::new(),
+            pointer_events: Vec::new(),
             js_profile_json: Some(sample_cpu_profile_json()),
             js_start_offset_us: 250,
         };
@@ -2028,6 +2184,11 @@ mod tests {
         assert_eq!(built.late_frames, 1);
         assert_eq!(built.max_draw_ms, 22.0);
         assert_eq!(built.gpui_frames_json["summary"]["missedRefreshes"], 2);
+        // Both frames signaled 1 ms after dirty_at; slow draw on frame 1 is
+        // counted in missedRefreshes, not starvedRefreshes.
+        assert_eq!(built.gpui_frames_json["summary"]["starvedRefreshes"], 0);
+        assert_eq!(built.gpui_frames_json["frames"][0]["starvedRefreshes"], 0);
+        assert_eq!(built.gpui_frames_json["frames"][1]["starvedRefreshes"], 0);
         assert_eq!(built.gpui_frames_json["summary"]["mountBatches"], 1);
         assert_eq!(built.gpui_frames_json["summary"]["mountOpsTotal"], 42);
         assert_eq!(
@@ -2219,7 +2380,7 @@ mod tests {
             .expect("first capture should start");
 
             assert!(is_capturing());
-            assert!(is_capturing_mounts());
+            assert!(is_capturing_events());
             #[cfg(feature = "perf-timing")]
             assert!(gpui::profiler::trace_enabled());
 
@@ -2351,7 +2512,7 @@ mod tests {
 
         // Idle flags and menu restored.
         assert!(!is_capturing());
-        assert!(!is_capturing_mounts());
+        assert!(!is_capturing_events());
         #[cfg(feature = "perf-timing")]
         assert!(!gpui::profiler::trace_enabled());
 
@@ -2419,7 +2580,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&result.native_frames_path).unwrap()).unwrap();
         assert_eq!(doc["reloaded"], true);
         assert!(!is_capturing());
-        assert!(!is_capturing_mounts());
+        assert!(!is_capturing_events());
         #[cfg(feature = "perf-timing")]
         assert!(!gpui::profiler::trace_enabled());
 
@@ -2459,7 +2620,7 @@ mod tests {
             .advance_clock(Duration::from_millis(25));
         cx.run_until_parked();
 
-        assert!(!is_capturing_mounts());
+        assert!(!is_capturing_events());
         #[cfg(feature = "perf-timing")]
         assert!(!gpui::profiler::trace_enabled());
         // Still waiting for JS profiler stop timeout.
@@ -2487,7 +2648,7 @@ mod tests {
         assert_eq!(doc["summary"]["mountBatches"], 1);
         assert_eq!(doc["summary"]["mountOpsTotal"], 5);
         assert!(!is_capturing());
-        assert!(!is_capturing_mounts());
+        assert!(!is_capturing_events());
         #[cfg(feature = "perf-timing")]
         assert!(!gpui::profiler::trace_enabled());
 
@@ -2598,7 +2759,7 @@ mod tests {
         assert!(!root1.exists());
         // Capture 2 is still alive and capturing.
         assert!(is_capturing());
-        assert!(is_capturing_mounts());
+        assert!(is_capturing_events());
 
         cx.background_executor
             .advance_clock(Duration::from_millis(30));
@@ -2683,6 +2844,297 @@ mod tests {
             .collect();
         assert_eq!(titles.len(), 2);
         assert_ne!(titles[0], titles[1]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn starved_refreshes_counts_waited_refreshes_from_dirty_at_and_refresh_interval() {
+        let t0 = Instant::now();
+        let refresh_120hz = Duration::from_nanos(8_333_333);
+        let sample = |dirty_us: Option<u64>,
+                      signal_us: Option<u64>,
+                      draw_start_us: u64,
+                      draw_end_us: u64,
+                      refresh_interval: Option<Duration>,
+                      missed_refreshes: u64| FrameSample {
+            window_id: 1,
+            draw_start: t0 + Duration::from_micros(draw_start_us),
+            draw_end: t0 + Duration::from_micros(draw_end_us),
+            dirty_at: dirty_us.map(|us| t0 + Duration::from_micros(us)),
+            signal_at: signal_us.map(|us| t0 + Duration::from_micros(us)),
+            refresh_interval,
+            invalidations: 1,
+            request_layout: Duration::from_millis(1),
+            prepaint: Duration::from_millis(1),
+            paint: Duration::ZERO,
+            present_start: None,
+            present_end: None,
+            late: missed_refreshes > 0,
+            missed_refreshes,
+        };
+
+        // Healthy mid-interval async invalidation at 120Hz: dirty at 0.5ms,
+        // vsync signal on time at 8.33ms, draw 8.4ms..11.0ms (2.6ms draw).
+        // Wait before signal is 7.83ms <= 8.333ms => 0 starved (must NOT
+        // false-positive on draw_duration).
+        let healthy_mid_interval = sample(
+            Some(500),
+            Some(8_330),
+            8_400,
+            11_000,
+            Some(refresh_120hz),
+            0,
+        );
+        assert_eq!(healthy_mid_interval.starved_refreshes(), 0);
+
+        // Slow draw with on-time signal (dirty 28ms, signal 29ms, draw 30..52ms):
+        // missed_refreshes=2, starved_refreshes=0 (no double-counting).
+        let slow_draw_no_starvation = sample(
+            Some(28_000),
+            Some(29_000),
+            30_000,
+            52_000,
+            Some(refresh_120hz),
+            2,
+        );
+        assert_eq!(slow_draw_no_starvation.starved_refreshes(), 0);
+
+        // Exact 1 refresh interval pre-signal wait => 0 starved
+        let exact_one = FrameSample {
+            dirty_at: Some(t0),
+            signal_at: Some(t0 + refresh_120hz),
+            draw_start: t0 + refresh_120hz + Duration::from_micros(100),
+            draw_end: t0 + refresh_120hz + Duration::from_millis(2),
+            ..healthy_mid_interval.clone()
+        };
+        assert_eq!(exact_one.starved_refreshes(), 0);
+
+        // Sync mount drain dirtied after signal (signal_at < dirty_at) => 0 starved
+        assert_eq!(
+            sample(
+                Some(10_000),
+                Some(9_000),
+                10_100,
+                12_000,
+                Some(refresh_120hz),
+                0,
+            )
+            .starved_refreshes(),
+            0
+        );
+
+        // 24ms pre-signal wait at 120Hz (2.88 refreshes) with on-time draw => 2 starved
+        let mid_stall = sample(
+            Some(0),
+            Some(24_000),
+            24_100,
+            26_000,
+            Some(refresh_120hz),
+            0,
+        );
+        assert_eq!(mid_stall.starved_refreshes(), 2);
+
+        // 25ms pre-signal wait at 120Hz (25_000_000 / 8_333_333 = 3.00000012 refreshes) => 3 starved
+        assert_eq!(
+            sample(
+                Some(0),
+                Some(25_000),
+                25_100,
+                27_000,
+                Some(refresh_120hz),
+                0,
+            )
+            .starved_refreshes(),
+            3
+        );
+
+        // 145ms pre-signal wait at 120Hz (17.4 refreshes) with 2ms draw => 17 starved
+        let big_stall = sample(
+            Some(0),
+            Some(145_000),
+            146_000,
+            148_000,
+            Some(refresh_120hz),
+            0,
+        );
+        assert_eq!(big_stall.starved_refreshes(), 17);
+
+        // Without signal_at, falls back to draw_start - dirty_at (24ms => 2 starved)
+        assert_eq!(
+            sample(Some(0), None, 24_000, 26_000, Some(refresh_120hz), 0).starved_refreshes(),
+            2
+        );
+
+        // Missing dirty_at / refresh_interval / zero interval => 0 (no panic)
+        assert_eq!(
+            sample(None, Some(98_000), 99_000, 100_000, Some(refresh_120hz), 0).starved_refreshes(),
+            0
+        );
+        assert_eq!(
+            sample(Some(0), Some(98_000), 99_000, 100_000, None, 0).starved_refreshes(),
+            0
+        );
+        assert_eq!(
+            sample(
+                Some(0),
+                Some(98_000),
+                99_000,
+                100_000,
+                Some(Duration::ZERO),
+                0,
+            )
+            .starved_refreshes(),
+            0
+        );
+
+        let input = TraceArtifactInput {
+            app_id: "sh.paseo.gpui".to_string(),
+            app_name: "Paseo GPUI".to_string(),
+            pid: 999,
+            started_at: UNIX_EPOCH + Duration::from_secs(1_767_109_500),
+            t0,
+            duration_ms: 200.0,
+            reloaded: false,
+            js_profile_timed_out: false,
+            perf_timing_enabled: true,
+            memory_start: MemorySnapshot::default(),
+            memory_end: MemorySnapshot::default(),
+            layout_stats: None,
+            frames: vec![healthy_mid_interval, exact_one, mid_stall, big_stall],
+            mounts: Vec::new(),
+            on_frames: vec![
+                RawTimingEvent {
+                    started: t0 + Duration::from_millis(20),
+                    duration_ms: 6.75,
+                },
+                RawTimingEvent {
+                    started: t0 + Duration::from_millis(30),
+                    duration_ms: 2.25,
+                },
+            ],
+            pointer_events: vec![RawTimingEvent {
+                started: t0 + Duration::from_millis(18),
+                duration_ms: 0.45,
+            }],
+            js_profile_json: None,
+            js_start_offset_us: 0,
+        };
+
+        let built = build_trace_artifacts(&input);
+        assert_eq!(built.gpui_frames_json["summary"]["missedRefreshes"], 0);
+        assert_eq!(built.gpui_frames_json["summary"]["starvedRefreshes"], 19);
+        assert_eq!(built.gpui_frames_json["frames"][0]["starvedRefreshes"], 0);
+        assert_eq!(built.gpui_frames_json["frames"][1]["starvedRefreshes"], 0);
+        assert_eq!(built.gpui_frames_json["frames"][2]["starvedRefreshes"], 2);
+        assert_eq!(built.gpui_frames_json["frames"][3]["starvedRefreshes"], 17);
+
+        assert_eq!(built.gpui_frames_json["summary"]["onFrameCount"], 2);
+        assert_eq!(built.gpui_frames_json["summary"]["onFrameMs"]["max"], 6.75);
+        assert_eq!(built.gpui_frames_json["onFrames"][0]["durationMs"], 6.75);
+        assert_eq!(built.gpui_frames_json["onFrames"][1]["durationMs"], 2.25);
+
+        assert_eq!(built.gpui_frames_json["summary"]["pointerEventCount"], 1);
+        assert_eq!(
+            built.gpui_frames_json["summary"]["pointerEventMs"]["max"],
+            0.45
+        );
+        assert_eq!(
+            built.gpui_frames_json["pointerEvents"][0]["durationMs"],
+            0.45
+        );
+
+        let events = built.chrome_trace_json["traceEvents"]
+            .as_array()
+            .expect("traceEvents array");
+        assert!(events
+            .iter()
+            .any(|e| e["name"] == "FrameDraw" && e["args"]["starvedRefreshes"] == 17));
+        assert!(events
+            .iter()
+            .any(|e| e["name"] == "HostOnFrame" && e["cat"] == "rn.frame" && e["ph"] == "X"));
+        assert!(events.iter().any(|e| e["name"] == "HostPointerEvent"
+            && e["cat"] == "rn.pointer"
+            && e["ph"] == "X"));
+    }
+
+    #[gpui::test]
+    fn capture_records_host_on_frame_and_pointer_event_timings_only_while_active(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = CAPTURE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_traces_root("host-timings");
+        let profiler = FakeCpuProfiler::new(FakeStopBehavior::Immediate(String::new()));
+        let (store, _root_view) = crate::store::test_support::store_with_root(cx);
+        let host = cx.read_entity(&store, |store, _| store.host.clone());
+
+        // Calls outside an active capture must be ignored.
+        host.on_frame(1.0);
+        host.dispatch_pointer_event(&[1], 10.0, 20.0, 1, 1.0);
+
+        let (tx, mut rx) = oneshot::channel();
+        cx.update(|cx| {
+            app_menu::install(cx, "Paseo GPUI", true);
+            start_capture_with_backend(
+                cx,
+                CaptureOptions {
+                    duration: Duration::from_millis(20),
+                    stop_timeout: Duration::from_millis(100),
+                    show_alert: false,
+                    traces_dir_override: Some(root.clone()),
+                },
+                profiler.clone(),
+                Some(tx),
+            )
+            .expect("capture starts");
+
+            host.on_frame(16.0);
+            host.on_frame(32.0);
+            host.dispatch_pointer_event(&[1], 12.0, 20.0, 1, 16.0);
+            host.dispatch_pointer_event(&[1], 14.0, 20.0, 1, 24.0);
+            host.dispatch_pointer_event(&[1], 16.0, 20.0, 2, 32.0);
+        });
+
+        cx.background_executor
+            .advance_clock(Duration::from_millis(30));
+        cx.run_until_parked();
+
+        // Post-capture calls must also be ignored.
+        host.on_frame(48.0);
+        host.dispatch_pointer_event(&[1], 18.0, 20.0, 1, 48.0);
+
+        let result = rx
+            .try_recv()
+            .expect("channel")
+            .expect("value")
+            .expect("capture ok");
+        let frames_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&result.native_frames_path).unwrap()).unwrap();
+        assert_eq!(frames_doc["summary"]["onFrameCount"], 2);
+        assert_eq!(frames_doc["onFrames"].as_array().unwrap().len(), 2);
+        assert!(frames_doc["summary"]["onFrameMs"]["max"].as_f64().is_some());
+        assert_eq!(frames_doc["summary"]["pointerEventCount"], 3);
+        assert_eq!(frames_doc["pointerEvents"].as_array().unwrap().len(), 3);
+        assert!(frames_doc["summary"]["pointerEventMs"]["max"]
+            .as_f64()
+            .is_some());
+
+        let chrome_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&result.chrome_trace_path).unwrap()).unwrap();
+        let events = chrome_doc["traceEvents"].as_array().unwrap();
+        assert_eq!(
+            events.iter().filter(|e| e["name"] == "HostOnFrame").count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["name"] == "HostPointerEvent")
+                .count(),
+            3
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

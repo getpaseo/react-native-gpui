@@ -269,6 +269,21 @@ impl ViewStore {
             .collect()
     }
 
+    /// All distinct live window handles currently registered with the store,
+    /// falling back to the primary window when no surface window is registered.
+    pub fn live_windows(&self) -> Vec<AnyWindowHandle> {
+        let mut handles = Vec::with_capacity(self.windows.len().max(1));
+        for &handle in self.windows.values() {
+            if !handles.contains(&handle) {
+                handles.push(handle);
+            }
+        }
+        if handles.is_empty() {
+            handles.push(self.window);
+        }
+        handles
+    }
+
     pub fn observe_surface_content_size(
         &mut self,
         surface_id: i32,
@@ -864,6 +879,15 @@ impl ViewStore {
     }
 
     pub fn apply_batch(&mut self, batch: MountBatch, cx: &mut Context<Self>) {
+        self.apply_batch_with_window(batch, None, cx);
+    }
+
+    pub(crate) fn apply_batch_with_window(
+        &mut self,
+        batch: MountBatch,
+        current_window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.install_report_waker(cx);
         let surface_id = batch.surface_id;
         if batch.has_content_size {
@@ -1526,10 +1550,15 @@ impl ViewStore {
         cx.defer(crate::virtual_view::update);
         let hook = self.frame_hook.clone();
         let target = self.window_for(surface_id).unwrap_or(self.window);
-        let _ = cx.update_window(target, |_root, window, _cx| {
+        if let Some(window) = current_window.filter(|window| window.window_handle() == target) {
             hook.arm(window);
             window.on_next_frame(crate::accessibility::sync_modal_focus);
-        });
+        } else {
+            let _ = cx.update_window(target, |_root, window, _cx| {
+                hook.arm(window);
+                window.on_next_frame(crate::accessibility::sync_modal_focus);
+            });
+        }
         if crate::accessibility::has_pending_js_restore(target.window_id(), cx) {
             cx.defer(move |cx| {
                 let _ = target.update(cx, |_root, window, cx| {
@@ -2057,6 +2086,23 @@ pub(crate) fn apply_mount_batch(store: &Entity<ViewStore>, batch: MountBatch, cx
         return;
     }
     store.update(cx, |store, cx| store.apply_batch(batch, cx));
+}
+
+/// Applies a batch Fabric mounted from inside `window`'s `on_next_frame`
+/// callback, reusing the already-borrowed `&mut Window` when the target surface
+/// belongs to `window`.
+pub(crate) fn apply_mount_batch_in_window(
+    store: &Entity<ViewStore>,
+    batch: MountBatch,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if store.read(cx).is_scroll_echo(&batch) {
+        return;
+    }
+    store.update(cx, |store, cx| {
+        store.apply_batch_with_window(batch, Some(window), cx)
+    });
 }
 
 /// Writes the props a native animation produced straight to their node in
