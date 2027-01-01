@@ -15,7 +15,16 @@ const FALLBACK_INTERVAL: Duration = Duration::from_millis(16);
 /// How many intervals without a display frame before the timer stands in.
 const STALLED_INTERVALS: u32 = 6;
 
-type PostFrameDrain = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+/// Whether a synchronous post-frame drain is running inside
+/// `Window::on_next_frame` (immediately before GPUI draws this frame) or from
+/// the 16 ms fallback animation ticker (outside `on_next_frame`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrainPhase {
+    InNextFrame,
+    FallbackTick,
+}
+
+type PostFrameDrain = Rc<dyn Fn(&mut Window, DrainPhase, &mut gpui::App)>;
 
 #[derive(Clone)]
 pub struct FrameHook {
@@ -32,7 +41,11 @@ struct State {
     /// instead of re-arming, so at most one chain is ever ticking.
     generation: Cell<u64>,
     animation_active: Cell<bool>,
-    animation_ticker_running: Cell<bool>,
+    /// Identifies the newest spawned fallback animation ticker so window
+    /// switches and closes cleanly supersede prior window-bound tickers.
+    ticker_generation: Cell<u64>,
+    /// Window currently hosting the active fallback animation ticker, if any.
+    ticker_window: Cell<Option<WindowId>>,
     /// How many display frames the chain has been given.
     display_frames: Cell<u64>,
     gesture_active: Cell<bool>,
@@ -45,23 +58,28 @@ struct State {
     preferred_window: Cell<Option<WindowId>>,
     /// Window currently holding the active `on_next_frame` generation.
     scheduled_window: Cell<Option<WindowId>>,
-    /// Optional synchronous drain invoked right after `host.on_frame` inside
-    /// `window.on_next_frame` so queued mounts apply before GPUI draws.
+    /// Optional synchronous drain invoked right after `host.on_frame` so queued
+    /// mounts apply before GPUI draws.
     post_frame_drain: RefCell<Option<PostFrameDrain>>,
 }
 
-struct TickerGuard(Rc<State>);
+struct TickerGuard {
+    state: Rc<State>,
+    generation: u64,
+}
 
 impl Drop for TickerGuard {
     fn drop(&mut self) {
-        self.0.animation_ticker_running.set(false);
+        if self.state.ticker_generation.get() == self.generation {
+            self.state.ticker_window.set(None);
+        }
     }
 }
 
-fn run_post_frame_drain(state: &State, window: &mut Window, cx: &mut gpui::App) {
+fn run_post_frame_drain(state: &State, window: &mut Window, phase: DrainPhase, cx: &mut gpui::App) {
     let drain = state.post_frame_drain.borrow().clone();
     if let Some(drain) = drain {
-        drain(window, cx);
+        drain(window, phase, cx);
     }
 }
 
@@ -75,7 +93,8 @@ impl FrameHook {
                 armed: Cell::new(false),
                 generation: Cell::new(0),
                 animation_active: Cell::new(false),
-                animation_ticker_running: Cell::new(false),
+                ticker_generation: Cell::new(0),
+                ticker_window: Cell::new(None),
                 display_frames: Cell::new(0),
                 gesture_active: Cell::new(false),
                 last_tick_ms: Cell::new(0),
@@ -88,17 +107,29 @@ impl FrameHook {
 
     pub(crate) fn set_post_frame_drain(
         &self,
-        drain: impl Fn(&mut Window, &mut gpui::App) + 'static,
+        drain: impl Fn(&mut Window, DrainPhase, &mut gpui::App) + 'static,
     ) {
         *self.state.post_frame_drain.borrow_mut() = Some(Rc::new(drain));
     }
 
-    pub fn is_animation_active(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_animation_active(&self) -> bool {
         self.state.animation_active.get()
     }
 
-    pub fn scheduled_window(&self) -> Option<WindowId> {
+    #[cfg(test)]
+    pub(crate) fn scheduled_window(&self) -> Option<WindowId> {
         self.state.scheduled_window.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ticker_window(&self) -> Option<WindowId> {
+        self.state.ticker_window.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_armed(&self) -> bool {
+        self.state.armed.get()
     }
 
     fn note_activity(&self) {
@@ -171,24 +202,7 @@ impl FrameHook {
         }
     }
 
-    /// Applies `AnimatedActivity` across primary and secondary windows: clearing
-    /// `animation_active` works even when no window is open, and activating
-    /// picks the currently active, preferred, or visible live window so
-    /// animations in secondary windows stay on a live display link.
-    pub(crate) fn set_animation_active_for_windows(
-        &self,
-        active: bool,
-        windows: &[AnyWindowHandle],
-        cx: &mut gpui::App,
-    ) -> bool {
-        if !active {
-            let was_active = self.state.animation_active.replace(false);
-            if std::env::var_os("RN_GPUI_DEBUG_ANIMATION").is_some() {
-                log::info!("[frame] animation_active=false was_active={was_active}");
-            }
-            return true;
-        }
-
+    fn rank_windows(&self, windows: &[AnyWindowHandle], cx: &gpui::App) -> Vec<AnyWindowHandle> {
         let active_id = cx.active_window().map(|handle| handle.window_id());
         let preferred_id = self.state.preferred_window.get();
         let mut ranked: Vec<(u8, AnyWindowHandle)> = windows
@@ -214,8 +228,28 @@ impl FrameHook {
             })
             .collect();
         ranked.sort_by_key(|(rank, _)| *rank);
+        ranked.into_iter().map(|(_, handle)| handle).collect()
+    }
 
-        for (_, handle) in ranked {
+    /// Applies `AnimatedActivity` across primary and secondary windows: clearing
+    /// `animation_active` works even when no window is open, and activating
+    /// picks the currently active, preferred, or visible live window so
+    /// animations in secondary windows stay on a live display link.
+    pub(crate) fn set_animation_active_for_windows(
+        &self,
+        active: bool,
+        windows: &[AnyWindowHandle],
+        cx: &mut gpui::App,
+    ) -> bool {
+        if !active {
+            let was_active = self.state.animation_active.replace(false);
+            if std::env::var_os("RN_GPUI_DEBUG_ANIMATION").is_some() {
+                log::info!("[frame] animation_active=false was_active={was_active}");
+            }
+            return true;
+        }
+
+        for handle in self.rank_windows(windows, cx) {
             if handle
                 .update(cx, |_root, window, cx| {
                     self.set_animation_active(true, window, cx);
@@ -228,21 +262,77 @@ impl FrameHook {
         false
     }
 
+    /// Updates scheduling and fallback-ticker ownership when `window_id` closes.
+    /// Clears stale references to the closing window and transfers any active
+    /// animation, gesture, frame demand, or unexpired activity window onto a
+    /// surviving live window.
+    pub(crate) fn on_window_closed(
+        &self,
+        window_id: WindowId,
+        remaining_windows: &[AnyWindowHandle],
+        cx: &mut gpui::App,
+    ) {
+        if self.state.preferred_window.get() == Some(window_id) {
+            self.state.preferred_window.set(None);
+        }
+        let owned_schedule = self.state.scheduled_window.get() == Some(window_id);
+        if owned_schedule {
+            self.state.scheduled_window.set(None);
+            self.state.armed.set(false);
+            self.state
+                .generation
+                .set(self.state.generation.get().wrapping_add(1));
+        }
+        let owned_ticker = self.state.ticker_window.get() == Some(window_id);
+        if owned_ticker {
+            self.state.ticker_window.set(None);
+            self.state
+                .ticker_generation
+                .set(self.state.ticker_generation.get().wrapping_add(1));
+        }
+        if self.state.animation_active.get() {
+            if owned_schedule || owned_ticker {
+                self.set_animation_active_for_windows(true, remaining_windows, cx);
+            }
+        } else if owned_schedule && self.is_active() {
+            for handle in self.rank_windows(remaining_windows, cx) {
+                if handle
+                    .update(cx, |_root, window, _| self.arm(window))
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+    }
+
     fn start_animation_ticker(&self, window: &mut Window, cx: &mut gpui::App) {
-        if self.state.animation_ticker_running.replace(true) {
+        let window_id = window.window_handle().window_id();
+        if self.state.ticker_window.get() == Some(window_id) {
             return;
         }
+
+        let ticker_generation = self.state.ticker_generation.get().wrapping_add(1);
+        self.state.ticker_generation.set(ticker_generation);
+        self.state.ticker_window.set(Some(window_id));
 
         let host = self.host.clone();
         let state = self.state.clone();
         window
             .spawn(cx, async move |cx| {
-                let _guard = TickerGuard(state.clone());
+                let _guard = TickerGuard {
+                    state: state.clone(),
+                    generation: ticker_generation,
+                };
                 let mut seen = state.display_frames.get();
                 // Until the display has shown it delivers frames, stand in.
                 let mut quiet = STALLED_INTERVALS;
                 loop {
                     cx.background_executor().timer(FALLBACK_INTERVAL).await;
+
+                    if state.ticker_generation.get() != ticker_generation {
+                        break;
+                    }
 
                     if !state.animation_active.get() {
                         let hook = FrameHook {
@@ -267,7 +357,7 @@ impl FrameHook {
                     if cx
                         .update(|window, app_cx| {
                             host.on_frame(crate::events::now_ms());
-                            run_post_frame_drain(&state, window, app_cx);
+                            run_post_frame_drain(&state, window, DrainPhase::FallbackTick, app_cx);
                         })
                         .is_err()
                     {
@@ -345,7 +435,12 @@ impl FrameHook {
             } else {
                 hook.host.on_frame(crate::events::now_ms());
             }
-            run_post_frame_drain(&hook.state, window, cx);
+            run_post_frame_drain(&hook.state, window, DrainPhase::InNextFrame, cx);
+            // If draining migrated frame ownership to another window (for
+            // example, an active secondary window), do not re-schedule here.
+            if hook.state.generation.get() != generation {
+                return;
+            }
             if hook.is_active() {
                 hook.schedule(window);
             } else {
@@ -692,5 +787,173 @@ mod tests {
 
         cx.update(|cx| apply_animated_activity(&store, false, cx));
         assert!(!hook.is_animation_active());
+    }
+
+    #[gpui::test]
+    fn window_close_transfers_fallback_ticker_and_clears_stale_armed_state(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::store::{SurfaceRootView, APP_SURFACE_ID};
+        use gpui::{px, size};
+
+        let store = store_with_root(cx);
+        let secondary_window =
+            cx.open_window(size(px(200.0), px(100.0)), |_, _| SurfaceRootView::new(3));
+        let secondary_handle: gpui::AnyWindowHandle = secondary_window.into();
+        store.update(cx, |store, _| store.register_window(3, secondary_handle));
+
+        let (primary_window, hook, host) = store.read_with(cx, |store, _| {
+            (store.window, store.frame_hook.clone(), store.host.clone())
+        });
+
+        // Start animation on primary window: both display-frame schedule and
+        // fallback ticker are owned by primary_window.
+        cx.update_window(primary_window, |_, window, cx| {
+            hook.set_animation_active(true, window, cx);
+        })
+        .unwrap();
+        assert_eq!(hook.scheduled_window(), Some(primary_window.window_id()));
+        assert_eq!(hook.ticker_window(), Some(primary_window.window_id()));
+
+        // Close primary window BEFORE remove_window() (matching finish_close):
+        // FrameHook must supersede the old ticker and spawn a fresh one on
+        // secondary_handle so closing primary_window cannot orphan the ticker.
+        store.update(cx, |store, _| store.unregister_window(APP_SURFACE_ID));
+        cx.update(|cx| {
+            hook.on_window_closed(primary_window.window_id(), &[secondary_handle], cx);
+        });
+        cx.update_window(primary_window, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(hook.scheduled_window(), Some(secondary_handle.window_id()));
+        assert_eq!(hook.ticker_window(), Some(secondary_handle.window_id()));
+
+        // Without display frames, secondary_handle's fallback ticker must advance frames.
+        let before = host.frames_run();
+        for _ in 0..2 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.run_until_parked();
+        }
+        assert!(
+            host.frames_run() >= before + 2,
+            "surviving window's fallback ticker must keep running after prior owner closes"
+        );
+
+        // Turn off animation, arm a third window, and close it while
+        // animation_active == false: surviving window must be re-armed and not
+        // blocked behind a dead window's `armed == true`.
+        cx.update(|cx| {
+            hook.set_animation_active_for_windows(false, &[secondary_handle], cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+
+        let third_window =
+            cx.open_window(size(px(200.0), px(100.0)), |_, _| SurfaceRootView::new(5));
+        let third_handle: gpui::AnyWindowHandle = third_window.into();
+        cx.update_window(third_handle, |_, window, _| {
+            hook.set_gesture_active(true, window);
+            hook.set_gesture_active(false, window);
+        })
+        .unwrap();
+        assert_eq!(hook.scheduled_window(), Some(third_handle.window_id()));
+        assert!(hook.is_armed());
+
+        cx.update(|cx| {
+            hook.on_window_closed(third_handle.window_id(), &[secondary_handle], cx);
+        });
+        cx.update_window(third_handle, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(hook.scheduled_window(), Some(secondary_handle.window_id()));
+        assert!(hook.is_armed());
+
+        // Closing the final window clears `armed` so a future window can arm
+        // immediately without waiting 500ms for stall detection.
+        cx.update(|cx| {
+            hook.on_window_closed(secondary_handle.window_id(), &[], cx);
+        });
+        assert!(!hook.is_armed());
+        assert_eq!(hook.scheduled_window(), None);
+        assert_eq!(hook.ticker_window(), None);
+    }
+
+    #[gpui::test]
+    fn post_frame_drain_reports_exact_phase_for_next_frame_vs_fallback_ticker(
+        cx: &mut TestAppContext,
+    ) {
+        use super::DrainPhase;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let store = store_with_root(cx);
+        let (window, hook) =
+            store.read_with(cx, |store, _| (store.window, store.frame_hook.clone()));
+        let phases: Rc<RefCell<Vec<DrainPhase>>> = Rc::new(RefCell::new(Vec::new()));
+        let log = phases.clone();
+        hook.set_post_frame_drain(move |_, phase, _| {
+            log.borrow_mut().push(phase);
+        });
+
+        // 1. Inside window.on_next_frame => DrainPhase::InNextFrame.
+        cx.update_window(window, |_, window, _| hook.arm(window))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| window.simulate_next_frame(cx))
+            .unwrap();
+        assert_eq!(phases.borrow().as_slice(), &[DrainPhase::InNextFrame]);
+
+        // 2. Inside 16ms fallback animation ticker => DrainPhase::FallbackTick.
+        phases.borrow_mut().clear();
+        cx.update_window(window, |_, window, cx| {
+            hook.set_animation_active(true, window, cx);
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        assert_eq!(phases.borrow().as_slice(), &[DrainPhase::FallbackTick]);
+    }
+
+    #[gpui::test]
+    fn in_frame_animated_activity_hands_off_to_active_secondary_window(cx: &mut TestAppContext) {
+        use crate::bootstrap::{install_sync_frame_drain, MainEvent, MainEventQueue, MountApplier};
+        use crate::store::SurfaceRootView;
+        use gpui::{px, size};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let store = store_with_root(cx);
+        let secondary_window =
+            cx.open_window(size(px(200.0), px(100.0)), |_, _| SurfaceRootView::new(3));
+        let secondary_handle: gpui::AnyWindowHandle = secondary_window.into();
+        store.update(cx, |store, _| store.register_window(3, secondary_handle));
+
+        let (primary_window, hook) =
+            store.read_with(cx, |store, _| (store.window, store.frame_hook.clone()));
+        let (tx, rx) = async_channel::unbounded::<MainEvent>();
+        let event_queue = MainEventQueue::new(rx);
+        let mount_applier = Rc::new(RefCell::new(MountApplier::with_applied_callback(
+            store.clone(),
+            false,
+            |_| {},
+        )));
+        install_sync_frame_drain(&hook, &event_queue, &mount_applier, &store);
+
+        // Primary window is finishing its 500ms activity tail while secondary
+        // window is the active window and receives AnimatedActivity(true).
+        cx.update_window(primary_window, |_, window, _| hook.arm(window))
+            .unwrap();
+        cx.update_window(secondary_handle, |_, window, _| window.activate_window())
+            .unwrap();
+        tx.send_blocking(MainEvent::AnimatedActivity(true)).unwrap();
+
+        cx.update_window(primary_window, |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })
+        .unwrap();
+
+        assert_eq!(hook.scheduled_window(), Some(secondary_handle.window_id()));
+        assert_eq!(hook.ticker_window(), Some(secondary_handle.window_id()));
     }
 }

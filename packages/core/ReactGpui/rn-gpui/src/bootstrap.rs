@@ -212,16 +212,27 @@ fn smoke_start_timeout() {
 fn smoke_arm_first_frame(
     cx: &mut gpui::App,
     target: gpui::AnyWindowHandle,
-    current_window: Option<&mut gpui::Window>,
+    context: &mut MountApplyContext<'_>,
 ) {
-    if let Some(window) = current_window.filter(|window| window.window_handle() == target) {
-        // Inside `on_next_frame`, the frame carrying this mount is about to draw
-        // immediately after this callback finishes.
-        window.on_next_frame(|_window, _cx| {
-            trace_first_frame();
-            smoke_first_frame();
-        });
-        return;
+    if let MountApplyContext::Sync { window, phase } = context {
+        if window.window_handle() == target {
+            if *phase == crate::frame::DrainPhase::InNextFrame {
+                // Inside `on_next_frame`, the frame carrying this mount is about
+                // to draw immediately after this callback finishes.
+                window.on_next_frame(|_window, _cx| {
+                    trace_first_frame();
+                    smoke_first_frame();
+                });
+            } else {
+                window.on_next_frame(|window, _cx| {
+                    window.on_next_frame(|_window, _cx| {
+                        trace_first_frame();
+                        smoke_first_frame();
+                    });
+                });
+            }
+            return;
+        }
     }
     let armed = target.update(
         cx,
@@ -245,14 +256,22 @@ fn smoke_arm_first_frame(
 fn trace_next_content_frame(
     cx: &mut gpui::App,
     target: gpui::AnyWindowHandle,
-    current_window: Option<&mut gpui::Window>,
+    context: &mut MountApplyContext<'_>,
 ) {
     if std::env::var_os("RN_GPUI_STARTUP_TRACE").is_none() {
         return;
     }
-    if let Some(window) = current_window.filter(|window| window.window_handle() == target) {
-        window.on_next_frame(|_window, _cx| startup_trace("content frame presented"));
-        return;
+    if let MountApplyContext::Sync { window, phase } = context {
+        if window.window_handle() == target {
+            if *phase == crate::frame::DrainPhase::InNextFrame {
+                window.on_next_frame(|_window, _cx| startup_trace("content frame presented"));
+            } else {
+                window.on_next_frame(|window, _cx| {
+                    window.on_next_frame(|_window, _cx| startup_trace("content frame presented"));
+                });
+            }
+            return;
+        }
     }
     let _ = target.update(
         cx,
@@ -285,18 +304,32 @@ pub(crate) fn epoch_ms() -> f64 {
 fn trace_mount_presented(
     cx: &mut gpui::App,
     target: gpui::AnyWindowHandle,
-    current_window: Option<&mut gpui::Window>,
+    context: &mut MountApplyContext<'_>,
     batch: u64,
 ) {
-    if current_window.is_some_and(|window| window.window_handle() == target) {
-        cx.spawn(async move |_| {
-            eprintln!(
-                "[mount-trace] presented batch={batch} epoch_ms={:.3}",
-                epoch_ms()
-            );
-        })
-        .detach();
-        return;
+    if let MountApplyContext::Sync { window, phase } = context {
+        if window.window_handle() == target {
+            if *phase == crate::frame::DrainPhase::InNextFrame {
+                cx.spawn(async move |_| {
+                    eprintln!(
+                        "[mount-trace] presented batch={batch} epoch_ms={:.3}",
+                        epoch_ms()
+                    );
+                })
+                .detach();
+            } else {
+                window.on_next_frame(move |_window, cx| {
+                    cx.spawn(async move |_| {
+                        eprintln!(
+                            "[mount-trace] presented batch={batch} epoch_ms={:.3}",
+                            epoch_ms()
+                        );
+                    })
+                    .detach();
+                });
+            }
+            return;
+        }
     }
     let _ = target.update(
         cx,
@@ -890,6 +923,14 @@ fn notify_cpp_mount_batches_applied(count: usize) {
     }
 }
 
+pub(crate) enum MountApplyContext<'a> {
+    Async,
+    Sync {
+        window: &'a mut gpui::Window,
+        phase: crate::frame::DrainPhase,
+    },
+}
+
 pub(crate) struct MountApplier {
     store: gpui::Entity<ViewStore>,
     smoke: bool,
@@ -922,7 +963,7 @@ impl MountApplier {
     pub(crate) fn apply_batches(
         &mut self,
         queued: Vec<MountBatch>,
-        mut current_window: Option<&mut gpui::Window>,
+        mut context: MountApplyContext<'_>,
         cx: &mut App,
     ) {
         let received = queued.len();
@@ -930,13 +971,16 @@ impl MountApplier {
             let surface_id = batch.surface_id;
             let ops = batch.ops.len();
             let started = std::time::Instant::now();
-            if let Some(window) = current_window.as_deref_mut() {
-                crate::store::apply_mount_batch_in_window(&self.store, batch, window, cx);
-            } else {
-                crate::store::apply_mount_batch(&self.store, batch, cx);
+            match &mut context {
+                MountApplyContext::Sync { window, .. } => {
+                    crate::store::apply_mount_batch_in_window(&self.store, batch, window, cx);
+                }
+                MountApplyContext::Async => {
+                    crate::store::apply_mount_batch(&self.store, batch, cx);
+                }
             }
             let elapsed = started.elapsed().as_secs_f32() * 1000.0;
-            if crate::desktop::perf_trace::is_capturing_mounts() {
+            if crate::desktop::perf_trace::is_capturing_events() {
                 crate::desktop::perf_trace::record_mount(
                     started,
                     surface_id,
@@ -953,12 +997,7 @@ impl MountApplier {
                     epoch_ms()
                 );
                 let window = self.store.read(cx).window;
-                trace_mount_presented(
-                    cx,
-                    window,
-                    current_window.as_deref_mut(),
-                    self.mount_batches_traced,
-                );
+                trace_mount_presented(cx, window, &mut context, self.mount_batches_traced);
             }
             if surface_id == APP_SURFACE_ID && self.startup_mounts_traced < 16 {
                 self.startup_mounts_traced += 1;
@@ -966,14 +1005,14 @@ impl MountApplier {
                     "mount applied ops={ops} store_apply_ms={elapsed:.1}"
                 ));
                 let window = self.store.read(cx).window;
-                trace_next_content_frame(cx, window, current_window.as_deref_mut());
+                trace_next_content_frame(cx, window, &mut context);
             }
             // Smoke mode: an app-surface batch is React content, so
             // the frame GPUI draws after it is the one a human sees.
             if self.smoke && !self.smoke_frame_armed && surface_id == APP_SURFACE_ID {
                 self.smoke_frame_armed = true;
                 let window = self.store.read(cx).window;
-                smoke_arm_first_frame(cx, window, current_window.as_deref_mut());
+                smoke_arm_first_frame(cx, window, &mut context);
             }
         }
         (self.on_applied)(received);
@@ -990,19 +1029,44 @@ pub(crate) fn install_sync_frame_drain(
     let applier = mount_applier.clone();
     let store = store.clone();
     let hook = frame_hook.clone();
-    frame_hook.set_post_frame_drain(move |window, cx| {
+    frame_hook.set_post_frame_drain(move |window, phase, cx| {
         for item in queue.take_frame_drain_items() {
             match item {
                 FrameDrainItem::Mounts(batches) => {
-                    applier
-                        .borrow_mut()
-                        .apply_batches(batches, Some(window), cx);
+                    applier.borrow_mut().apply_batches(
+                        batches,
+                        MountApplyContext::Sync { window, phase },
+                        cx,
+                    );
                 }
                 FrameDrainItem::AnimatedProps(props) => {
                     crate::store::apply_animated_props(&store, &props, cx);
                 }
                 FrameDrainItem::AnimatedActivity(active) => {
-                    hook.set_animation_active_in_frame(active, window, cx);
+                    let handoff_to_active = active
+                        && cx.active_window().is_some_and(|active_win| {
+                            active_win != window.window_handle()
+                                && store.read(cx).live_windows().contains(&active_win)
+                        });
+                    if handoff_to_active {
+                        let windows: Vec<_> = store
+                            .read(cx)
+                            .live_windows()
+                            .into_iter()
+                            .filter(|candidate| *candidate != window.window_handle())
+                            .collect();
+                        if hook.set_animation_active_for_windows(true, &windows, cx) {
+                            continue;
+                        }
+                    }
+                    match phase {
+                        crate::frame::DrainPhase::InNextFrame => {
+                            hook.set_animation_active_in_frame(active, window, cx);
+                        }
+                        crate::frame::DrainPhase::FallbackTick => {
+                            hook.set_animation_active(active, window, cx);
+                        }
+                    }
                 }
             }
         }
@@ -3169,7 +3233,11 @@ pub fn run_with(mut config: DesktopAppConfig) {
                     MainEvent::Mount(batch) => {
                         let queued = event_queue.take_queued_mounts(batch);
                         cx.update(|cx| {
-                            mount_applier.borrow_mut().apply_batches(queued, None, cx);
+                            mount_applier.borrow_mut().apply_batches(
+                                queued,
+                                MountApplyContext::Async,
+                                cx,
+                            );
                         });
                     }
                     MainEvent::SurfaceStopped(surface_id) => {

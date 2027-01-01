@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 unsafe extern "C" {
     fn rn_gpui_native_animations_active() -> u64;
     fn rn_gpui_frame_demand() -> u64;
-    fn rn_gpui_pending_work() -> u64;
 }
 
 /// The live host, for the paths that must reach C++ without an `App`.
@@ -202,7 +201,7 @@ impl Host {
     }
 
     /// Whether C++ extension modules or NativeAnimated currently have an armed
-    /// frame request or pending work waiting for `on_frame`.
+    /// frame request waiting for `on_frame`. Matches `GpuiHost::updateFrameDemand`.
     pub fn has_frame_demand(&self) -> bool {
         #[cfg(test)]
         {
@@ -211,11 +210,7 @@ impl Host {
         #[cfg(not(test))]
         {
             // SAFETY: these C++ probes take no pointers and read atomic/mutex-guarded state.
-            unsafe {
-                rn_gpui_frame_demand() > 0
-                    || rn_gpui_native_animations_active() > 0
-                    || rn_gpui_pending_work() > 0
-            }
+            unsafe { rn_gpui_frame_demand() > 0 || rn_gpui_native_animations_active() > 0 }
         }
     }
 
@@ -455,7 +450,7 @@ impl Host {
 
     pub fn on_frame(&self, timestamp: f64) {
         let started =
-            crate::desktop::perf_trace::is_capturing_mounts().then(std::time::Instant::now);
+            crate::desktop::perf_trace::is_capturing_events().then(std::time::Instant::now);
         #[cfg(test)]
         {
             self.frames
@@ -561,7 +556,7 @@ impl Host {
         timestamp: f64,
     ) {
         let started =
-            crate::desktop::perf_trace::is_capturing_mounts().then(std::time::Instant::now);
+            crate::desktop::perf_trace::is_capturing_events().then(std::time::Instant::now);
         #[cfg(test)]
         let _ = (self, target_chain, x, y, phase, timestamp);
         #[cfg(not(test))]

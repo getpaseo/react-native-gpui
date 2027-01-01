@@ -648,11 +648,7 @@ fn finish_close(cx: &mut App, key: u32, entry: WindowEntry, remove_window: bool)
                 .collect();
             (store.host.clone(), store.frame_hook.clone(), windows)
         };
-        if frame_hook.is_animation_active()
-            && frame_hook.scheduled_window() == Some(handle.window_id())
-        {
-            frame_hook.set_animation_active_for_windows(true, &remaining_windows, cx);
-        }
+        frame_hook.on_window_closed(handle.window_id(), &remaining_windows, cx);
         cx.defer(move |cx| {
             host.stop_surface(surface_id);
             crate::builtins::image::trim_caches(cx);

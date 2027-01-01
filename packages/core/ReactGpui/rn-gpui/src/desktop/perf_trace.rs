@@ -308,8 +308,10 @@ impl FrameSample {
     }
 
     /// How many display refreshes elapsed while pending dirty changes waited
-    /// without a drawn frame (`dirty_at` to `draw_end` divided by
-    /// `refresh_interval`), using the same ceiling rule as `missed_refreshes`.
+    /// before the frame signal/draw began (`dirty_at` to `signal_at`, falling
+    /// back to `draw_start` when `signal_at` is unavailable), using the same
+    /// ceiling rule as `missed_refreshes`. Complementary to `missed_refreshes`,
+    /// which measures post-`max(dirty_at, signal_at)` draw/present work.
     pub(crate) fn starved_refreshes(&self) -> u64 {
         let (Some(dirty_at), Some(refresh_interval)) = (self.dirty_at, self.refresh_interval)
         else {
@@ -319,7 +321,8 @@ impl FrameSample {
         if interval_ns == 0 {
             return 0;
         }
-        let wait = self.draw_end.saturating_duration_since(dirty_at);
+        let wait_end = self.signal_at.unwrap_or(self.draw_start);
+        let wait = wait_end.saturating_duration_since(dirty_at);
         let refreshes = wait.as_nanos().div_ceil(interval_ns).max(1);
         u64::try_from(refreshes - 1).unwrap_or(u64::MAX)
     }
@@ -426,7 +429,7 @@ impl CpuProfilerBackend for CxxCpuProfilerBackend {
 /// capture.
 static ACTIVE_CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CAPTURE_DURATION_MS: AtomicU64 = AtomicU64::new(0);
-static TRACE_MOUNTS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRACE_EVENTS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RELOADED_DURING_CAPTURE: AtomicBool = AtomicBool::new(false);
 static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_PROFILER_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -483,8 +486,8 @@ fn is_capture_cancelled(capture_gen: u64) -> bool {
 
 /// Fast single-atomic check for `bootstrap.rs` mount loop (zero cost when idle).
 #[inline]
-pub fn is_capturing_mounts() -> bool {
-    TRACE_MOUNTS_ACTIVE.load(Ordering::Relaxed)
+pub fn is_capturing_events() -> bool {
+    TRACE_EVENTS_ACTIVE.load(Ordering::Relaxed)
 }
 
 /// Whether a performance trace capture is currently active.
@@ -503,7 +506,7 @@ pub fn active_duration_ms() -> Option<u64> {
 
 /// Records one applied `MountBatch` while a trace capture is active.
 pub fn record_mount(started: Instant, surface_id: i32, ops: usize, apply_ms: f64) {
-    if !TRACE_MOUNTS_ACTIVE.load(Ordering::Relaxed) {
+    if !TRACE_EVENTS_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
     let mut mounts = ACTIVE_MOUNTS
@@ -519,12 +522,11 @@ pub fn record_mount(started: Instant, surface_id: i32, ops: usize, apply_ms: f64
     }
 }
 
-/// Records one `Host::on_frame` call duration while a trace capture is active.
-pub fn record_on_frame(started: Instant, duration_ms: f64) {
-    if !TRACE_MOUNTS_ACTIVE.load(Ordering::Relaxed) {
+fn record_timing(buffer: &Mutex<Vec<RawTimingEvent>>, started: Instant, duration_ms: f64) {
+    if !TRACE_EVENTS_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    let mut events = ACTIVE_ON_FRAMES
+    let mut events = buffer
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if events.len() < MAX_RECORDED_TIMINGS {
@@ -535,21 +537,22 @@ pub fn record_on_frame(started: Instant, duration_ms: f64) {
     }
 }
 
+fn drain_buffer<T>(buffer: &Mutex<Vec<T>>) -> Vec<T> {
+    let mut locked = buffer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::take(&mut *locked)
+}
+
+/// Records one `Host::on_frame` call duration while a trace capture is active.
+pub fn record_on_frame(started: Instant, duration_ms: f64) {
+    record_timing(&ACTIVE_ON_FRAMES, started, duration_ms);
+}
+
 /// Records one `Host::dispatch_pointer_event` call duration while a trace
 /// capture is active.
 pub fn record_pointer_event(started: Instant, duration_ms: f64) {
-    if !TRACE_MOUNTS_ACTIVE.load(Ordering::Relaxed) {
-        return;
-    }
-    let mut events = ACTIVE_POINTER_EVENTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if events.len() < MAX_RECORDED_TIMINGS {
-        events.push(RawTimingEvent {
-            started,
-            duration_ms,
-        });
-    }
+    record_timing(&ACTIVE_POINTER_EVENTS, started, duration_ms);
 }
 
 fn clear_active_event_buffers() {
@@ -580,7 +583,7 @@ pub fn note_reload() {
 pub fn shutdown() {
     ACTIVE_CAPTURE_GEN.store(0, Ordering::Release);
     ACTIVE_CAPTURE_DURATION_MS.store(0, Ordering::Release);
-    TRACE_MOUNTS_ACTIVE.store(false, Ordering::Release);
+    TRACE_EVENTS_ACTIVE.store(false, Ordering::Release);
     clear_active_event_buffers();
     #[cfg(feature = "perf-timing")]
     gpui::profiler::set_trace_enabled(false);
@@ -593,7 +596,7 @@ pub fn shutdown() {
 }
 
 /// RAII guard guaranteeing `gpui::profiler::set_trace_enabled(false)`,
-/// `TRACE_MOUNTS_ACTIVE = false`, and `ACTIVE_CAPTURE_GEN = 0` are always
+/// `TRACE_EVENTS_ACTIVE = false`, and `ACTIVE_CAPTURE_GEN = 0` are always
 /// restored for its own capture generation even on error, reload, panic, or
 /// task cancellation, without ever clearing a newer capture's state.
 struct CaptureCleanupGuard {
@@ -627,7 +630,7 @@ impl CaptureCleanupGuard {
             .is_ok()
         {
             ACTIVE_CAPTURE_DURATION_MS.store(0, Ordering::Release);
-            TRACE_MOUNTS_ACTIVE.store(false, Ordering::Release);
+            TRACE_EVENTS_ACTIVE.store(false, Ordering::Release);
             clear_active_event_buffers();
             #[cfg(feature = "perf-timing")]
             gpui::profiler::set_trace_enabled(false);
@@ -1542,7 +1545,7 @@ pub(crate) fn start_capture_with_backend(
     let start_layout_stats = snapshot_window_layout_stats(cx);
 
     clear_active_event_buffers();
-    TRACE_MOUNTS_ACTIVE.store(true, Ordering::Release);
+    TRACE_EVENTS_ACTIVE.store(true, Ordering::Release);
 
     #[cfg(feature = "perf-timing")]
     let mut frame_collector = {
@@ -1594,25 +1597,10 @@ pub(crate) fn start_capture_with_backend(
                 events
             };
 
-            TRACE_MOUNTS_ACTIVE.store(false, Ordering::Release);
-            let mounts = {
-                let mut locked = ACTIVE_MOUNTS
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::mem::take(&mut *locked)
-            };
-            let on_frames = {
-                let mut locked = ACTIVE_ON_FRAMES
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::mem::take(&mut *locked)
-            };
-            let pointer_events = {
-                let mut locked = ACTIVE_POINTER_EVENTS
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::mem::take(&mut *locked)
-            };
+            TRACE_EVENTS_ACTIVE.store(false, Ordering::Release);
+            let mounts = drain_buffer(&ACTIVE_MOUNTS);
+            let on_frames = drain_buffer(&ACTIVE_ON_FRAMES);
+            let pointer_events = drain_buffer(&ACTIVE_POINTER_EVENTS);
 
             let duration_ms = duration_ms(t0.elapsed());
             let memory_end = capture_memory_snapshot(cx);
@@ -2196,9 +2184,11 @@ mod tests {
         assert_eq!(built.late_frames, 1);
         assert_eq!(built.max_draw_ms, 22.0);
         assert_eq!(built.gpui_frames_json["summary"]["missedRefreshes"], 2);
-        assert_eq!(built.gpui_frames_json["summary"]["starvedRefreshes"], 2);
+        // Both frames signaled 1 ms after dirty_at; slow draw on frame 1 is
+        // counted in missedRefreshes, not starvedRefreshes.
+        assert_eq!(built.gpui_frames_json["summary"]["starvedRefreshes"], 0);
         assert_eq!(built.gpui_frames_json["frames"][0]["starvedRefreshes"], 0);
-        assert_eq!(built.gpui_frames_json["frames"][1]["starvedRefreshes"], 2);
+        assert_eq!(built.gpui_frames_json["frames"][1]["starvedRefreshes"], 0);
         assert_eq!(built.gpui_frames_json["summary"]["mountBatches"], 1);
         assert_eq!(built.gpui_frames_json["summary"]["mountOpsTotal"], 42);
         assert_eq!(
@@ -2390,7 +2380,7 @@ mod tests {
             .expect("first capture should start");
 
             assert!(is_capturing());
-            assert!(is_capturing_mounts());
+            assert!(is_capturing_events());
             #[cfg(feature = "perf-timing")]
             assert!(gpui::profiler::trace_enabled());
 
@@ -2522,7 +2512,7 @@ mod tests {
 
         // Idle flags and menu restored.
         assert!(!is_capturing());
-        assert!(!is_capturing_mounts());
+        assert!(!is_capturing_events());
         #[cfg(feature = "perf-timing")]
         assert!(!gpui::profiler::trace_enabled());
 
@@ -2590,7 +2580,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&result.native_frames_path).unwrap()).unwrap();
         assert_eq!(doc["reloaded"], true);
         assert!(!is_capturing());
-        assert!(!is_capturing_mounts());
+        assert!(!is_capturing_events());
         #[cfg(feature = "perf-timing")]
         assert!(!gpui::profiler::trace_enabled());
 
@@ -2630,7 +2620,7 @@ mod tests {
             .advance_clock(Duration::from_millis(25));
         cx.run_until_parked();
 
-        assert!(!is_capturing_mounts());
+        assert!(!is_capturing_events());
         #[cfg(feature = "perf-timing")]
         assert!(!gpui::profiler::trace_enabled());
         // Still waiting for JS profiler stop timeout.
@@ -2658,7 +2648,7 @@ mod tests {
         assert_eq!(doc["summary"]["mountBatches"], 1);
         assert_eq!(doc["summary"]["mountOpsTotal"], 5);
         assert!(!is_capturing());
-        assert!(!is_capturing_mounts());
+        assert!(!is_capturing_events());
         #[cfg(feature = "perf-timing")]
         assert!(!gpui::profiler::trace_enabled());
 
@@ -2769,7 +2759,7 @@ mod tests {
         assert!(!root1.exists());
         // Capture 2 is still alive and capturing.
         assert!(is_capturing());
-        assert!(is_capturing_mounts());
+        assert!(is_capturing_events());
 
         cx.background_executor
             .advance_clock(Duration::from_millis(30));
@@ -2862,16 +2852,17 @@ mod tests {
     fn starved_refreshes_counts_waited_refreshes_from_dirty_at_and_refresh_interval() {
         let t0 = Instant::now();
         let refresh_120hz = Duration::from_nanos(8_333_333);
-        let sample = |dirty_ms: Option<u64>,
-                      draw_end_ms: u64,
-                      refresh_interval: Option<Duration>| FrameSample {
+        let sample = |dirty_us: Option<u64>,
+                      signal_us: Option<u64>,
+                      draw_start_us: u64,
+                      draw_end_us: u64,
+                      refresh_interval: Option<Duration>,
+                      missed_refreshes: u64| FrameSample {
             window_id: 1,
-            draw_start: t0 + Duration::from_millis(draw_end_ms.saturating_sub(2)),
-            draw_end: t0 + Duration::from_millis(draw_end_ms),
-            dirty_at: dirty_ms.map(|ms| t0 + Duration::from_millis(ms)),
-            // Signal arrived right before draw so `missed_refreshes == 0`,
-            // isolating starvation while dirty waiting for a frame.
-            signal_at: Some(t0 + Duration::from_millis(draw_end_ms.saturating_sub(2))),
+            draw_start: t0 + Duration::from_micros(draw_start_us),
+            draw_end: t0 + Duration::from_micros(draw_end_us),
+            dirty_at: dirty_us.map(|us| t0 + Duration::from_micros(us)),
+            signal_at: signal_us.map(|us| t0 + Duration::from_micros(us)),
             refresh_interval,
             invalidations: 1,
             request_layout: Duration::from_millis(1),
@@ -2879,45 +2870,121 @@ mod tests {
             paint: Duration::ZERO,
             present_start: None,
             present_end: None,
-            late: false,
-            missed_refreshes: 0,
+            late: missed_refreshes > 0,
+            missed_refreshes,
         };
 
-        // 5ms < 8.33ms => 0 starved
-        let ok_frame = sample(Some(10), 15, Some(refresh_120hz));
-        assert_eq!(ok_frame.starved_refreshes(), 0);
+        // Healthy mid-interval async invalidation at 120Hz: dirty at 0.5ms,
+        // vsync signal on time at 8.33ms, draw 8.4ms..11.0ms (2.6ms draw).
+        // Wait before signal is 7.83ms <= 8.333ms => 0 starved (must NOT
+        // false-positive on draw_duration).
+        let healthy_mid_interval = sample(
+            Some(500),
+            Some(8_330),
+            8_400,
+            11_000,
+            Some(refresh_120hz),
+            0,
+        );
+        assert_eq!(healthy_mid_interval.starved_refreshes(), 0);
 
-        // Exact 1 refresh interval => 0 starved
+        // Slow draw with on-time signal (dirty 28ms, signal 29ms, draw 30..52ms):
+        // missed_refreshes=2, starved_refreshes=0 (no double-counting).
+        let slow_draw_no_starvation = sample(
+            Some(28_000),
+            Some(29_000),
+            30_000,
+            52_000,
+            Some(refresh_120hz),
+            2,
+        );
+        assert_eq!(slow_draw_no_starvation.starved_refreshes(), 0);
+
+        // Exact 1 refresh interval pre-signal wait => 0 starved
         let exact_one = FrameSample {
             dirty_at: Some(t0),
-            draw_start: t0 + Duration::from_millis(6),
-            draw_end: t0 + refresh_120hz,
-            ..ok_frame.clone()
+            signal_at: Some(t0 + refresh_120hz),
+            draw_start: t0 + refresh_120hz + Duration::from_micros(100),
+            draw_end: t0 + refresh_120hz + Duration::from_millis(2),
+            ..healthy_mid_interval.clone()
         };
         assert_eq!(exact_one.starved_refreshes(), 0);
 
-        // 24ms at 120Hz (2.88 refreshes) => 2 starved
-        let mid_stall = sample(Some(0), 24, Some(refresh_120hz));
+        // Sync mount drain dirtied after signal (signal_at < dirty_at) => 0 starved
+        assert_eq!(
+            sample(
+                Some(10_000),
+                Some(9_000),
+                10_100,
+                12_000,
+                Some(refresh_120hz),
+                0,
+            )
+            .starved_refreshes(),
+            0
+        );
+
+        // 24ms pre-signal wait at 120Hz (2.88 refreshes) with on-time draw => 2 starved
+        let mid_stall = sample(
+            Some(0),
+            Some(24_000),
+            24_100,
+            26_000,
+            Some(refresh_120hz),
+            0,
+        );
         assert_eq!(mid_stall.starved_refreshes(), 2);
 
-        // 25ms at 120Hz (25_000_000 / 8_333_333 = 3.00000012 refreshes) => 3 starved
+        // 25ms pre-signal wait at 120Hz (25_000_000 / 8_333_333 = 3.00000012 refreshes) => 3 starved
         assert_eq!(
-            sample(Some(0), 25, Some(refresh_120hz)).starved_refreshes(),
+            sample(
+                Some(0),
+                Some(25_000),
+                25_100,
+                27_000,
+                Some(refresh_120hz),
+                0,
+            )
+            .starved_refreshes(),
             3
         );
 
-        // 148ms at 120Hz (~17.76 refreshes) => 17 starved
-        let big_stall = sample(Some(0), 148, Some(refresh_120hz));
+        // 145ms pre-signal wait at 120Hz (17.4 refreshes) with 2ms draw => 17 starved
+        let big_stall = sample(
+            Some(0),
+            Some(145_000),
+            146_000,
+            148_000,
+            Some(refresh_120hz),
+            0,
+        );
         assert_eq!(big_stall.starved_refreshes(), 17);
+
+        // Without signal_at, falls back to draw_start - dirty_at (24ms => 2 starved)
+        assert_eq!(
+            sample(Some(0), None, 24_000, 26_000, Some(refresh_120hz), 0).starved_refreshes(),
+            2
+        );
 
         // Missing dirty_at / refresh_interval / zero interval => 0 (no panic)
         assert_eq!(
-            sample(None, 100, Some(refresh_120hz)).starved_refreshes(),
+            sample(None, Some(98_000), 99_000, 100_000, Some(refresh_120hz), 0).starved_refreshes(),
             0
         );
-        assert_eq!(sample(Some(0), 100, None).starved_refreshes(), 0);
         assert_eq!(
-            sample(Some(0), 100, Some(Duration::ZERO)).starved_refreshes(),
+            sample(Some(0), Some(98_000), 99_000, 100_000, None, 0).starved_refreshes(),
+            0
+        );
+        assert_eq!(
+            sample(
+                Some(0),
+                Some(98_000),
+                99_000,
+                100_000,
+                Some(Duration::ZERO),
+                0,
+            )
+            .starved_refreshes(),
             0
         );
 
@@ -2934,7 +3001,7 @@ mod tests {
             memory_start: MemorySnapshot::default(),
             memory_end: MemorySnapshot::default(),
             layout_stats: None,
-            frames: vec![ok_frame, exact_one, mid_stall, big_stall],
+            frames: vec![healthy_mid_interval, exact_one, mid_stall, big_stall],
             mounts: Vec::new(),
             on_frames: vec![
                 RawTimingEvent {
