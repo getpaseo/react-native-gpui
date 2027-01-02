@@ -277,6 +277,9 @@ pub(crate) fn unregister_window(key: u32, window_id: WindowId, cx: &mut App) {
     if cx.has_global::<FallbackFocus>() {
         cx.global_mut::<FallbackFocus>().0.remove(&window_id);
     }
+    if cx.has_global::<PendingBlur>() {
+        cx.global_mut::<PendingBlur>().0.remove(&window_id);
+    }
 }
 
 pub(crate) fn record_focused(
@@ -419,6 +422,11 @@ struct FallbackFocus(HashMap<WindowId, WeakFocusHandle>);
 
 impl Global for FallbackFocus {}
 
+#[derive(Default)]
+struct PendingBlur(HashSet<WindowId>);
+
+impl Global for PendingBlur {}
+
 /// Registers the window root's non-RN fallback focus handle so deliberate blurs
 /// and dead-target unmounts keep `window_root` on GPUI's key dispatch path
 /// without leaving focus on any React Native node.
@@ -428,20 +436,70 @@ pub(crate) fn set_window_fallback_focus(window_id: WindowId, handle: &FocusHandl
         .insert(window_id, handle.downgrade());
 }
 
-/// Moves GPUI focus to the window root's non-RN fallback handle when no handle
-/// is currently focused.
-pub(crate) fn focus_window_fallback(window: &mut Window, cx: &mut App) {
-    if window.focused(cx).is_some() {
+fn fallback_handle(window_id: WindowId, cx: &App) -> Option<FocusHandle> {
+    cx.try_global::<FallbackFocus>()
+        .and_then(|map| map.0.get(&window_id))
+        .and_then(WeakFocusHandle::upgrade)
+}
+
+fn clear_anchor(window_id: WindowId, cx: &mut App) {
+    if cx.has_global::<Anchors>() {
+        cx.global_mut::<Anchors>().0.remove(&window_id);
+    }
+    if cx.has_global::<PendingBlur>() {
+        cx.global_mut::<PendingBlur>().0.remove(&window_id);
+    }
+}
+
+fn settle_pending_blur(window: &Window, cx: &mut App) {
+    let window_id = window.window_handle().window_id();
+    let is_pending = cx
+        .try_global::<PendingBlur>()
+        .is_some_and(|pending| pending.0.contains(&window_id));
+    if !is_pending {
         return;
     }
-    let window_id = window.window_handle().window_id();
-    let fallback = cx
-        .try_global::<FallbackFocus>()
-        .and_then(|map| map.0.get(&window_id))
-        .and_then(WeakFocusHandle::upgrade);
-    if let Some(fallback) = fallback {
-        fallback.focus(window, cx);
+    cx.global_mut::<PendingBlur>().0.remove(&window_id);
+    let fallback = fallback_handle(window_id, cx);
+    let refocused_other = window
+        .focused(cx)
+        .is_some_and(|focused| fallback.as_ref() != Some(&focused));
+    if !refocused_other {
+        clear_anchor(window_id, cx);
     }
+}
+
+fn park_on_window_fallback(window: &mut Window, cx: &mut App) -> bool {
+    let window_id = window.window_handle().window_id();
+    clear_anchor(window_id, cx);
+    if let Some(fallback) = fallback_handle(window_id, cx) {
+        fallback.focus(window, cx);
+        return true;
+    }
+    false
+}
+
+/// Moves GPUI focus unconditionally to the window root's non-RN fallback handle
+/// and clears any stale focus-restore anchor.
+pub(crate) fn focus_window_fallback(window: &mut Window, cx: &mut App) {
+    let _ = park_on_window_fallback(window, cx);
+}
+
+/// Deliberately blurs the active RN node by focusing the window root's non-RN
+/// fallback handle directly (avoiding a 1-frame `None` gap), falling back to
+/// `window.blur(cx)` only when no fallback handle is registered. Defers clearing
+/// `Anchors` so a synchronous blur+refocus in the same tick preserves unmount
+/// restoration.
+pub(crate) fn blur_to_window_fallback(window: &mut Window, cx: &mut App) {
+    let window_id = window.window_handle().window_id();
+    let Some(fallback) = fallback_handle(window_id, cx) else {
+        clear_anchor(window_id, cx);
+        window.blur(cx);
+        return;
+    };
+    cx.default_global::<PendingBlur>().0.insert(window_id);
+    fallback.focus(window, cx);
+    window.defer(cx, |window, cx| settle_pending_blur(window, cx));
 }
 
 /// Records that `focused` took focus in `window`, with its `focus_visible`
@@ -453,8 +511,12 @@ pub(crate) fn note_focused(
     around: Vec<i32>,
     cx: &mut App,
 ) {
+    let window_id = window.window_handle().window_id();
+    if cx.has_global::<PendingBlur>() {
+        cx.global_mut::<PendingBlur>().0.remove(&window_id);
+    }
     cx.default_global::<Anchors>().0.insert(
-        window.window_handle().window_id(),
+        window_id,
         Anchor {
             focused: focused.downgrade(),
             focus_visible,
@@ -471,22 +533,33 @@ pub(crate) fn restore_on_focus_lost<T: 'static>(
     cx.on_focus_lost(window, |_, window, cx| restore(window, cx))
 }
 
+fn park_and_refresh(window: &mut Window, cx: &mut App) {
+    if park_on_window_fallback(window, cx) {
+        // `Window::draw` resets `focus_before_listeners = self.focus` after
+        // `on_focus_lost` runs, suppressing its automatic refresh. Schedule one
+        // deferred refresh so `rendered_frame.focus_path()` converges to
+        // `[window_focus]`.
+        window.defer(cx, |window, _| window.refresh());
+    }
+}
+
 fn restore(window: &mut Window, cx: &mut App) {
+    settle_pending_blur(window, cx);
     let window_id = window.window_handle().window_id();
     let Some(anchor) = cx
         .try_global::<Anchors>()
         .and_then(|anchors| anchors.0.get(&window_id))
         .cloned()
     else {
-        focus_window_fallback(window, cx);
+        park_and_refresh(window, cx);
         return;
     };
     // The node that had focus is still mounted and focus is nowhere: it was
     // blurred on purpose. Keep RN focus at None (no node receives onFocus or a
-    // focus ring), and park GPUI focus on window_root so shortcuts and Tab stay
-    // on the dispatch path.
+    // focus ring), clear the anchor, and park GPUI focus on window_root so
+    // shortcuts and Tab stay on the dispatch path.
     if anchor.focused.upgrade().is_some() && window.focused(cx).is_none() {
-        focus_window_fallback(window, cx);
+        park_and_refresh(window, cx);
         return;
     }
     let target = crate::store::store_from(cx).and_then(|store| {
@@ -509,6 +582,6 @@ fn restore(window: &mut Window, cx: &mut App) {
     if let Some(target) = target {
         crate::focus_modality::focus_with_visibility(window, &target, anchor.focus_visible, cx);
     } else {
-        focus_window_fallback(window, cx);
+        park_and_refresh(window, cx);
     }
 }

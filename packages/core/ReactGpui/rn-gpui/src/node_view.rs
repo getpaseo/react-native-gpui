@@ -697,7 +697,7 @@ pub(crate) fn apply_text_input_focus_command_by_tag(
             handle.focus(window, cx);
         }
     } else if handle.is_focused(window) {
-        window.blur(cx);
+        crate::focus_restore::blur_to_window_fallback(window, cx);
     }
 }
 

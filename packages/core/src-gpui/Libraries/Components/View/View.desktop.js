@@ -55,7 +55,7 @@ const View = forwardRef(function DesktopView(props, ref) {
       ariaLive === 'off' ? 'none' : ariaLive;
   }
 
-  if (ariaModal !== undefined) {
+  if (ariaModal != null) {
     resolvedProps.accessibilityViewIsModal = ariaModal;
   }
 

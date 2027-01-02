@@ -408,5 +408,12 @@ describe('View.desktop tabIndex forwarding', () => {
 
     mountComponent(View, { accessibilityViewIsModal: true });
     expect(lastNativeViewProps.accessibilityViewIsModal).toBe(true);
+
+    mountComponent(View, {
+      'aria-modal': null,
+      accessibilityViewIsModal: true,
+    });
+    expect(lastNativeViewProps.accessibilityViewIsModal).toBe(true);
+    expect(lastNativeViewProps['aria-modal']).toBeUndefined();
   });
 });

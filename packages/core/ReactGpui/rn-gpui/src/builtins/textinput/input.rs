@@ -61,7 +61,7 @@ fn finish_input_effect(
         frame_hook.arm(window);
     }
     if effect.blur {
-        window.blur(cx);
+        crate::focus_restore::blur_to_window_fallback(window, cx);
     }
     if let Some(boundary) = boundary {
         if effect.reset_caret {
@@ -1442,7 +1442,7 @@ pub(crate) fn finish_ime_action(
         frame_hook.arm(window);
     }
     if effect.blur {
-        window.blur(cx);
+        crate::focus_restore::blur_to_window_fallback(window, cx);
     }
     if effect.reset_caret {
         boundary.reset_text_input_caret(cx);
