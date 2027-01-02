@@ -48,6 +48,12 @@ pub(crate) fn hidden_by_active_modal(window_id: WindowId, tag: i32, cx: &App) ->
         .is_some_and(|state| state.active().is_some() && !state.visible.contains(&tag))
 }
 
+pub(crate) fn active_modal_tag(window_id: WindowId, cx: &App) -> Option<i32> {
+    cx.try_global::<ModalFocusState>()
+        .and_then(|map| map.0.get(&window_id))
+        .and_then(WindowModalFocusState::active)
+}
+
 pub(crate) fn forget_window(window_id: WindowId, cx: &mut App) {
     if cx.has_global::<ModalFocusState>() {
         cx.global_mut::<ModalFocusState>().0.remove(&window_id);
@@ -211,6 +217,7 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
         programmatic_targets,
         fallback,
         focused,
+        focused_is_visible,
         has_pending_focus,
         has_uninitialized_target,
     ) = {
@@ -243,11 +250,7 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
             .filter_map(|tag| {
                 tree.nodes
                     .get(tag)
-                    .filter(|node| {
-                        node_in_window(node)
-                            && !node.view.display_none
-                            && !node.view.accessibility_hidden
-                    })
+                    .filter(|node| node_in_window(node) && tree.is_node_visible_in_tree(*tag))
                     .map(|_| *tag)
             })
             .collect();
@@ -300,6 +303,9 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
                     (tag, snapshot)
                 })
         });
+        let focused_is_visible = focused
+            .as_ref()
+            .is_some_and(|(tag, _)| tree.is_node_visible_in_tree(*tag));
         (
             visible_modals,
             active,
@@ -309,6 +315,7 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
             programmatic_targets,
             fallback,
             focused,
+            focused_is_visible,
             has_pending_focus,
             has_uninitialized_target,
         )
@@ -439,12 +446,14 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
             }
             return true;
         }
+        let mut restored_any = js_restored;
         if let Some(snapshot) = restore {
             let focus_stayed_in_modal_or_cleared = focused
                 .as_ref()
                 .is_none_or(|(focused_tag, _)| prev_descendants.contains(focused_tag));
             let restored = focus_stayed_in_modal_or_cleared
                 && crate::focus_restore::restore_focus_in_window(window, snapshot, cx);
+            restored_any |= restored;
             if active.is_some() {
                 if restored {
                     if let Some(state) = cx.global_mut::<ModalFocusState>().0.get_mut(&window_id) {
@@ -495,6 +504,8 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
             } else if let Some(state) = cx.global_mut::<ModalFocusState>().0.get_mut(&window_id) {
                 state.pending_focus = false;
             }
+        } else if !restored_any && !focused_is_visible {
+            crate::focus_restore::focus_window_fallback(window, cx);
         }
         log::info!(
             "[accessibility] modal focus active={active:?} restored={}",

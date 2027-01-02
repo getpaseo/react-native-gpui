@@ -2621,6 +2621,165 @@ fn ime_composition_settles_on_navigation_edits_and_blur(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn single_line_text_input_enter_blur_keeps_shortcuts_and_escape_alive(cx: &mut TestAppContext) {
+    crate::builtins::modal::register();
+    cx.update(crate::text::install_measure_handler);
+
+    // 1. Outside a modal: single-line Enter submits and blurs to None, yet shortcuts & Tab stay alive.
+    let (store, _root) = store_with_root(cx);
+    let window = cx.read_entity(&store, |s, _| s.window);
+    activate(cx, window);
+
+    let mut root_view = create(1, "View");
+    root_view.view.accessibility_responds_to_interaction = true;
+    let mut single_line = create(2, "TextInput");
+    single_line.frame = rn_gpui_sys::ffi::RectF {
+        x: 0.0,
+        y: 0.0,
+        w: 200.0,
+        h: 32.0,
+    };
+    single_line.view.accessibility_responds_to_interaction = true;
+    single_line.extension_props_json =
+        serde_json::json!({"text": "hello", "multiline": false, "editable": true}).to_string();
+    single_line.has_paragraph = true;
+    single_line.paragraph = paragraph("hello", "monospace", 14.0, 20.0);
+    apply(
+        cx,
+        &store,
+        vec![root_view, insert(1, -1), single_line, insert(2, 1)],
+    );
+    draw(cx, window);
+    focus_node(cx, &store, window, 2);
+    let _ = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+
+    cx.update_window(window, |_, window, app| {
+        window.dispatch_keystroke(
+            gpui::Keystroke::parse_with_os("enter", HOST_OS).unwrap(),
+            app,
+        );
+    })
+    .unwrap();
+    draw(cx, window);
+    draw(cx, window);
+
+    let focused = cx
+        .update_window(window, |_, window, app| {
+            let handle = window.focused(app)?;
+            let store = store.read(app);
+            let tree = store.tree.borrow();
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.focus_handle.as_ref() == Some(&handle))
+                .map(|(&tag, _)| tag)
+        })
+        .unwrap();
+    assert_eq!(
+        focused, None,
+        "single-line TextInput Enter must still blur focus to None"
+    );
+
+    let submit_events = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+    assert!(
+        submit_events
+            .iter()
+            .any(|(tag, ty, _)| *tag == 2 && ty == "topSubmitEditing"),
+        "expected topSubmitEditing on Enter, got {submit_events:?}"
+    );
+    assert_eq!(
+        submit_events
+            .iter()
+            .filter(|(_, ty, _)| ty == "topKeyDown")
+            .count(),
+        1,
+        "Enter on single-line TextInput must dispatch exactly one topKeyDown, got {submit_events:?}"
+    );
+
+    cx.update_window(window, |_, window, app| {
+        window.dispatch_keystroke(
+            gpui::Keystroke::parse_with_os("secondary-k", HOST_OS).unwrap(),
+            app,
+        );
+    })
+    .unwrap();
+    let after_blur_events = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+    assert!(
+        after_blur_events
+            .iter()
+            .any(|(tag, ty, _)| *tag == 1 && ty == "topKeyDown"),
+        "secondary-k after single-line Enter blur must dispatch topKeyDown to root view, got {after_blur_events:?}"
+    );
+
+    // 2. Inside a visible modal portal: single-line Enter blurs to None, yet Escape still sends
+    //    topRequestClose and topKeyDown, and secondary-k still reaches the modal.
+    let mut portal = create(100, "ModalHostView");
+    portal.extension_props_json = r#"{"visible":true}"#.into();
+    let mut modal_input = create(101, "TextInput");
+    modal_input.frame = rn_gpui_sys::ffi::RectF {
+        x: 0.0,
+        y: 0.0,
+        w: 200.0,
+        h: 32.0,
+    };
+    modal_input.view.accessibility_responds_to_interaction = true;
+    modal_input.extension_props_json =
+        serde_json::json!({"text": "agent", "multiline": false, "editable": true}).to_string();
+    modal_input.has_paragraph = true;
+    modal_input.paragraph = paragraph("agent", "monospace", 14.0, 20.0);
+    let mut modal_idx = insert(100, -1);
+    modal_idx.index = 1;
+    apply(
+        cx,
+        &store,
+        vec![portal, modal_idx, modal_input, insert(101, 100)],
+    );
+    draw(cx, window);
+    cx.update_window(window, |_, window, app| {
+        crate::accessibility::sync_modal_focus(window, app);
+    })
+    .unwrap();
+    draw(cx, window);
+    focus_node(cx, &store, window, 101);
+    let _ = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+
+    cx.update_window(window, |_, window, app| {
+        window.dispatch_keystroke(
+            gpui::Keystroke::parse_with_os("enter", HOST_OS).unwrap(),
+            app,
+        );
+    })
+    .unwrap();
+    draw(cx, window);
+    draw(cx, window);
+    let _ = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+
+    cx.update_window(window, |_, window, app| {
+        window.dispatch_keystroke(
+            gpui::Keystroke::parse_with_os("secondary-k", HOST_OS).unwrap(),
+            app,
+        );
+        window.dispatch_keystroke(
+            gpui::Keystroke::parse_with_os("escape", HOST_OS).unwrap(),
+            app,
+        );
+    })
+    .unwrap();
+    let modal_events = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+    assert!(
+        modal_events
+            .iter()
+            .any(|(tag, ty, p)| *tag == 100 && ty == "topKeyDown" && p["key"] == "k"),
+        "secondary-k after modal TextInput Enter blur must reach active modal tag, got {modal_events:?}"
+    );
+    assert!(
+        modal_events
+            .iter()
+            .any(|(tag, ty, _)| *tag == 100 && ty == "topRequestClose"),
+        "Escape after modal TextInput Enter blur must dispatch topRequestClose to active modal, got {modal_events:?}"
+    );
+}
+
+#[gpui::test]
 fn controlled_input_rejecting_undone_value_does_not_loop_or_wipe_redo(cx: &mut TestAppContext) {
     let input = mount(
         cx,

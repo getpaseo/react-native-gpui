@@ -374,4 +374,46 @@ describe('View.desktop tabIndex forwarding', () => {
     expect(lastNativeViewProps.tabIndex).toBeUndefined();
     expect(lastNativeViewProps.focusable).toBe(false);
   });
+
+  test('maps aria-modal to accessibilityViewIsModal', () => {
+    const View = loadDesktopModule(
+      'src-gpui/Libraries/Components/View/View.desktop.js',
+      {
+        './ViewNativeComponent': {
+          __esModule: true,
+          default: function FakeViewNativeComponent(props) {
+            lastNativeViewProps = props;
+            return { type: 'RCTView', props };
+          },
+        },
+        '../../Text/TextAncestorContext': {
+          __esModule: true,
+          default: function FakeTextAncestorContext(props) {
+            return props.children;
+          },
+        },
+      },
+    );
+
+    mountComponent(View, { 'aria-modal': true });
+    expect(lastNativeViewProps.accessibilityViewIsModal).toBe(true);
+    expect(lastNativeViewProps['aria-modal']).toBeUndefined();
+
+    mountComponent(View, {
+      'aria-modal': false,
+      accessibilityViewIsModal: true,
+    });
+    expect(lastNativeViewProps.accessibilityViewIsModal).toBe(false);
+    expect(lastNativeViewProps['aria-modal']).toBeUndefined();
+
+    mountComponent(View, { accessibilityViewIsModal: true });
+    expect(lastNativeViewProps.accessibilityViewIsModal).toBe(true);
+
+    mountComponent(View, {
+      'aria-modal': null,
+      accessibilityViewIsModal: true,
+    });
+    expect(lastNativeViewProps.accessibilityViewIsModal).toBe(true);
+    expect(lastNativeViewProps['aria-modal']).toBeUndefined();
+  });
 });

@@ -613,6 +613,29 @@ impl NodeTree {
         self.nodes.get(&tag)?.focus_handle.clone()
     }
 
+    /// Returns `true` when `tag` and every ancestor above it are visible
+    /// (neither `display: none`, `accessibilityElementsHidden`,
+    /// `importantForAccessibility="no-hide-descendants"`, nor an invisible
+    /// portal such as `<Modal visible={false}>`).
+    pub(crate) fn is_node_visible_in_tree(&self, tag: i32) -> bool {
+        let mut current = Some(tag);
+        while let Some(id) = current {
+            let Some(node) = self.nodes.get(&id) else {
+                return false;
+            };
+            if node.view.display_none
+                || node.view.accessibility_hidden
+                || node.view.accessibility_important == 3
+                || crate::extensions::component_portal(&node.component, &node.extension_props)
+                    .is_some_and(|portal| !portal.visible)
+            {
+                return false;
+            }
+            current = node.parent;
+        }
+        true
+    }
+
     /// Returns `tag`'s `FocusHandle` only when the view is still attached to a
     /// live mounted chain, focusable, enabled, and neither itself nor any
     /// ancestor is hidden (`display: none`, `accessibilityElementsHidden`, or
@@ -621,25 +644,12 @@ impl NodeTree {
         let handle = self.mounted_focus_handle(tag)?;
         let node = self.nodes.get(&tag)?;
         if !node.takes_focus()
-            || node.view.display_none
             || node.view.accessibility_disabled
-            || node.view.accessibility_hidden
-            || node.view.accessibility_important == 3
             || node.inherited.hidden_by_hidden_ancestor
             || node.inherited.hidden_by_hiding_ancestor
+            || !self.is_node_visible_in_tree(tag)
         {
             return None;
-        }
-        let mut parent = node.parent;
-        while let Some(p) = parent {
-            let ancestor = self.nodes.get(&p)?;
-            if ancestor.view.display_none
-                || ancestor.view.accessibility_hidden
-                || ancestor.view.accessibility_important == 3
-            {
-                return None;
-            }
-            parent = ancestor.parent;
         }
         Some(handle)
     }

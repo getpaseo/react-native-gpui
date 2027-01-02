@@ -11,9 +11,10 @@
 //! What a report is compared with is what JS was last sent, per window, and it
 //! is never reset: a key that went up while the window was in the background
 //! is reported by the first report after it returns (Windows sends one when a
-//! window activates), and one that went down is reported then too. Only the
-//! focused node sends the events, as it does for any other key, so a report
-//! that arrives while nothing has focus is caught up by the next one.
+//! window activates), and one that went down is reported then too. When no RN
+//! node has focus, `window_root` dispatches the changes to the window's
+//! unfocused fallback target and records them so focus changes do not emit
+//! duplicates.
 //!
 //! The report does not say which side of the keyboard the key is on, so `code`
 //! is always the left key's (`ControlLeft`). `key` is what shortcuts match on.
