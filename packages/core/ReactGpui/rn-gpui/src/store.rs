@@ -2273,6 +2273,7 @@ pub struct SurfaceRootView {
     pub menu_bar: Option<Entity<crate::desktop::gpui_menu::MenuBar>>,
     pub menu_bar_activation_subscription: Option<Subscription>,
     focus_restore: Option<Subscription>,
+    window_focus: Option<gpui::FocusHandle>,
     image_cache_release: Option<Subscription>,
     #[cfg(all(target_os = "macos", feature = "visual-capture"))]
     native_view_probe: Option<Entity<crate::native_view_probe::NativeViewCompositionProbeView>>,
@@ -2297,6 +2298,7 @@ impl SurfaceRootView {
             menu_bar: None,
             menu_bar_activation_subscription: None,
             focus_restore: None,
+            window_focus: None,
             image_cache_release: None,
             #[cfg(all(target_os = "macos", feature = "visual-capture"))]
             native_view_probe: None,
@@ -2547,6 +2549,95 @@ fn framed(
     shell.into_any_element()
 }
 
+struct UnfocusedKeyTarget {
+    tag: i32,
+    close_request: Option<(i32, String)>,
+    host: crate::host::Host,
+    frame_hook: FrameHook,
+}
+
+fn unfocused_key_target(
+    window: &Window,
+    root_tags: &[i32],
+    cx: &App,
+) -> Option<UnfocusedKeyTarget> {
+    let store = store_from(cx)?;
+    let window_id = window.window_handle().window_id();
+    let store_ref = store.read(cx);
+    let tree = store_ref.tree.borrow();
+    let node_in_window = |node: &crate::node_view::RNNode| {
+        store_ref
+            .window_for(node.surface_id)
+            .unwrap_or(store_ref.window)
+            .window_id()
+            == window_id
+    };
+
+    // If a live RN node in this window already holds focus, its RNBoundaryView
+    // listener handled key dispatch (or an interactive component stopped
+    // propagation). Never emit a duplicate from window_root.
+    if let Some(focused) = window.focused(cx) {
+        let is_focused = |node: &crate::node_view::RNNode| {
+            node.focus_handle.as_ref() == Some(&focused) && node_in_window(node)
+        };
+        let focused_rn_node = tree
+            .focused_tag
+            .get()
+            .and_then(|tag| tree.nodes.get(&tag))
+            .is_some_and(|node| is_focused(node))
+            || tree.nodes.values().any(|node| is_focused(node));
+        if focused_rn_node {
+            return None;
+        }
+    }
+
+    if let Some(modal_tag) = crate::accessibility::active_modal_tag(window_id, cx) {
+        if tree
+            .nodes
+            .get(&modal_tag)
+            .is_some_and(|node| node_in_window(node))
+        {
+            let mut close_request = None;
+            let mut current = Some(modal_tag);
+            while let Some(tag) = current {
+                let Some(node) = tree.nodes.get(&tag) else {
+                    break;
+                };
+                if let Some(event) =
+                    crate::extensions::component_portal(&node.component, &node.extension_props)
+                        .filter(|portal| portal.visible)
+                        .and_then(|portal| portal.close_request_event)
+                {
+                    close_request = Some((tag, event));
+                    break;
+                }
+                current = node.parent;
+            }
+            return Some(UnfocusedKeyTarget {
+                tag: modal_tag,
+                close_request,
+                host: tree.host.clone(),
+                frame_hook: tree.frame_hook.clone(),
+            });
+        }
+    }
+
+    let root_tag = root_tags.iter().copied().find(|tag| {
+        tree.nodes.get(tag).is_some_and(|node| {
+            node_in_window(node)
+                && !node.view.display_none
+                && crate::extensions::component_portal(&node.component, &node.extension_props)
+                    .is_none_or(|portal| portal.visible)
+        })
+    })?;
+    Some(UnfocusedKeyTarget {
+        tag: root_tag,
+        close_request: None,
+        host: tree.host.clone(),
+        frame_hook: tree.frame_hook.clone(),
+    })
+}
+
 impl Render for SurfaceRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::focus_modality::ensure_installed(cx);
@@ -2559,6 +2650,15 @@ impl Render for SurfaceRootView {
         }
         crate::builtins::image::begin_view_render(root_id, cx);
         if self.kind == SurfaceKind::Window && self.focus_restore.is_none() {
+            let handle = self
+                .window_focus
+                .get_or_insert_with(|| cx.focus_handle().tab_stop(false))
+                .clone();
+            let window_id = window.window_handle().window_id();
+            crate::focus_restore::set_window_fallback_focus(window_id, &handle, cx);
+            if window.focused(cx).is_none() {
+                handle.focus(window, cx);
+            }
             self.focus_restore = Some(crate::focus_restore::restore_on_focus_lost(window, cx));
         }
         let child_elements = self.render_root_children(window, &mut **cx);
@@ -2589,11 +2689,6 @@ impl Render for SurfaceRootView {
             }))
             .capture_key_down(|event, window, cx| {
                 if event.keystroke.key == "escape" && crate::drag_drop::cancel(window, cx) {
-                    cx.stop_propagation();
-                }
-            })
-            .on_key_down(|event, window, cx| {
-                if crate::focus_modality::handle_tab_navigation(event, window, cx) {
                     cx.stop_propagation();
                 }
             })
@@ -2688,11 +2783,54 @@ impl Render for SurfaceRootView {
             .flex_col()
             .relative()
             .key_context(app_context)
-            .on_key_down(|_event, _window, cx| {
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if let Some(target) = unfocused_key_target(window, &this.root_tags, cx) {
+                    crate::node_view::dispatch_key(
+                        target.tag,
+                        "topKeyDown",
+                        &event.keystroke,
+                        event.is_held,
+                        window,
+                        cx,
+                    );
+                    if event.keystroke.key == "escape" {
+                        if let Some((portal_tag, close_event)) = target.close_request {
+                            target.host.dispatch_event(
+                                portal_tag,
+                                &close_event,
+                                &serde_json::json!({}),
+                            );
+                            target.frame_hook.arm(window);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                    target.frame_hook.arm(window);
+                }
+                if crate::focus_modality::handle_tab_navigation(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if crate::desktop::app_menu::consume_unhandled_edit_press(cx) {
                     cx.stop_propagation();
                 }
-            });
+            }))
+            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
+                if let Some(target) = unfocused_key_target(window, &this.root_tags, cx) {
+                    crate::node_view::dispatch_key(
+                        target.tag,
+                        "topKeyUp",
+                        &event.keystroke,
+                        false,
+                        window,
+                        cx,
+                    );
+                    target.frame_hook.arm(window);
+                }
+            }));
+        if let Some(window_focus) = &self.window_focus {
+            window_root = window_root.track_focus(window_focus);
+        }
         if let Some(argb) = self.background_color {
             window_root = window_root.bg(crate::style::color(argb));
         }
@@ -8068,5 +8206,428 @@ mod test_app_context_tests {
         assert_eq!(take_counts(cx, 2), (1, 1));
         press_key(cx, window, "space");
         assert_eq!(take_counts(cx, 2), (1, 1));
+    }
+
+    #[gpui::test]
+    fn deliberate_blur_still_delivers_top_key_down_and_tab_to_window(cx: &mut TestAppContext) {
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        };
+        let (store, window) = focused_inner(cx);
+        let (tree, focus_registry) = cx.read_entity(&store, |store, _| {
+            (store.tree.clone(), store.focus_registry.downgrade())
+        });
+        let window_id = window.window_id();
+
+        cx.update_window(window, |_, window, app| {
+            crate::node_view::apply_text_input_focus_command_by_tag(
+                &tree,
+                &focus_registry,
+                2,
+                false,
+                window,
+                app,
+            );
+        })
+        .unwrap();
+        draw(cx, window);
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), None);
+        let _ = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+
+        press_key(cx, window, shortcut);
+        assert_eq!(
+            key_down_targets(cx, &store),
+            vec![1],
+            "shortcut while unfocused after deliberate blur must dispatch topKeyDown to root RN child"
+        );
+        assert_eq!(
+            focused_tag(cx, &store, window),
+            None,
+            "dispatching an unfocused shortcut must not restore or steal focus"
+        );
+
+        cx.update_window(window, |_, window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse(shortcut).unwrap(),
+                }),
+                app,
+            );
+        })
+        .unwrap();
+        let up_targets: Vec<i32> = cx
+            .read_entity(&store, |s, _| s.host.take_dispatched_events())
+            .into_iter()
+            .filter(|(_, ty, _)| ty == "topKeyUp")
+            .map(|(tag, _, _)| tag)
+            .collect();
+        assert_eq!(
+            up_targets,
+            vec![1],
+            "key up while unfocused must dispatch topKeyUp to root RN child"
+        );
+
+        // Suppressed Tab does not advance focus even when unfocused.
+        cx.update_window(window, |_, _, app| {
+            crate::focus_modality::add_key_suppression(
+                window_id,
+                42,
+                crate::focus_modality::KeySuppression {
+                    tab: true,
+                    ..Default::default()
+                },
+                app,
+            );
+        })
+        .unwrap();
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        assert_eq!(
+            focused_tag(cx, &store, window),
+            None,
+            "suppressTabNavigation must still suppress Tab when unfocused"
+        );
+        assert_eq!(
+            key_down_targets(cx, &store),
+            vec![1],
+            "suppressed Tab while unfocused must still deliver topKeyDown to root RN child"
+        );
+
+        cx.update_window(window, |_, _, app| {
+            crate::focus_modality::remove_key_suppression(window_id, 42, app);
+        })
+        .unwrap();
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        assert_eq!(
+            focused_tag(cx, &store, window),
+            Some(1),
+            "unsuppressed Tab while unfocused must enter the window tab order"
+        );
+    }
+
+    #[gpui::test]
+    fn modal_close_with_unmounted_restore_target_keeps_shortcuts_and_tab_alive(
+        cx: &mut TestAppContext,
+    ) {
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        };
+        let (store, _root) = store_with_root(cx);
+        let window = cx.read_entity(&store, |store, _| store.window);
+        activate(cx, window);
+
+        cx.update(|app| {
+            let mut windows = crate::desktop::windows::DesktopWindows::new();
+            windows.adopt(
+                crate::desktop::windows::MAIN_WINDOW_KEY,
+                window,
+                1,
+                "App".into(),
+                serde_json::json!({}),
+                crate::desktop::windows::WindowRole::Main,
+            );
+            app.set_global(crate::desktop::windows::DesktopWindowsGlobal(windows));
+            crate::focus_restore::register_window(
+                crate::desktop::windows::MAIN_WINDOW_KEY,
+                window.window_id(),
+                app,
+            );
+        });
+
+        apply(
+            cx,
+            &store,
+            vec![
+                focusable_button(create(1, "View")),
+                insert(1, -1),
+                focusable_button(create(2, "View")),
+                insert(2, 1),
+            ],
+        );
+        draw(cx, window);
+
+        // 1. Plain modal: opener 2 unmounts while modal 10 is open -> close leaves focus None,
+        //    yet shortcuts and Tab keep working.
+        focus_node(cx, &store, window, 2);
+        let mut modal = create(10, "View");
+        modal.view.accessibility_modal = true;
+        apply(
+            cx,
+            &store,
+            vec![
+                modal,
+                insert_at(10, -1, 1),
+                focusable_button(create(11, "View")),
+                insert(11, 10),
+            ],
+        );
+        draw(cx, window);
+        cx.update_window(window, |_, window, app| {
+            crate::accessibility::sync_modal_focus(window, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(11));
+
+        apply(cx, &store, vec![remove(2, 1), delete(2)]);
+        apply(cx, &store, vec![remove(10, -1), delete(11), delete(10)]);
+        draw(cx, window);
+        cx.update_window(window, |_, window, app| {
+            crate::accessibility::sync_modal_focus(window, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), None);
+
+        let _ = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+        press_key(cx, window, shortcut);
+        assert_eq!(
+            key_down_targets(cx, &store),
+            vec![1],
+            "shortcut after modal close with unmounted restore target must dispatch to root"
+        );
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        assert_eq!(
+            focused_tag(cx, &store, window),
+            Some(1),
+            "Tab after modal close with unmounted restore target must enter tab order"
+        );
+
+        // 2. JS takeModalRestore: true returning false when opener unmounts keeps shortcuts & Tab alive.
+        apply(
+            cx,
+            &store,
+            vec![focusable_button(create(3, "View")), insert(3, 1)],
+        );
+        draw(cx, window);
+        focus_node(cx, &store, window, 3);
+        let capture = cx.update(|app| {
+            crate::focus_restore::save_focus_for_key_in(
+                app,
+                crate::desktop::windows::MAIN_WINDOW_KEY,
+                true,
+            )
+        });
+        let saved = capture.snapshot.expect("opener 3 captured");
+        let mut modal2 = create(20, "View");
+        modal2.view.accessibility_modal = true;
+        apply(
+            cx,
+            &store,
+            vec![
+                modal2,
+                insert_at(20, -1, 1),
+                focusable_button(create(21, "View")),
+                insert(21, 20),
+            ],
+        );
+        draw(cx, window);
+        cx.update_window(window, |_, window, app| {
+            crate::accessibility::sync_modal_focus(window, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(21));
+
+        apply(cx, &store, vec![remove(3, 1), delete(3)]);
+        let (tx, mut rx) = futures::channel::oneshot::channel();
+        cx.update(|app| {
+            crate::desktop::windows::restore_focus_with_claim(
+                app,
+                crate::desktop::windows::MAIN_WINDOW_KEY,
+                saved,
+                capture.claim_id,
+                tx,
+            );
+        });
+        apply(cx, &store, vec![remove(20, -1), delete(21), delete(20)]);
+        cx.run_until_parked();
+        draw(cx, window);
+        assert_eq!(rx.try_recv().unwrap(), Some(false));
+        assert_eq!(focused_tag(cx, &store, window), None);
+
+        let _ = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+        press_key(cx, window, shortcut);
+        assert_eq!(
+            key_down_targets(cx, &store),
+            vec![1],
+            "shortcut after failed JS modal restore must dispatch to root"
+        );
+        press_key(cx, window, "tab");
+        draw(cx, window);
+        assert_eq!(
+            focused_tag(cx, &store, window),
+            Some(1),
+            "Tab after failed JS modal restore must enter tab order"
+        );
+
+        // 3. Nested modal close fallback: when outer modal opener unmounts and JS claim returns false,
+        //    focus must fall back into the outer modal so background isolation remains intact.
+        let mut outer = create(30, "View");
+        outer.view.accessibility_modal = true;
+        apply(
+            cx,
+            &store,
+            vec![
+                outer,
+                insert_at(30, -1, 1),
+                focusable_button(create(31, "View")),
+                insert(31, 30),
+                focusable_button(create(32, "View")),
+                insert_at(32, 30, 1),
+            ],
+        );
+        draw(cx, window);
+        cx.update_window(window, |_, window, app| {
+            crate::accessibility::sync_modal_focus(window, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(31));
+
+        let inner_capture = cx.update(|app| {
+            crate::focus_restore::save_focus_for_key_in(
+                app,
+                crate::desktop::windows::MAIN_WINDOW_KEY,
+                true,
+            )
+        });
+        let inner_saved = inner_capture.snapshot.expect("outer opener 31 captured");
+        let mut inner = create(40, "View");
+        inner.view.accessibility_modal = true;
+        apply(
+            cx,
+            &store,
+            vec![
+                inner,
+                insert_at(40, -1, 2),
+                focusable_button(create(41, "View")),
+                insert(41, 40),
+            ],
+        );
+        draw(cx, window);
+        cx.update_window(window, |_, window, app| {
+            crate::accessibility::sync_modal_focus(window, app);
+        })
+        .unwrap();
+        draw(cx, window);
+        assert_eq!(focused_tag(cx, &store, window), Some(41));
+
+        apply(cx, &store, vec![remove(31, 30), delete(31)]);
+        let (inner_tx, mut inner_rx) = futures::channel::oneshot::channel();
+        cx.update(|app| {
+            crate::desktop::windows::restore_focus_with_claim(
+                app,
+                crate::desktop::windows::MAIN_WINDOW_KEY,
+                inner_saved,
+                inner_capture.claim_id,
+                inner_tx,
+            );
+        });
+        apply(cx, &store, vec![remove(40, -1), delete(41), delete(40)]);
+        cx.run_until_parked();
+        draw(cx, window);
+        assert_eq!(inner_rx.try_recv().unwrap(), Some(false));
+        assert_eq!(
+            focused_tag(cx, &store, window),
+            Some(32),
+            "nested modal close with failed JS restore must move focus into outer modal's remaining target"
+        );
+        assert!(
+            cx.read_entity(&store, |_, app| {
+                crate::accessibility::hidden_by_active_modal(window.window_id(), 1, app)
+            }),
+            "background view 1 must remain hidden behind outer modal 30"
+        );
+    }
+
+    #[gpui::test]
+    fn focused_node_does_not_double_dispatch_key_events(cx: &mut TestAppContext) {
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        };
+        struct ClaimingInteractive;
+        impl crate::extensions::InteractiveComponent for ClaimingInteractive {
+            fn claims_keystroke(&self, keystroke: &gpui::Keystroke, _cx: &gpui::App) -> bool {
+                let primary = if cfg!(target_os = "macos") {
+                    keystroke.modifiers.platform
+                } else {
+                    keystroke.modifiers.control
+                };
+                keystroke.key == "k" && primary
+            }
+
+            fn on_key_up(
+                &self,
+                event: &gpui::KeyUpEvent,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::App,
+            ) -> bool {
+                event.keystroke.key == "k"
+            }
+        }
+
+        let (store, window) = focused_inner(cx);
+        let _ = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+
+        press_key(cx, window, shortcut);
+        cx.update_window(window, |_, window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse(shortcut).unwrap(),
+                }),
+                app,
+            );
+        })
+        .unwrap();
+        let events: Vec<(i32, String)> = cx
+            .read_entity(&store, |s, _| s.host.take_dispatched_events())
+            .into_iter()
+            .filter(|(_, ty, _)| ty == "topKeyDown" || ty == "topKeyUp")
+            .map(|(tag, ty, _)| (tag, ty))
+            .collect();
+        assert_eq!(
+            events,
+            vec![(2, "topKeyDown".into()), (2, "topKeyUp".into())],
+            "focused node must receive exactly one topKeyDown and one topKeyUp"
+        );
+
+        // Interactive component claiming the keystroke and stopping propagation stays silent.
+        let tree = cx.read_entity(&store, |s, _| s.tree.clone());
+        if let Some(node) = tree.borrow_mut().nodes.get_mut(&2) {
+            node.interactive = Some(std::rc::Rc::new(ClaimingInteractive));
+        }
+        draw(cx, window);
+        let _ = cx.read_entity(&store, |s, _| s.host.take_dispatched_events());
+
+        press_key(cx, window, shortcut);
+        cx.update_window(window, |_, window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse(shortcut).unwrap(),
+                }),
+                app,
+            );
+        })
+        .unwrap();
+        let interactive_events: Vec<(i32, String)> = cx
+            .read_entity(&store, |s, _| s.host.take_dispatched_events())
+            .into_iter()
+            .filter(|(_, ty, _)| ty == "topKeyDown" || ty == "topKeyUp")
+            .map(|(tag, ty, _)| (tag, ty))
+            .collect();
+        assert!(
+            interactive_events.is_empty(),
+            "claimed interactive keystroke must not dispatch from window_root, got {interactive_events:?}"
+        );
     }
 }

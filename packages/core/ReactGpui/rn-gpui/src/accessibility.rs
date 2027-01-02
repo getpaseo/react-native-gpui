@@ -48,6 +48,12 @@ pub(crate) fn hidden_by_active_modal(window_id: WindowId, tag: i32, cx: &App) ->
         .is_some_and(|state| state.active().is_some() && !state.visible.contains(&tag))
 }
 
+pub(crate) fn active_modal_tag(window_id: WindowId, cx: &App) -> Option<i32> {
+    cx.try_global::<ModalFocusState>()
+        .and_then(|map| map.0.get(&window_id))
+        .and_then(WindowModalFocusState::active)
+}
+
 pub(crate) fn forget_window(window_id: WindowId, cx: &mut App) {
     if cx.has_global::<ModalFocusState>() {
         cx.global_mut::<ModalFocusState>().0.remove(&window_id);
@@ -495,6 +501,8 @@ pub(crate) fn sync_modal_focus_if_needed(window: &mut Window, cx: &mut App) -> b
             } else if let Some(state) = cx.global_mut::<ModalFocusState>().0.get_mut(&window_id) {
                 state.pending_focus = false;
             }
+        } else {
+            crate::focus_restore::focus_window_fallback(window, cx);
         }
         log::info!(
             "[accessibility] modal focus active={active:?} restored={}",

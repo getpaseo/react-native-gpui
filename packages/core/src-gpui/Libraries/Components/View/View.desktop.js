@@ -28,6 +28,7 @@ const View = forwardRef(function DesktopView(props, ref) {
     'aria-label': ariaLabel,
     'aria-labelledby': ariaLabelledBy,
     'aria-live': ariaLive,
+    'aria-modal': ariaModal,
     'aria-selected': ariaSelected,
     'aria-valuemax': ariaValueMax,
     'aria-valuemin': ariaValueMin,
@@ -52,6 +53,10 @@ const View = forwardRef(function DesktopView(props, ref) {
   if (ariaLive !== undefined) {
     resolvedProps.accessibilityLiveRegion =
       ariaLive === 'off' ? 'none' : ariaLive;
+  }
+
+  if (ariaModal !== undefined) {
+    resolvedProps.accessibilityViewIsModal = ariaModal;
   }
 
   if (ariaHidden !== undefined) {

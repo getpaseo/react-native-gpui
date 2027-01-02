@@ -274,6 +274,9 @@ pub(crate) fn unregister_window(key: u32, window_id: WindowId, cx: &mut App) {
     if cx.has_global::<Anchors>() {
         cx.global_mut::<Anchors>().0.remove(&window_id);
     }
+    if cx.has_global::<FallbackFocus>() {
+        cx.global_mut::<FallbackFocus>().0.remove(&window_id);
+    }
 }
 
 pub(crate) fn record_focused(
@@ -411,6 +414,36 @@ struct Anchors(HashMap<WindowId, Anchor>);
 
 impl Global for Anchors {}
 
+#[derive(Default)]
+struct FallbackFocus(HashMap<WindowId, WeakFocusHandle>);
+
+impl Global for FallbackFocus {}
+
+/// Registers the window root's non-RN fallback focus handle so deliberate blurs
+/// and dead-target unmounts keep `window_root` on GPUI's key dispatch path
+/// without leaving focus on any React Native node.
+pub(crate) fn set_window_fallback_focus(window_id: WindowId, handle: &FocusHandle, cx: &mut App) {
+    cx.default_global::<FallbackFocus>()
+        .0
+        .insert(window_id, handle.downgrade());
+}
+
+/// Moves GPUI focus to the window root's non-RN fallback handle when no handle
+/// is currently focused.
+pub(crate) fn focus_window_fallback(window: &mut Window, cx: &mut App) {
+    if window.focused(cx).is_some() {
+        return;
+    }
+    let window_id = window.window_handle().window_id();
+    let fallback = cx
+        .try_global::<FallbackFocus>()
+        .and_then(|map| map.0.get(&window_id))
+        .and_then(WeakFocusHandle::upgrade);
+    if let Some(fallback) = fallback {
+        fallback.focus(window, cx);
+    }
+}
+
 /// Records that `focused` took focus in `window`, with its `focus_visible`
 /// state and the focusable nodes around it, nearest first.
 pub(crate) fn note_focused(
@@ -445,12 +478,15 @@ fn restore(window: &mut Window, cx: &mut App) {
         .and_then(|anchors| anchors.0.get(&window_id))
         .cloned()
     else {
+        focus_window_fallback(window, cx);
         return;
     };
     // The node that had focus is still mounted and focus is nowhere: it was
-    // blurred on purpose. An unmounted node's handle either is gone or is
-    // still focused, until the window drops it.
+    // blurred on purpose. Keep RN focus at None (no node receives onFocus or a
+    // focus ring), and park GPUI focus on window_root so shortcuts and Tab stay
+    // on the dispatch path.
     if anchor.focused.upgrade().is_some() && window.focused(cx).is_none() {
+        focus_window_fallback(window, cx);
         return;
     }
     let target = crate::store::store_from(cx).and_then(|store| {
@@ -472,5 +508,7 @@ fn restore(window: &mut Window, cx: &mut App) {
     });
     if let Some(target) = target {
         crate::focus_modality::focus_with_visibility(window, &target, anchor.focus_visible, cx);
+    } else {
+        focus_window_fallback(window, cx);
     }
 }
